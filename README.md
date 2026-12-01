@@ -386,6 +386,20 @@ can remove session keys as well as cached post HTML, and members are logged out.
 - Watch `evicted_keys` in `valkey-cli -s /run/valkey/valkey.sock info stats`. It should stay at 0
   in normal operation.
 
+## Measured results
+
+First A/B (2026-12-02): Xeon E-2236 at 3.6 GHz, PHP 8.5.13, XenForo 2.3.14 with seeded content, member
+sessions, 3 rotated rounds. Full method and ranges are in [BENCHMARKS.md](BENCHMARKS.md).
+
+| Member tier (uncached) | Add-on off | Add-on on | Change |
+|---|---|---|---|
+| Forum index, full page | 324 req/s | 323 req/s | noise |
+| Thread, full page | 357 req/s | 366 req/s | +2.5 % |
+| Forum index, SPA navigation vs full page | 324 req/s | 345 req/s | +6.5 % |
+| Thread, SPA navigation vs full page | 357 req/s | 392 req/s | +9.8 % |
+
+No tier regressed. AMD and BB-code-heavy threads are still to be measured.
+
 ## Benchmark plan
 
 Use the repository's harness (`tests/bench-php-matrix/`) on the Intel and the AMD test host, with
