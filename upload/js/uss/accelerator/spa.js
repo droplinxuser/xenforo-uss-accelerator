@@ -975,6 +975,13 @@
 			}
 
 			abortWarms(key)
+			// a hover or touch-hold warm still waiting on its timer would fire after this navigation took
+			// the press warm, and fetch the same frame a second time
+			clearTimeout(hoverTimer)
+			hoverTimer = null
+			hoverLink = null
+			clearTimeout(touchTimer)
+			touchTimer = null
 			if (activeRequest)
 			{
 				activeRequest.abort()
@@ -2740,6 +2747,10 @@
 			{
 				return
 			}
+
+			// the press warms now: a pending hover warm for the same pointer would only duplicate it
+			clearTimeout(hoverTimer)
+			hoverTimer = null
 
 			if (e.type === 'touchstart' && Number(XF.config.userId || 0))
 			{
