@@ -1,0 +1,112 @@
+<?php
+
+namespace USS\Accelerator\Listener;
+
+use USS\Accelerator\Realtime\Config;
+use USS\Accelerator\Realtime\Tokens;
+use XF\Container;
+use XF\Entity\Thread;
+use XF\Template\Templater;
+
+/**
+ * Feature C listeners.
+ *
+ * templater_setup (App.php:2237, args (\XF\Container $container, \XF\Template\Templater &$templater))
+ * registers two template functions.  Templater::func() calls them as fn($templater, &$escape, ...$args)
+ * (Templater.php:1213-1243).  Both are only reached from template code that is already wrapped in
+ * <xf:if is="$xf.visitor.user_id ..."> so guest output never contains a token.
+ */
+class Realtime
+{
+	public static function templaterSetup(Container $container, Templater &$templater)
+	{
+		$templater->addFunction('uss_acc_rt_config', [self::class, 'fnConfig']);
+		$templater->addFunction('uss_acc_rt_thread_token', [self::class, 'fnThreadToken']);
+	}
+
+	/**
+	 * {{ uss_acc_rt_config()|raw }} inside XF.extendObject(true, XF.config, {...}) of helper_js_global.
+	 * Returns a JS object literal (JSON), or 'null' when the feature is off or the visitor is a guest.
+	 */
+	public static function fnConfig($templater, &$escape)
+	{
+		$escape = false;
+
+		try
+		{
+			$visitor = \XF::visitor();
+			$config = Config::get();
+			if (!$visitor->user_id || !$config->enabled)
+			{
+				return 'null';
+			}
+
+			$conn = Tokens::connection($visitor, $config);
+			if (!$conn)
+			{
+				return 'null';
+			}
+
+			/** @var Templater $templater */
+			$language = $templater->getLanguage();
+			$data = [
+				'v' => 1,
+				'ws' => $config->wsUrl,
+				'uid' => (int) $visitor->user_id,
+				'ch' => $config->personalChannel((int) $visitor->user_id),
+				'tok' => $conn['token'],
+				'exp' => $conn['exp'],
+				'now' => \XF::$time,
+				'tokenUrl' => $templater->getRouter()->buildLink('uss-acc/realtime-token'),
+				'ts' => $language ? (string) $language['thousands_separator'] : ',',
+			];
+
+			// JSON_HEX_* keep '</script>' and quotes harmless inside the inline <script>.
+			return json_encode(
+				$data,
+				JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+			) ?: 'null';
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+
+			return 'null';
+		}
+	}
+
+	/**
+	 * <xf:set var="$x" value="{{ uss_acc_rt_thread_token($thread) }}" /> in thread_view.
+	 * Returns ['channel' => ..., 'token' => ..., 'exp' => ...] or [] (no permission / feature off / guest).
+	 */
+	public static function fnThreadToken($templater, &$escape, $thread = null)
+	{
+		$escape = false;
+
+		try
+		{
+			if (!($thread instanceof Thread))
+			{
+				return [];
+			}
+
+			$sub = Tokens::thread($thread);
+			if (!$sub)
+			{
+				return [];
+			}
+
+			return [
+				'channel' => $sub['channel'],
+				'token' => $sub['token'],
+				'exp' => $sub['exp'],
+			];
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+
+			return [];
+		}
+	}
+}

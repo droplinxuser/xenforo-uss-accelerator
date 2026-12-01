@@ -1,0 +1,857 @@
+<?php
+
+namespace USS\Accelerator;
+
+use Psr\Cache\CacheItemInterface;
+use Symfony\Component\Cache\Adapter\AdapterInterface;
+use USS\Accelerator\XF\Template\Templater as AccTemplater;
+use XF\Entity\Post;
+use XF\Mvc\Entity\Entity;
+use XF\Mvc\Reply\AbstractReply;
+use XF\Mvc\Reply\View;
+use XF\Pub\App as PubApp;
+
+use function array_flip, array_intersect_key, array_keys, count, explode, get_class, hash, is_array, is_bool, is_float, is_int, is_iterable, is_string, json_encode, ksort, preg_match_all, sha1, sort, strlen, strpos, strtolower, substr, substr_count, trim;
+
+/**
+ * Post body HTML cache (DESIGN.md A6).
+ *
+ * The Templater class extension (XF/Template/Templater.php) calls lookup() for every
+ * bb_code(..., 'post', $post) in the public app on a GET. On a hit it replays the stored side
+ * effects and returns the stored HTML; on a miss it renders through core and calls store().
+ *
+ * ======================================================================================
+ * Viewer-dependent inputs of the core HTML BB code render, and how the key covers each
+ * ======================================================================================
+ * Read from: src/XF/Template/Templater.php fnBbCode (2724), src/XF/SubContainer/BbCode.php
+ * (render 221-238, getFullRenderOptions, getDefaultRenderOptions), src/XF/Entity/Post.php
+ * getBbCodeRenderOptions (524-538) + EmbedRendererTrait, src/XF/BbCode/Renderer/Html.php (all tag
+ * callbacks), src/XF/Str/Formatter.php, src/XF/Proxy/Linker.php + SubContainer/Proxy.php, and the
+ * templates the renderer calls (bb_code_tag_attach, _quote, _code, _img, _spoiler, _url_unfurl,
+ * _embed, _media_site_embed_oembed, the 18 core media-site embed templates in
+ * bb_code_media_sites.xml, lightbox_macros, prism_macros, misc_cookies::third_party_consent_form).
+ * ProcessorAction/* run when a message is saved, not when it is rendered, so they are not inputs.
+ *
+ *  1. viewAttachments = Thread::canViewAttachments() (visitor node permission 'viewAttachment',
+ *     Post.php:530, Thread.php:511). Decides thumbnails vs links and full images.
+ *     -> key part "va".
+ *  2. Attachment::getDirectUrl() (video/audio [ATTACH=full], Attachment.php:232-247) calls
+ *     Attachment::canView() = Post::canView() && viewAttachments (Attachment/PostHandler.php:32-46).
+ *     -> key part "cv" (Post::canView()) when the message contains "[attach".
+ *  3. bb_code_tag_quote: $xf.visitor.isIgnoring($attributes.member) (User.php:929-948) switches the
+ *     ignored-content notice and the is-ignored class.
+ *     -> key part "ig": the sorted list of member ids quoted in the message that the visitor ignores
+ *        (computed when the message contains "[quote" and the visitor ignores anyone: every ignored
+ *        id found as a digit run anywhere in the message, so spacing variants such as
+ *        "member : 123" can never slip past).
+ *  4. [MEDIA] with a site that lists cookie_third_parties: CookieConsent::getUnconsentedThirdParties()
+ *     (Html.php:1148-1170) depends only on isGroupConsented('_third_party') (CookieConsent.php:366)
+ *     plus the cookieConsent option (epoch).
+ *     -> key part "tp" when the message contains "[media". The unconsented variant renders an
+ *        <xf:form> that carries the visitor's CSRF token, so it is never stored (see 8).
+ *  5. noFollowUrl = the AUTHOR's isLinkTrusted() (author permission, Html.php:264-272).
+ *     -> key part "lt" (computed for the post author, not the viewer).
+ *  6. Formatter::getLinkClassTarget() (internal/external class, target, rel, image proxy bypass)
+ *     compares the link host with Request::getHost() and the scheme with Request::isSecure()
+ *     (Formatter.php:536-575); smilie and proxy URLs go through request.pather (base URL).
+ *     -> global parts "bu" (getFullBasePath) and "sec" (isSecure).
+ *  7. Admins with the embedTemplateNames option get template-name comments around every template
+ *     (Templater.php:1838-1843). -> global part "etn".
+ *  8. CSRF token: any <xf:form> inside a render embeds $xf.csrf. Generic safety net: a render whose
+ *     HTML contains the request's CSRF token is never stored.
+ *  9. Unfurls ([URL unfurl="true"]): template output depends on the UnfurlResult row (pending,
+ *     title, image, ...) and carries a signed token with \XF::$time that is only used while the
+ *     result is pending (UnfurlResult.php:48-82, js/xf/core.js UnfurlLoader).
+ *     -> key part "uf" (result_id, pending, last_request_date, error_count of every Unfurls entry);
+ *        posts with a pending unfurl are never cached; posts whose unfurl tags were not all
+ *        pre-loaded (the renderer would fall back to a DB lookup, Html.php:1641-1656) are skipped.
+ * 10. fnOembedHash returns '' for guests on POST (Templater.php:3521-3533): the cache only runs on
+ *     GET requests.
+ * 11. lightbox_macros::setup reads and writes the page param 'hasLb' (prints the lightbox phrase
+ *     JSON only for the first lightbox on a page). -> entry flag "l": an entry rendered with hasLb
+ *     unset that set it is only replayed while hasLb is unset; an entry rendered with hasLb already
+ *     set is only replayed while it is set; any other mismatch is a miss that re-renders.
+ * 12. unique_id() (Templater.php:4641-4650) numbers ids per request: a render that advanced the
+ *     counter is never stored. Template errors: a render that logged one is never stored.
+ * 13. Language: phrases (code, spoiler, quote, heading permalink), label_separator, RTL indent
+ *     (Html.php:936). -> global parts "lang" (templater language) and "xlang" (\XF::language()).
+ * 14. Style: template versions and style properties. -> global parts "st" (style id) and "sm"
+ *     (Style::getLastModified()), plus the epoch on Template/StyleProperty/Style saves.
+ * 15. Site-wide settings (censor words, smilies, emoji style, image/link proxy, allowed code
+ *     languages, urlToRichPreview, cookie consent mode, media sites, custom BB codes, phrases,
+ *     templates, add-on state) -> global part "ep" (render epoch, bumped by Listener\Perf on saves
+ *     of those entities and by Setup); JS version -> "js"; XF version -> "xf".
+ * 16. Post data: id, message hash, last_edit_date, attach_count, embed_metadata (image dimensions,
+ *     unfurl ids), attachment rows (id, data id, temp hash, dimensions, file hash) -> per-post parts.
+ * 17. Caller options (bb_code(..., options)) -> part "op" (normalised: scalars as-is, entities as
+ *     class#identifier, arrays recursively; anything else makes the call uncacheable).
+ *
+ * Not covered, by design (documented in the option explain text): third-party add-ons that change
+ * BB code rendering through bb_code_renderer / bb_code_rules listeners, Html renderer class
+ * extensions, templater_template_post_render listeners on the bb_code_tag_* templates, custom media
+ * sites with PHP callbacks or embed templates that read $xf.visitor, and custom BB codes. Custom
+ * BB codes and unknown tags are excluded by the tag whitelist (only tags known to the 'post'
+ * rule set count, so plain text such as "[sic]" does not disqualify a message).
+ * [EMBED] is not in the default whitelist: it renders other content through canViewEmbed() for
+ * the visitor (Html.php:1789-1832). sub/sup are not core tags and were dropped from the default.
+ */
+final class RenderCache
+{
+	public const string KEY_PREFIX = 'uss_acc_rc_';
+
+	/**
+	 * Bump when the stored entry format changes, or when the key recipe changes in a way that could
+	 * map an old key to a different meaning (a recipe change that alters every key needs no bump).
+	 */
+	public const int FORMAT = 2;
+
+	public const string SIMPLE_CACHE_ADDON = 'USS/Accelerator';
+
+	public const string SIMPLE_CACHE_KEY = 'renderEpoch';
+
+	/** Cache context an operator may configure in config.php; falls back to the global cache. */
+	public const string CACHE_CONTEXT = 'ussAccRender';
+
+	public const string DEFAULT_TAGS ='b,i,u,s,color,font,size,url,email,img,quote,code,icode,php,html,plain,list,*,left,center,right,justify,indent,user,attach,media,spoiler,ispoiler,heading,table,tr,th,td,hr';
+
+	private static int $hits = 0;
+
+	private static int $misses = 0;
+
+	private static int $skips = 0;
+
+	private static ?bool $enabled = null;
+
+	/** ussAccRenderCacheMaxBytes, read once by isEnabled() (store() runs once per miss). */
+	private static int $maxBytes = 0;
+
+	private static ?AdapterInterface $cache = null;
+
+	/** Set after a cache error: no further cache calls in this request. */
+	private static bool $broken = false;
+
+	/** @var array<string, true>|null */
+	private static ?array $whitelist = null;
+
+	/** @var \WeakMap<AccTemplater, array{0: string, 1: string}>|null probe and key per templater */
+	private static ?\WeakMap $globalKeys = null;
+
+	private static ?bool $thirdPartyConsent = null;
+
+	/** @var array<int|string, mixed>|null */
+	private static ?array $visitorIgnored = null;
+
+	/**
+	 * Posts recorded from the thread view reply, fetched with one getItems() on the first lookup.
+	 *
+	 * @var array<int, Post>
+	 */
+	private static array $batchPosts = [];
+
+	private static bool $batchDone = false;
+
+	/** @var array<string, CacheItemInterface> */
+	private static array $prefetched = [];
+
+	/**
+	 * Key memo per post id, so the batch and the render do not hash the same message twice.
+	 *
+	 * @var array<int, array{0: string, 1: array, 2: string|null}>
+	 */
+	private static array $keyMemo = [];
+
+	/** @var array<string, array> key => entry, written after the flush */
+	private static array $pendingWrites = [];
+
+	private static bool $flushQueued = false;
+
+	/**
+	 * @return array{hits: int, misses: int, skips: int}
+	 */
+	public static function getCounters(): array
+	{
+		return ['hits' => self::$hits, 'misses' => self::$misses, 'skips' => self::$skips];
+	}
+
+	/**
+	 * Feature switch for this request: options on, public app, GET, cache configured. Memoised.
+	 */
+	public static function isEnabled(): bool
+	{
+		if (self::$enabled !== null)
+		{
+			return self::$enabled && !self::$broken;
+		}
+
+		$enabled = false;
+
+		try
+		{
+			$options = \XF::options();
+			if (!empty($options['ussAccEnabled']) && !empty($options['ussAccRenderCache']))
+			{
+				$app = \XF::app();
+				if ($app instanceof PubApp && $app->request()->isGet())
+				{
+					$cache = $app->cache(self::CACHE_CONTEXT, true, false);
+					if ($cache instanceof AdapterInterface)
+					{
+						self::$cache = $cache;
+						self::$maxBytes = (int) ($options['ussAccRenderCacheMaxBytes'] ?? 65536);
+						$enabled = true;
+					}
+				}
+			}
+		}
+		catch (\Throwable $e)
+		{
+			self::fail($e);
+			$enabled = false;
+		}
+
+		self::$enabled = $enabled;
+
+		return $enabled && !self::$broken;
+	}
+
+	/**
+	 * controller_post_dispatch (hint XF\Pub\Controller\ThreadController): remember the posts of a
+	 * thread page so the first post render can fetch every entry with one getItems().
+	 */
+	public static function recordReply(AbstractReply $reply): void
+	{
+		if (!$reply instanceof View || !self::isEnabled())
+		{
+			return;
+		}
+
+		$posts = $reply->getParam('posts');
+		if (is_iterable($posts))
+		{
+			foreach ($posts AS $post)
+			{
+				if ($post instanceof Post && $post->post_id)
+				{
+					self::$batchPosts[$post->post_id] = $post;
+				}
+			}
+		}
+
+		$pinned = $reply->getParam('pinnedPost');
+		if ($pinned instanceof Post && $pinned->post_id)
+		{
+			self::$batchPosts[$pinned->post_id] = $pinned;
+		}
+
+		if (self::$batchPosts)
+		{
+			self::$batchDone = false;
+		}
+	}
+
+	/**
+	 * @return array{key: string, entry: array|null}|null null = not cacheable, render through core
+	 */
+	public static function lookup(AccTemplater $templater, $bbCode, Post $post, array $options): ?array
+	{
+		if (!is_string($bbCode))
+		{
+			self::$skips++;
+
+			return null;
+		}
+
+		$key = self::keyFor($templater, $post, $bbCode, $options);
+		if ($key === null)
+		{
+			self::$skips++;
+
+			return null;
+		}
+
+		if (!self::$batchDone && self::$batchPosts)
+		{
+			self::prefetchBatch($templater);
+		}
+
+		if (self::$broken)
+		{
+			self::$skips++;
+
+			return null;
+		}
+
+		if (isset(self::$prefetched[$key]))
+		{
+			$item = self::$prefetched[$key];
+			unset(self::$prefetched[$key]);
+		}
+		else
+		{
+			try
+			{
+				$item = self::$cache->getItem($key);
+			}
+			catch (\Throwable $e)
+			{
+				self::fail($e);
+				self::$skips++;
+
+				return null;
+			}
+		}
+
+		$entry = null;
+		try
+		{
+			if ($item->isHit())
+			{
+				$value = $item->get();
+				if (self::isUsableEntry($value, $templater))
+				{
+					$entry = $value;
+				}
+			}
+		}
+		catch (\Throwable $e)
+		{
+			self::fail($e);
+			self::$skips++;
+
+			return null;
+		}
+
+		if ($entry !== null)
+		{
+			self::$hits++;
+		}
+		else
+		{
+			self::$misses++;
+		}
+
+		return ['key' => $key, 'entry' => $entry];
+	}
+
+	/**
+	 * Queue a freshly rendered entry for writing after the flush.
+	 *
+	 * @param array{key: string, entry: array|null} $context
+	 * @param array|null $sideEffects from Templater::ussAccDiff(); null = unsafe to store
+	 */
+	public static function store(array $context, string $html, ?array $sideEffects): void
+	{
+		if ($sideEffects === null || self::$broken)
+		{
+			return;
+		}
+
+		if (self::$maxBytes > 0 && strlen($html) > self::$maxBytes)
+		{
+			return;
+		}
+
+		if (self::containsCsrfToken($html))
+		{
+			return;
+		}
+
+		$entry = $sideEffects;
+		$entry['v'] = self::FORMAT;
+		$entry['h'] = $html;
+
+		self::$pendingWrites[$context['key']] = $entry;
+
+		if (!self::$flushQueued)
+		{
+			self::$flushQueued = true;
+			Defer::push(static function (): void
+			{
+				self::writePending();
+			}, 'ussAccRenderCacheWrite');
+		}
+	}
+
+	/**
+	 * Raise the render epoch now. Used by Setup and by the deferred entity listener.
+	 */
+	public static function bumpEpoch(): void
+	{
+		$simpleCache = \XF::app()->simpleCache();
+		$old = (int) $simpleCache->getValue(self::SIMPLE_CACHE_ADDON, self::SIMPLE_CACHE_KEY);
+		$new = \XF::$time > $old ? \XF::$time : $old + 1;
+		$simpleCache->setValue(self::SIMPLE_CACHE_ADDON, self::SIMPLE_CACHE_KEY, $new);
+	}
+
+	/**
+	 * Raise the render epoch once, after the current transaction, however many entities change.
+	 */
+	public static function queueEpochBump(): void
+	{
+		\XF::runOnce('ussAccRenderEpoch', static function (): void
+		{
+			self::bumpEpoch();
+		});
+	}
+
+	public static function fail(\Throwable $e): void
+	{
+		if (!self::$broken)
+		{
+			// Log once per request: a Valkey outage must not write one log entry per post.
+			\XF::logException($e, false, 'USS Accelerator: ');
+		}
+
+		self::$broken = true;
+	}
+
+	private static function writePending(): void
+	{
+		$writes = self::$pendingWrites;
+		self::$pendingWrites = [];
+
+		if (!$writes || self::$broken || !self::$cache)
+		{
+			return;
+		}
+
+		$ttl = (int) (\XF::options()['ussAccRenderCacheTtl'] ?? 14400);
+		if ($ttl <= 0)
+		{
+			$ttl = 14400;
+		}
+
+		$cache = self::$cache;
+		foreach ($writes AS $key => $entry)
+		{
+			try
+			{
+				// set() before expiresAfter(): SV RedisCache's DeferredCacheItem would otherwise
+				// resolve (GET) the item inside expiresAfter() (SV SymfonyCache/DeferredCacheItem.php).
+				// getItem() + save() rather than reusing the getItems() item: SV's getItems() returns
+				// items whose key lacks the namespace prefix, so saving those would write elsewhere.
+				$item = $cache->getItem($key);
+				$item->set($entry);
+				$item->expiresAfter($ttl);
+				$cache->save($item);
+			}
+			catch (\Throwable $e)
+			{
+				self::fail($e);
+
+				return;
+			}
+		}
+	}
+
+	private static function prefetchBatch(AccTemplater $templater): void
+	{
+		self::$batchDone = true;
+		$posts = self::$batchPosts;
+		self::$batchPosts = [];
+
+		$keys = [];
+		foreach ($posts AS $post)
+		{
+			try
+			{
+				$message = $post->message;
+				if (!is_string($message))
+				{
+					continue;
+				}
+
+				$key = self::keyFor($templater, $post, $message, []);
+				if ($key !== null && !isset(self::$prefetched[$key]))
+				{
+					$keys[] = $key;
+				}
+			}
+			catch (\Throwable $e)
+			{
+				self::fail($e);
+
+				return;
+			}
+		}
+
+		if (!$keys)
+		{
+			return;
+		}
+
+		try
+		{
+			foreach (self::$cache->getItems($keys) AS $key => $item)
+			{
+				self::$prefetched[(string) $key] = $item;
+			}
+		}
+		catch (\Throwable $e)
+		{
+			self::fail($e);
+		}
+	}
+
+	private static function isUsableEntry($value, AccTemplater $templater): bool
+	{
+		if (!is_array($value) || ($value['v'] ?? null) !== self::FORMAT || !isset($value['h']) || !is_string($value['h']))
+		{
+			return false;
+		}
+
+		$lightbox = (int) ($value['l'] ?? 0);
+		if ($lightbox === 0)
+		{
+			return true;
+		}
+
+		$hasLb = !empty($templater->pageParams['hasLb']);
+
+		return $lightbox === 1 ? $hasLb : !$hasLb;
+	}
+
+	private static function containsCsrfToken(string $html): bool
+	{
+		$container = \XF::app()->container();
+		if (!$container->isCached('csrf.token'))
+		{
+			// Nothing in this request has asked for the token, so no render can contain it.
+			return false;
+		}
+
+		$token = (string) $container['csrf.token'];
+		$comma = strpos($token, ',');
+		$secret = $comma === false ? $token : substr($token, $comma + 1);
+
+		return $secret !== '' && strpos($html, $secret) !== false;
+	}
+
+	/**
+	 * @return string|null null = this call is not cacheable
+	 */
+	private static function keyFor(AccTemplater $templater, Post $post, string $bbCode, array $options): ?string
+	{
+		$postId = (int) $post->post_id;
+		if (!$postId || !$post->exists() || trim($bbCode) === '')
+		{
+			return null;
+		}
+
+		$memo = self::$keyMemo[$postId] ?? null;
+		if ($memo !== null && $memo[0] === $bbCode && $memo[1] === $options)
+		{
+			return $memo[2];
+		}
+
+		$key = self::buildKey($templater, $post, $bbCode, $options);
+		self::$keyMemo[$postId] = [$bbCode, $options, $key];
+
+		return $key;
+	}
+
+	private static function buildKey(AccTemplater $templater, Post $post, string $bbCode, array $options): ?string
+	{
+		if (!self::tagsAllowed($bbCode))
+		{
+			return null;
+		}
+
+		$optionsPart = self::normalise($options);
+		if ($optionsPart === false)
+		{
+			return null;
+		}
+
+		$parts = [
+			'g' => self::globalKey($templater),
+			'id' => (int) $post->post_id,
+			// xxh128 for the message (the only large input; several times cheaper than sha1). Only
+			// the post's author controls it, and the post id is a separate key part, so a crafted
+			// collision could only ever alias two versions of the author's own post at the same
+			// last_edit_date. The final key stays sha1 over the small JSON below.
+			'm' => hash('xxh128', $bbCode),
+			'ed' => (int) $post->last_edit_date,
+			'ac' => (int) $post->attach_count,
+			'em' => $post->embed_metadata ? json_encode($post->embed_metadata) : '',
+			'op' => $optionsPart,
+		];
+
+		$author = $post->User;
+		$parts['lt'] = ($author && $author->isLinkTrusted()) ? 1 : 0;
+
+		$thread = $post->Thread;
+		$parts['va'] = ($thread && $thread->canViewAttachments()) ? 1 : 0;
+
+		$lower = strtolower($bbCode);
+
+		if ($post->attach_count)
+		{
+			$attachments = [];
+			foreach ($post->Attachments AS $attachment)
+			{
+				$data = $attachment->Data;
+				$attachments[] = $attachment->attachment_id . ':' . $attachment->data_id . ':' . $attachment->temp_hash
+					. ($data
+						? ':' . $data->file_hash . ':' . $data->width . 'x' . $data->height
+							. ':' . $data->thumbnail_width . 'x' . $data->thumbnail_height . ':' . ($data->thumbnail_retina ? 1 : 0)
+							. ':' . $data->filename . ':' . $data->file_path
+						: ''
+					);
+			}
+			sort($attachments);
+			$parts['at'] = $attachments;
+		}
+
+		if (strpos($lower, '[attach') !== false)
+		{
+			$parts['cv'] = $post->canView() ? 1 : 0;
+		}
+
+		if (strpos($lower, 'unfurl=') !== false)
+		{
+			$unfurls = $post->Unfurls;
+			if (!is_iterable($unfurls))
+			{
+				return null;
+			}
+
+			$signature = [];
+			foreach ($unfurls AS $unfurl)
+			{
+				if ($unfurl->pending)
+				{
+					// Its markup carries a 60 s token that the client uses to fetch the preview.
+					return null;
+				}
+
+				$signature[] = $unfurl->result_id . ':' . $unfurl->last_request_date . ':' . $unfurl->error_count;
+			}
+
+			if (count($signature) < substr_count($lower, 'unfurl='))
+			{
+				// Not every unfurl was pre-loaded: the renderer would look the rest up itself.
+				return null;
+			}
+
+			sort($signature);
+			$parts['uf'] = $signature;
+		}
+
+		if (strpos($lower, '[media') !== false)
+		{
+			$parts['tp'] = self::thirdPartyConsent() ? 1 : 0;
+		}
+
+		if (strpos($lower, '[quote') !== false)
+		{
+			$ignored = self::visitorIgnored();
+			if ($ignored)
+			{
+				// Core accepts any spacing around the attribute (Html.php:1235-1243 explodes
+				// on ',' and ':' and trims both sides), so do not try to parse it: every ignored id
+				// that appears anywhere in the message as a digit run joins the key. That can only
+				// over-segment (harmless), never under-segment. isIgnoring() needs the trimmed value
+				// to be exactly that id (isset($ignored[$value]), User.php:929-948), which is always
+				// a whole digit run in the raw text.
+				$hits = [];
+				if (preg_match_all('/\d+/', $bbCode, $matches))
+				{
+					$hits = array_keys(array_intersect_key($ignored, array_flip($matches[0])));
+					sort($hits);
+				}
+				$parts['ig'] = $hits;
+			}
+		}
+
+		$json = json_encode($parts);
+		if ($json === false)
+		{
+			// Invalid UTF-8 somewhere in the parts: never let two posts share the hash of ''.
+			return null;
+		}
+
+		return self::KEY_PREFIX . sha1($json);
+	}
+
+	/**
+	 * Request-wide key parts, computed once per templater (a second templater in the same request
+	 * may use another style or language). The probe re-checks the parts a templater or the request
+	 * can switch later (setStyle()/setLanguage(), \XF::asVisitor()).
+	 */
+	private static function globalKey(AccTemplater $templater): string
+	{
+		$visitor = \XF::visitor();
+		$style = $templater->getStyle();
+		$language = $templater->getLanguage();
+		$probe = (int) $templater->getStyleId() . '|' . ($language ? (int) $language->getId() : 0)
+			. '|' . (int) \XF::language()->getId() . '|' . (int) $visitor->user_id;
+
+		self::$globalKeys ??= new \WeakMap();
+		$memo = self::$globalKeys[$templater] ?? null;
+		if ($memo !== null && $memo[0] === $probe)
+		{
+			return $memo[1];
+		}
+
+		$app = \XF::app();
+		$request = $app->request();
+		$options = \XF::options();
+
+		$parts = [
+			'f' => self::FORMAT,
+			'xf' => \XF::$versionId,
+			'ep' => (int) $app->simpleCache()->getValue(self::SIMPLE_CACHE_ADDON, self::SIMPLE_CACHE_KEY),
+			'st' => (int) $templater->getStyleId(),
+			'sm' => $style ? (int) $style->getLastModified() : 0,
+			'lang' => $language ? (int) $language->getId() : 0,
+			'xlang' => (int) \XF::language()->getId(),
+			'js' => $templater->ussAccJsVersion(),
+			'bu' => $request->getFullBasePath(),
+			'sec' => $request->isSecure() ? 1 : 0,
+			'etn' => ($visitor->is_admin && !empty($options['embedTemplateNames'])) ? 1 : 0,
+		];
+
+		$json = json_encode($parts);
+		if ($json === false)
+		{
+			throw new \RuntimeException('Cannot encode the render cache key parts.');
+		}
+
+		$key = sha1($json);
+		self::$globalKeys[$templater] = [$probe, $key];
+
+		return $key;
+	}
+
+	private static function thirdPartyConsent(): bool
+	{
+		if (self::$thirdPartyConsent === null)
+		{
+			self::$thirdPartyConsent = \XF::app()->cookieConsent()->isThirdPartyConsented('');
+		}
+
+		return self::$thirdPartyConsent;
+	}
+
+	/**
+	 * @return array<int|string, mixed> the visitor's ignored users (user_id => name)
+	 */
+	private static function visitorIgnored(): array
+	{
+		if (self::$visitorIgnored === null)
+		{
+			$ignored = [];
+			$visitor = \XF::visitor();
+			if ($visitor->user_id && $visitor->Profile)
+			{
+				$list = $visitor->Profile->ignored;
+				if (is_array($list))
+				{
+					$ignored = $list;
+				}
+			}
+			self::$visitorIgnored = $ignored;
+		}
+
+		return self::$visitorIgnored;
+	}
+
+	/**
+	 * Every BB code tag the 'post' rule set knows must be in the whitelist.
+	 */
+	private static function tagsAllowed(string $bbCode): bool
+	{
+		if (strpos($bbCode, '[') === false)
+		{
+			return true;
+		}
+
+		if (!preg_match_all('#\[/?([a-z0-9_*]+)#i', $bbCode, $matches))
+		{
+			return true;
+		}
+
+		$whitelist = self::whitelist();
+		$rules = \XF::app()->bbCode()->rules('post');
+
+		$seen = [];
+		foreach ($matches[1] AS $name)
+		{
+			$name = strtolower($name);
+			if (isset($seen[$name]) || isset($whitelist[$name]))
+			{
+				continue;
+			}
+			$seen[$name] = true;
+
+			if ($rules->getTag($name) !== null)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * @return array<string, true>
+	 */
+	private static function whitelist(): array
+	{
+		if (self::$whitelist === null)
+		{
+			$raw = (string) (\XF::options()['ussAccRenderCacheTags'] ?? self::DEFAULT_TAGS);
+			$list = [];
+			foreach (explode(',', $raw) AS $tag)
+			{
+				$tag = strtolower(trim($tag));
+				if ($tag !== '')
+				{
+					$list[$tag] = true;
+				}
+			}
+			self::$whitelist = $list;
+		}
+
+		return self::$whitelist;
+	}
+
+	/**
+	 * Normalise render options for hashing: scalars as-is, entities as class#identifier, arrays
+	 * recursively (sorted by key). Returns false for anything else.
+	 *
+	 * @return mixed|false
+	 */
+	private static function normalise($value)
+	{
+		if ($value === null || is_bool($value) || is_int($value) || is_float($value) || is_string($value))
+		{
+			return $value;
+		}
+
+		if (is_array($value))
+		{
+			$out = [];
+			foreach ($value AS $k => $v)
+			{
+				$n = self::normalise($v);
+				if ($n === false && $v !== false)
+				{
+					return false;
+				}
+				$out[$k] = $n;
+			}
+			ksort($out);
+
+			return $out;
+		}
+
+		if ($value instanceof Entity)
+		{
+			return get_class($value) . '#' . json_encode($value->getIdentifierValues());
+		}
+
+		return false;
+	}
+}

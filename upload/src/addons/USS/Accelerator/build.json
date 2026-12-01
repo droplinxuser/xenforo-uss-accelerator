@@ -1,0 +1,7 @@
+{
+    "additional_files": [
+        "js/uss/accelerator"
+    ],
+    "minify": false,
+    "rollup": false
+}

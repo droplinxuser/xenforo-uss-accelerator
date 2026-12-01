@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="utf-8"?>
+<options>
+  <option option_id="ussAccActivityInterval" edit_format="spinbox" data_type="unsigned_integer" advanced="0">
+    <default_value>60</default_value>
+    <edit_format_params>min=0
+max=900
+units={{ phrase('units_seconds') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="130"/>
+  </option>
+  <option option_id="ussAccDeferThreadWrites" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="120"/>
+  </option>
+  <option option_id="ussAccEarlyFlush" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="110"/>
+  </option>
+  <option option_id="ussAccEmojiFastPath" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="150"/>
+  </option>
+  <option option_id="ussAccEnabled" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="100"/>
+  </option>
+  <option option_id="ussAccRealtime" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>0</default_value>
+    <relation group_id="ussAccelerator" display_order="300"/>
+  </option>
+  <option option_id="ussAccRealtimeApiKey" edit_format="textbox" data_type="string" advanced="0">
+    <default_value></default_value>
+    <relation group_id="ussAccelerator" display_order="330"/>
+  </option>
+  <option option_id="ussAccRealtimeApiUrl" edit_format="textbox" data_type="string" validation_class="USS\Accelerator\Realtime\Config" validation_method="verifyApiUrlOption" advanced="0">
+    <default_value>http://127.0.0.1:8000/api</default_value>
+    <relation group_id="ussAccelerator" display_order="320"/>
+  </option>
+  <option option_id="ussAccRealtimeChannelPrefix" edit_format="textbox" data_type="string" advanced="1">
+    <default_value>xf</default_value>
+    <relation group_id="ussAccelerator" display_order="360"/>
+  </option>
+  <option option_id="ussAccRealtimeSecret" edit_format="textbox" data_type="string" advanced="0">
+    <default_value></default_value>
+    <relation group_id="ussAccelerator" display_order="340"/>
+  </option>
+  <option option_id="ussAccRealtimeThreads" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="370"/>
+  </option>
+  <option option_id="ussAccRealtimeTokenTtl" edit_format="spinbox" data_type="positive_integer" advanced="1">
+    <default_value>3600</default_value>
+    <edit_format_params>min=300
+max=86400
+step=60
+units={{ phrase('units_seconds') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="350"/>
+  </option>
+  <option option_id="ussAccRealtimeWsUrl" edit_format="textbox" data_type="string" advanced="0">
+    <default_value></default_value>
+    <relation group_id="ussAccelerator" display_order="310"/>
+  </option>
+  <option option_id="ussAccRenderCache" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="160"/>
+  </option>
+  <option option_id="ussAccRenderCacheMaxBytes" edit_format="spinbox" data_type="unsigned_integer" advanced="0">
+    <default_value>65536</default_value>
+    <edit_format_params>min=0
+units={{ phrase('uss_acc_units_bytes') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="162"/>
+  </option>
+  <option option_id="ussAccRenderCacheTags" edit_format="textbox" data_type="string" advanced="1">
+    <default_value>b,i,u,s,color,font,size,url,email,img,quote,code,icode,php,html,plain,list,*,left,center,right,justify,indent,user,attach,media,spoiler,ispoiler,heading,table,tr,th,td,hr</default_value>
+    <relation group_id="ussAccelerator" display_order="163"/>
+  </option>
+  <option option_id="ussAccRenderCacheTtl" edit_format="spinbox" data_type="positive_integer" advanced="0">
+    <default_value>14400</default_value>
+    <edit_format_params>min=60
+units={{ phrase('units_seconds') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="161"/>
+  </option>
+  <option option_id="ussAccServerTiming" edit_format="radio" data_type="string" advanced="0">
+    <default_value>off</default_value>
+    <edit_format_params>off={{ phrase('disabled') }}
+admin={{ phrase('uss_acc_administrators_only') }}
+all={{ phrase('uss_acc_all_members') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="190"/>
+  </option>
+  <option option_id="ussAccSessionElision" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="140"/>
+  </option>
+  <option option_id="ussAccSpa" edit_format="radio" data_type="string" advanced="0">
+    <default_value>members</default_value>
+    <edit_format_params>off={{ phrase('uss_acc_spa_mode_off') }}
+members={{ phrase('uss_acc_spa_mode_members') }}
+all={{ phrase('uss_acc_spa_mode_all') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="200"/>
+  </option>
+  <option option_id="ussAccSpaExclude" edit_format="textbox" data_type="string" advanced="0">
+    <default_value>/attachments/
+/account/upgrades
+/misc/contact</default_value>
+    <edit_format_params>rows=5</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="210"/>
+  </option>
+  <option option_id="ussAccSpaReloadAfter" edit_format="spinbox" data_type="unsigned_integer" advanced="0">
+    <default_value>50</default_value>
+    <edit_format_params>min=0
+max=1000</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="230"/>
+  </option>
+  <option option_id="ussAccSpaSidebarWidgets" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="220"/>
+  </option>
+  <option option_id="ussAccSpaStyleIds" edit_format="textbox" data_type="string" advanced="0">
+    <default_value></default_value>
+    <relation group_id="ussAccelerator" display_order="240"/>
+  </option>
+  <option option_id="ussAccSpaPageChangeJs" edit_format="textbox" data_type="string" advanced="1">
+    <default_value></default_value>
+    <edit_format_params>rows=6</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="250"/>
+  </option>
+  <option option_id="ussAccSpeculation" edit_format="radio" data_type="string" advanced="0">
+    <default_value>conservative</default_value>
+    <edit_format_params>off={{ phrase('uss_acc_spa_mode_off') }}
+conservative={{ phrase('uss_acc_speculation_conservative') }}
+moderate={{ phrase('uss_acc_speculation_moderate') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="260"/>
+  </option>
+  <option option_id="ussAccSpaAnalytics" edit_format="radio" data_type="string" advanced="0">
+    <default_value>history</default_value>
+    <edit_format_params>history={{ phrase('uss_acc_analytics_history') }}
+gtag={{ phrase('uss_acc_analytics_gtag') }}
+datalayer={{ phrase('uss_acc_analytics_datalayer') }}
+off={{ phrase('uss_acc_spa_mode_off') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="270"/>
+  </option>
+  <option option_id="ussAccViewTransitions" edit_format="radio" data_type="string" advanced="0">
+    <default_value>off</default_value>
+    <edit_format_params>off={{ phrase('uss_acc_spa_mode_off') }}
+spa={{ phrase('uss_acc_view_transitions_spa') }}
+all={{ phrase('uss_acc_view_transitions_all') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="280"/>
+  </option>
+</options>

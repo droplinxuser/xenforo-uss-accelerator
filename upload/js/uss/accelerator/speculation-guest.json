@@ -1,0 +1,50 @@
+{
+	"prefetch": [
+		{
+			"source": "document",
+			"where": {
+				"and": [
+					{
+						"href_matches": [
+							"/",
+							"/forums/*",
+							"/threads/*",
+							"/categories/*",
+							"/tags/*",
+							"/whats-new/"
+						]
+					},
+					{
+						"not": {
+							"href_matches": [
+								"/threads/*/reply",
+								"/threads/*/watch",
+								"/threads/*/report",
+								"/threads/*/edit",
+								"/threads/*/delete",
+								"/forums/*/post-thread",
+								"/forums/*/watch",
+								"/forums/*/mark-read",
+								"/tags/*/edit"
+							]
+						}
+					},
+					{
+						"not": {
+							"href_matches": {
+								"pathname": "/*",
+								"search": "*_xfToken=*"
+							}
+						}
+					},
+					{
+						"not": {
+							"selector_matches": "[data-xf-click], [data-uss-spa=\"false\"], [rel~=\"nofollow\"], [download], [target=\"_blank\"], [href*=\"?t=\"], [href*=\"&t=\"], .js-noSpeculate"
+						}
+					}
+				]
+			},
+			"eagerness": "conservative"
+		}
+	]
+}

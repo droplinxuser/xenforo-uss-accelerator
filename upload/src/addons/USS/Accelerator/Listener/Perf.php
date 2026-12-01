@@ -1,0 +1,130 @@
+<?php
+
+namespace USS\Accelerator\Listener;
+
+use USS\Accelerator\Defer;
+use USS\Accelerator\RenderCache;
+use USS\Accelerator\Timing;
+use XF\Entity\Option;
+use XF\Http\Response;
+use XF\Mvc\Controller;
+use XF\Mvc\Dispatcher;
+use XF\Mvc\Entity\Entity;
+use XF\Mvc\ParameterBag;
+use XF\Mvc\Renderer\AbstractRenderer;
+use XF\Mvc\Reply\AbstractReply;
+use XF\Mvc\RouteMatch;
+use XF\Pub\App as PubApp;
+
+/**
+ * Code event listeners for Feature A (DESIGN.md A1, A6, A7). Every method fails open.
+ */
+class Perf
+{
+	/**
+	 * app_pub_complete (src/XF/Pub/App.php:523), after the session save: Server-Timing headers,
+	 * then register the post-response flush.
+	 */
+	public static function appPubComplete(PubApp $app, Response &$response): void
+	{
+		try
+		{
+			Timing::apply($app, $response);
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+		}
+
+		try
+		{
+			Defer::arm($app, $response);
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+		}
+	}
+
+	/**
+	 * dispatcher_pre_dispatch (src/XF/Mvc/Dispatcher.php:96, fired only from Dispatcher::run(),
+	 * which only XF\App::run() calls): this request will reach app_pub_complete, so Defer may hold
+	 * closures for the post-response flush.
+	 */
+	public static function dispatcherPreDispatch(Dispatcher $dispatcher, RouteMatch $routeMatch): void
+	{
+		Defer::markDispatching();
+	}
+
+	/**
+	 * dispatcher_pre_render (src/XF/Mvc/Dispatcher.php:407). No hint exists for this event; it
+	 * fires once per request and returns after one memoised option check when timing is off.
+	 */
+	public static function dispatcherPreRender(Dispatcher $dispatcher, AbstractReply $reply, $responseType): void
+	{
+		Timing::renderStart();
+	}
+
+	/**
+	 * dispatcher_post_render (src/XF/Mvc/Dispatcher.php:421).
+	 */
+	public static function dispatcherPostRender(Dispatcher $dispatcher, &$content, AbstractReply $reply, AbstractRenderer $renderer, Response $response): void
+	{
+		Timing::renderEnd();
+	}
+
+	/**
+	 * controller_post_dispatch, hint XF\Pub\Controller\ThreadController (Mvc/Controller.php:390):
+	 * record the page's posts for the batched render-cache fetch.
+	 */
+	public static function threadPostDispatch(Controller $controller, $action, ParameterBag $params, AbstractReply &$reply): void
+	{
+		try
+		{
+			RenderCache::recordReply($reply);
+		}
+		catch (\Throwable $e)
+		{
+			RenderCache::fail($e);
+		}
+	}
+
+	/**
+	 * entity_post_save, hinted once per entity class whose changes can alter rendered post HTML
+	 * (BbCode, BbCodeMediaSite, Smilie, Option, Phrase, Style, StyleProperty, Template,
+	 * TemplateModification, Language, AddOn). Fires inside the save transaction
+	 * (Mvc/Entity/Entity.php:1336, commit at 1348-1351), so the bump is queued with \XF::runOnce()
+	 * under one key: a style import that saves thousands of templates bumps the epoch once.
+	 */
+	public static function renderEpochSave(Entity $entity): void
+	{
+		try
+		{
+			if ($entity instanceof Option && !$entity->isChanged('option_value'))
+			{
+				return;
+			}
+
+			RenderCache::queueEpochBump();
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+		}
+	}
+
+	/**
+	 * entity_post_delete, same hints as renderEpochSave (Mvc/Entity/Entity.php:1733).
+	 */
+	public static function renderEpochDelete(Entity $entity): void
+	{
+		try
+		{
+			RenderCache::queueEpochBump();
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+		}
+	}
+}

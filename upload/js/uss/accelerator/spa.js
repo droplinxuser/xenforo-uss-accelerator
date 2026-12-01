@@ -1,0 +1,3048 @@
+/**
+ * USS Accelerator, Feature B: SPA navigation for XenForo 2.3 (XF.UssAcc.Spa).
+ *
+ * A same-site link click (or a GET form submit) fetches "<url>?_ussSpa=1" (plain fetch, same-origin
+ * credentials, no X-Requested-With, no _xfToken, no purpose header).  The server answers with XF's
+ * JSON page structure whose html.content is the PAGE_CONTAINER .p-body-inner region (minus notices)
+ * plus a `uss` block with the page chrome data.  The region is swapped through XF.setupHtmlInsert,
+ * so CSS, JS, inline scripts and jsState go through XenForo's normal loader.
+ *
+ * Every failure (unexpected status, non-JSON, unexpected shape, other user / style / language /
+ * asset revision, exception, timeout) falls back to a normal navigation, so the worst case is the
+ * page load the click would have caused anyway.  Error pages (404, 403 ...) are shown in place, a
+ * 502 / 504 is retried once, and a network failure while offline keeps the page with a notice.
+ *
+ * Warm fetches (DESIGN.md B2 item 1 as amended by B3 item 2): members on mousedown / touchstart
+ * only, guests (when the SPA handles guests) also on a 75 ms hover.  A member warm fetch IS the
+ * navigation request (no prefetch marker exists or is honoured), so the server marks the thread and
+ * its alerts read exactly as for the click that nearly always follows.
+ *
+ * Events on document (each also carries its data as event.detail):
+ *  - uss-acc:start      {url, mode, popstate}, cancelable: preventDefault() or detail.url = null
+ *                       makes this navigation a normal page load
+ *  - uss-acc:cleanup    {url, nodes}  old frame nodes, just before they are removed
+ *  - uss-acc:loaded     {url, nodes}  new frame nodes inserted and activated
+ *  - uss-acc:navigated  {url, title, template, cold, popstate, fromCache, adSlots, uss}, also once
+ *                       for the first (cold) page load with cold: true
+ * XF.UssAcc.Spa.onPage(target, type, fn) adds a listener for the current page only: it still gets
+ * the next uss-acc:cleanup and is removed right after it.
+ */
+((window, document) =>
+{
+	'use strict'
+
+	if (!window.XF || typeof XF.on !== 'function' || typeof XF.setupHtmlInsert !== 'function'
+		|| !XF.History || !window.fetch || !window.AbortController || !window.DOMParser
+		|| !window.URL || !window.Map || !window.history || typeof window.history.pushState !== 'function')
+	{
+		return
+	}
+
+	XF.UssAcc = XF.UssAcc || {}
+	if (XF.UssAcc.Spa)
+	{
+		return
+	}
+
+	XF.UssAcc.Spa = (() =>
+	{
+		const PARAM = '_ussSpa'
+		// DESIGN.md B3 item 3: a fragment fetched by a warm or a navigation is reused by a link click
+		// for WARM_TTL, and by back / forward only for RESTORE_TTL; memory only, never Web Storage
+		const WARM_TTL = 10000
+		const RESTORE_TTL = 600000
+		const CACHE_MAX_ENTRIES = 20
+		const CACHE_MAX_CHARS = 4 * 1024 * 1024
+		// frames that are never kept for back / forward (private, change often)
+		const NO_CACHE_ROUTE = /^(?:conversations|account)(?:\/|$)/
+		const WARM_MAX_IN_FLIGHT = 2
+		const WARM_MAX_ENTRIES = 6
+		const HOVER_DELAY = 75
+		const TOUCH_HOLD = 60
+		const PROGRESS_DELAY = 300
+		const SAME_URL_WINDOW = 500
+		const RETRY_MIN = 300
+		const RETRY_MAX = 800
+		const ANCHOR_THROTTLE = 1500 // WebKit limits history.replaceState() calls per 30 s
+		const MAX_REDIRECTS = 3
+		const REQUEST_TIMEOUT = 20000
+		// CSS / JS loading before the swap; XF.Loader never reports a failed css.php fetch
+		// (core.js:5638-5677), so a failure only shows up as this timeout
+		const RENDER_TIMEOUT = 6000
+		// page scripts in the frame without async: how long inline code waits for them
+		const BLOCKING_SCRIPT_WAIT = 5000
+		// how long DOMContentLoaded / load listeners added by frame scripts run at once
+		const LATE_LISTENER_WINDOW = 10000
+		const FRAME_START = 'ussAcc:frame'
+		const FRAME_END = '/ussAcc:frame'
+		const SCRIPT_PLACEHOLDER = /^ussAcc:script:(\d+)$/
+		// same tokenisation as XF.scriptMatchRegex (core.js:2337)
+		const SCRIPT_TAG = /<script([^>]*)>([\s\S]*?)<\/script>/gi
+		const SCRIPT_SRC = /(?:^|\s)src\s*=/i
+		const SCRIPT_TYPE = /(?:^|\s)type\s*=\s*("|'|)([^"' ;>]+)/i
+		const JS_TYPE = /^(?:text\/javascript|text\/ecmascript|application\/javascript|application\/ecmascript|module)$/i
+		const OPT_OUT = '[data-uss-spa="false"], [data-uss-spa="off"]'
+		const AD_SLOT = '[data-uss-ad]'
+
+		// route prefixes (relative to the board root) that are never SPA navigations: auth, state
+		// changes, the ACP, choosers that need a full reload, payments and non-page resources
+		const ALWAYS_EXCLUDED = [
+			'admin.php', 'install/', 'job.php', 'css.php',
+			'login', 'logout', 'register', 'lost-password',
+			'misc/style', 'misc/language', 'misc/cookies',
+			'account/security', 'account/two-step', 'account/delete', 'account/connected-accounts',
+			'connected-account', 'purchase',
+			'attachments/', 'data/', 'internal_data/', 'uss-acc/',
+		]
+		// file downloads behind extensionless URLs (XFRM resources/x.1/download, XFMG media/x.1/full):
+		// the request itself counts the download, so it must only ever be made once
+		const ALWAYS_EXCLUDED_ROUTES = [
+			/(?:^|\/)download(?:\/|$)/i,
+			/^media\/[^/]+\/full(?:\/|$)/i,
+		]
+		const FILE_EXTENSION = /\.(?:jpe?g|png|gif|webp|avif|bmp|svg|ico|pdf|zip|rar|7z|gz|tgz|bz2|xz|tar|mp3|m4a|ogg|oga|wav|flac|mp4|m4v|webm|mov|avi|mkv|txt|csv|xml|json|rss|css|js|map|woff2?|ttf|otf|eot)$/i
+		const TOKEN_PARAM = /(?:^|[?&])(?:_xfToken|t)=/
+		const REGEX_META = /[\\^$*+?()[\]{}|]/
+		// DESIGN.md B3 item 12: every head element PAGE_CONTAINER prints from the page's `head`
+		// params and metadata macros (uss.headHtml is rendered from the same params)
+		const HEAD_SELECTOR = [
+			'link[rel="canonical"]', 'link[rel="alternate"]', 'link[rel="prev"]', 'link[rel="next"]',
+			'meta[name="description"]', 'meta[name="robots"]', 'meta[name="referrer"]',
+			'meta[property^="og:"]', 'meta[property^="twitter:"]', 'meta[name^="twitter:"]',
+		].join(', ')
+
+		let enabled = false
+		let config = {}
+		let basePath = '/'
+		let excludePrefixes = []
+		let excludeRegexes = []
+		let navCount = 0
+		let seq = 0
+		let pageSeq = 0
+		let activeRequest = null
+		let currentUrl = ''
+		let currentSection = ''
+		let originalRedirect = null
+		let pageChangeFn // undefined: not compiled yet, null: none
+		let lateDepth = 0
+		let lateUninstall = null
+		let lastStart = { url: '', time: 0 }
+		let hoverTimer = null
+		let hoverLink = null
+		let touchTimer = null
+		let anchorTimer = null
+		let activeTransition = null
+		let pageListeners = []
+		const cache = new Map()
+		const warms = new Map()
+
+		// ################################ helpers ################################
+
+		const stripHash = url => String(url).split('#')[0]
+
+		const toUrl = href =>
+		{
+			try
+			{
+				return new URL(href, window.location.href)
+			}
+			catch (e)
+			{
+				return null
+			}
+		}
+
+		const safeDecode = value =>
+		{
+			try
+			{
+				return decodeURIComponent(value)
+			}
+			catch (e)
+			{
+				return value
+			}
+		}
+
+		const stripParam = url => String(url).replace(
+			new RegExp('([?&])' + PARAM + '=[^&#]*(&|(?=#)|$)'),
+			(match, lead, tail) => (tail === '&' ? lead : '')
+		)
+
+		const selfAndDescendants = (node, selector) =>
+		{
+			if (!node || node.nodeType !== 1)
+			{
+				return []
+			}
+
+			const found = Array.from(node.querySelectorAll(selector))
+			if (node.matches(selector))
+			{
+				found.unshift(node)
+			}
+
+			return found
+		}
+
+		const parseExcludes = text =>
+		{
+			excludePrefixes = []
+			excludeRegexes = []
+
+			String(text || '').split(/\r?\n/).forEach(line =>
+			{
+				line = line.trim()
+				if (!line)
+				{
+					return
+				}
+
+				// "/.../flags" with at least one regex metacharacter is a regular expression;
+				// anything else ("/attachments/", "misc/contact") is a route prefix
+				const match = line.match(/^\/(.+)\/([a-z]*)$/)
+				if (match && REGEX_META.test(match[1]))
+				{
+					try
+					{
+						excludeRegexes.push(new RegExp(match[1], match[2].replace(/[gy]/g, '')))
+					}
+					catch (e)
+					{
+						console.warn('USS Accelerator: invalid SPA exclude pattern', line)
+					}
+					return
+				}
+
+				excludePrefixes.push(line.replace(/^\/+/, ''))
+			})
+		}
+
+		/**
+		 * Route path relative to the board root: "threads/a.1/" for friendly URLs,
+		 * the first query segment for "index.php?threads/a.1/", null outside the board.
+		 */
+		const routeOf = url =>
+		{
+			const path = url.pathname
+			if (path.indexOf(basePath) !== 0)
+			{
+				return (path + '/' === basePath) ? '' : null
+			}
+
+			let route = path.substring(basePath.length)
+			if (route === 'index.php')
+			{
+				const first = url.search.replace(/^\?/, '').split('&')[0]
+				route = first.indexOf('=') === -1 ? safeDecode(first) : ''
+			}
+
+			return route.replace(/^\/+/, '')
+		}
+
+		const isExcluded = (route, url) =>
+		{
+			const prefixes = ALWAYS_EXCLUDED.concat(excludePrefixes)
+			for (const prefix of prefixes)
+			{
+				if (prefix && route.indexOf(prefix) === 0)
+				{
+					return true
+				}
+			}
+			for (const regex of ALWAYS_EXCLUDED_ROUTES)
+			{
+				if (regex.test(route))
+				{
+					return true
+				}
+			}
+
+			const pathAndQuery = url.pathname + url.search
+			for (const regex of excludeRegexes)
+			{
+				regex.lastIndex = 0
+				if (regex.test(pathAndQuery))
+				{
+					return true
+				}
+			}
+
+			return false
+		}
+
+		const canHandle = url =>
+		{
+			if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:'))
+			{
+				return false
+			}
+			if (url.origin !== window.location.origin)
+			{
+				return false
+			}
+
+			const route = routeOf(url)
+			if (route === null)
+			{
+				return false
+			}
+
+			if (/\.php$/i.test(url.pathname) && url.pathname !== basePath + 'index.php')
+			{
+				return false
+			}
+			if (FILE_EXTENSION.test(url.pathname))
+			{
+				return false
+			}
+			if (TOKEN_PARAM.test(url.search))
+			{
+				return false
+			}
+
+			return !isExcluded(route, url)
+		}
+
+		const isHashOnlyChange = url => !!url.hash && stripHash(url.href) === stripHash(window.location.href)
+
+		const isEligibleLink = link =>
+		{
+			const href = link.getAttribute('href') || ''
+			if (!href || href.charAt(0) === '#' || /^\s*javascript:/i.test(href))
+			{
+				return false
+			}
+
+			const target = link.getAttribute('target')
+			if (target && target !== '_self')
+			{
+				return false
+			}
+			if (link.hasAttribute('download'))
+			{
+				return false
+			}
+
+			const rel = (link.getAttribute('rel') || '').toLowerCase().split(/\s+/)
+			if (rel.indexOf('external') !== -1)
+			{
+				return false
+			}
+
+			// data-uss-spa="false" on the link or an ancestor opts out (DESIGN.md B3 item 9)
+			if (link.closest('[data-xf-click], [data-fancybox], .js-lbImage, .js-skipPwaNavIndicator, ' + OPT_OUT))
+			{
+				return false
+			}
+
+			const editable = link.closest('[contenteditable]')
+			if (editable && editable.getAttribute('contenteditable') !== 'false')
+			{
+				return false
+			}
+
+			return true
+		}
+
+		/**
+		 * True when leaving would lose typed input: an editor with content or a changed field of a
+		 * POST form in the page body.  Such clicks are left to the browser (and XF's own handlers).
+		 */
+		const isPageDirty = () =>
+		{
+			const scope = document.querySelector('.p-body-inner') || document.body
+			if (!scope)
+			{
+				return false
+			}
+
+			for (const editor of scope.querySelectorAll('.fr-element'))
+			{
+				if (editor.textContent.trim() !== '' || editor.querySelector('img, video, iframe'))
+				{
+					return true
+				}
+			}
+
+			for (const form of scope.querySelectorAll('form'))
+			{
+				if ((form.getAttribute('method') || 'get').toLowerCase() !== 'post')
+				{
+					continue
+				}
+
+				for (const field of Array.from(form.elements))
+				{
+					if (!field.name || field.disabled)
+					{
+						continue
+					}
+
+					const isText = field.tagName === 'TEXTAREA'
+						|| (field.tagName === 'INPUT' && /^(?:text|search|email|url|tel|number)$/.test(field.type))
+					if (isText && field.value !== field.defaultValue)
+					{
+						return true
+					}
+				}
+			}
+
+			return false
+		}
+
+		const readCurrentSection = () =>
+		{
+			const link = document.querySelector('.p-nav-list .p-navEl.is-selected [data-nav-id]')
+			return link ? (link.getAttribute('data-nav-id') || '') : ''
+		}
+
+		// ################################ events ################################
+
+		/** XF_CustomEvent copies its options onto the event (core.js XF_CustomEvent); `detail` is the shared object. */
+		const makeEvent = (type, detail) => XF.customEvent(type, XF.extendObject({}, detail, { detail }))
+
+		/** Dispatches on document; a throwing listener is reported by the browser and never stops navigation. */
+		const fire = (type, detail) =>
+		{
+			try
+			{
+				return XF.trigger(document, makeEvent(type, detail))
+			}
+			catch (e)
+			{
+				console.error('USS Accelerator SPA:', e)
+				return true
+			}
+		}
+
+		/**
+		 * DESIGN.md B3 item 9: a listener for the current page only.  It is removed when the next SPA
+		 * page replaces this one (just before uss-acc:cleanup), or by calling the returned function.
+		 */
+		const onPage = (target, type, fn) =>
+		{
+			if (!target || typeof type !== 'string' || typeof fn !== 'function')
+			{
+				return () => {}
+			}
+
+			XF.on(target, type, fn)
+			const entry = [target, type, fn]
+			pageListeners.push(entry)
+
+			return () =>
+			{
+				const index = pageListeners.indexOf(entry)
+				if (index !== -1)
+				{
+					pageListeners.splice(index, 1)
+					XF.off(target, type, fn)
+				}
+			}
+		}
+
+		const removePageListeners = () =>
+		{
+			const list = pageListeners
+			pageListeners = []
+			list.forEach(([target, type, fn]) =>
+			{
+				try
+				{
+					XF.off(target, type, fn)
+				}
+				catch (e)
+				{
+					// ignore
+				}
+			})
+		}
+
+		// ################################ fragment cache ################################
+
+		const isCacheableRoute = url =>
+		{
+			const parsed = toUrl(url)
+			const route = parsed ? routeOf(parsed) : null
+			return route !== null && !NO_CACHE_ROUTE.test(route)
+		}
+
+		const cacheGet = (key, maxAge) =>
+		{
+			const entry = cache.get(key)
+			if (!entry)
+			{
+				return null
+			}
+			if (Date.now() - entry.time > RESTORE_TTL)
+			{
+				cache.delete(key)
+				return null
+			}
+
+			return (Date.now() - entry.time <= maxAge) ? entry : null
+		}
+
+		const cacheSet = (key, json, size, time) =>
+		{
+			if (!isCacheableRoute(key))
+			{
+				return
+			}
+
+			cache.delete(key)
+			cache.set(key, { json, time: time || Date.now(), size: Number(size) || 0 })
+
+			let total = 0
+			cache.forEach(entry => { total += entry.size })
+			while (cache.size > CACHE_MAX_ENTRIES || (total > CACHE_MAX_CHARS && cache.size > 1))
+			{
+				const oldest = cache.keys().next().value
+				total -= cache.get(oldest).size
+				cache.delete(oldest)
+			}
+		}
+
+		const clearCache = () =>
+		{
+			cache.clear()
+			abortWarms(null)
+			warms.clear()
+		}
+
+		// ################################ navigation ################################
+
+		const isHttp = url => !!url && (url.protocol === 'http:' || url.protocol === 'https:')
+
+		/**
+		 * A normal page load.  DESIGN.md B3 item 7: only http(s) URLs are ever loaded; anything else
+		 * (javascript:, data:, a malformed redirect target) is dropped.
+		 */
+		const fullLoad = (url, mode) =>
+		{
+			const parsed = toUrl(stripParam(url))
+			if (!isHttp(parsed))
+			{
+				console.warn('USS Accelerator SPA: ignored a non-http navigation target')
+				return
+			}
+
+			const href = parsed.href
+			if (stripHash(href) === stripHash(window.location.href) && href.indexOf('#') !== -1)
+			{
+				window.location.reload()
+			}
+			else if (mode === 'pop' || mode === 'replace')
+			{
+				window.location.replace(href)
+			}
+			else
+			{
+				window.location.assign(href)
+			}
+		}
+
+		const sleep = (ms, signal) => new Promise((resolve, reject) =>
+		{
+			if (signal.aborted)
+			{
+				reject(new DOMException('Aborted', 'AbortError'))
+				return
+			}
+
+			const timer = setTimeout(resolve, ms)
+			signal.addEventListener('abort', () =>
+			{
+				clearTimeout(timer)
+				reject(new DOMException('Aborted', 'AbortError'))
+			}, { once: true })
+		})
+
+		/**
+		 * One fetch.  Resolves to {json, status, size, finalUrl}, to {retry: true} for a 502 / 504,
+		 * or to null when the reply is not an SPA frame (the caller then loads the page normally).
+		 * 4xx JSON replies are frames too: Spa\Renderer frames XF's error pages (DESIGN.md B3 item 8).
+		 */
+		const requestOnce = async (url, abortController) =>
+		{
+			const requestUrl = url + (url.indexOf('?') === -1 ? '?' : '&') + PARAM + '=1'
+			const timer = setTimeout(() => abortController.abort(), REQUEST_TIMEOUT)
+
+			try
+			{
+				const response = await fetch(requestUrl, {
+					method: 'GET',
+					credentials: 'same-origin',
+					headers: { Accept: 'application/json' },
+					signal: abortController.signal,
+				})
+
+				const status = response.status
+				if (status === 502 || status === 504)
+				{
+					try
+					{
+						if (response.body)
+						{
+							response.body.cancel()
+						}
+					}
+					catch (e)
+					{
+						// ignore
+					}
+					return { retry: true }
+				}
+
+				const type = response.headers.get('Content-Type') || ''
+				const isFrameStatus = status === 200 || (status >= 400 && status < 500)
+				if (!isFrameStatus || type.indexOf('application/json') === -1)
+				{
+					// stop the transfer (a file or a full HTML page): the fallback loads it again
+					abortController.abort()
+					return null
+				}
+
+				const text = await response.text()
+				let json = null
+				try
+				{
+					json = JSON.parse(text)
+				}
+				catch (e)
+				{
+					return null
+				}
+				if (!json || typeof json !== 'object')
+				{
+					return null
+				}
+
+				return {
+					json,
+					status,
+					size: text.length,
+					finalUrl: (response.redirected && response.url) ? stripParam(response.url) : null,
+				}
+			}
+			finally
+			{
+				clearTimeout(timer)
+			}
+		}
+
+		/** DESIGN.md B3 item 8: one retry after 300-800 ms of jitter on a 502 / 504, then a normal load. */
+		const request = async (url, abortController) =>
+		{
+			for (let attempt = 0; ; attempt++)
+			{
+				const result = await requestOnce(url, abortController)
+				if (!result || !result.retry)
+				{
+					return result
+				}
+				if (attempt > 0)
+				{
+					return null
+				}
+
+				await sleep(RETRY_MIN + Math.random() * (RETRY_MAX - RETRY_MIN), abortController.signal)
+			}
+		}
+
+		// ################################ warm fetches (intent) ################################
+
+		const isConstrainedNetwork = () =>
+		{
+			const connection = navigator.connection
+			return !!connection && (!!connection.saveData || /(?:^|-)2g$/.test(String(connection.effectiveType || '')))
+		}
+
+		/** A finished warm is dropped once older than WARM_TTL, or at once when it failed. */
+		const isSpentWarm = entry => entry.done && (entry.failed || Date.now() - entry.time > WARM_TTL)
+
+		const abortWarms = exceptKey =>
+		{
+			warms.forEach((warm, key) =>
+			{
+				if (key !== exceptKey && !warm.done)
+				{
+					warm.controller.abort()
+					warms.delete(key)
+				}
+				else if (isSpentWarm(warm))
+				{
+					warms.delete(key)
+				}
+			})
+		}
+
+		/**
+		 * Starts a warm fetch for a link the visitor is about to follow (DESIGN.md B2 item 1, B3 items
+		 * 2-3).  At most WARM_MAX_IN_FLIGHT run at once (the oldest is aborted); a finished warm is
+		 * kept for WARM_TTL and used by the click.  No header or parameter marks it as a prefetch.
+		 */
+		const warm = link =>
+		{
+			if (!enabled || isConstrainedNetwork() || XF.isRedirecting || !link || !isEligibleLink(link))
+			{
+				return
+			}
+
+			const reloadAfter = Number(config.reloadAfter || 0)
+			if (reloadAfter > 0 && navCount >= reloadAfter)
+			{
+				return // the click becomes a full load: a warm would be a wasted render
+			}
+
+			const url = toUrl(typeof link.href === 'string' ? link.href : link.getAttribute('href'))
+			if (!url || !canHandle(url) || isHashOnlyChange(url) || findSamePagePost(url))
+			{
+				return
+			}
+
+			const key = stripHash(url.href)
+			const existing = warms.get(key)
+			if (existing && isSpentWarm(existing))
+			{
+				warms.delete(key) // stale or failed: this hover / press may warm it again
+			}
+			if (key === currentUrl || warms.has(key) || cacheGet(key, WARM_TTL))
+			{
+				return
+			}
+			if (Number(XF.config.userId || 0) && isPageDirty())
+			{
+				return // the click will be a normal navigation (or no navigation): no member render
+			}
+
+			const inFlight = Array.from(warms.entries()).filter(([, entry]) => !entry.done)
+			if (inFlight.length >= WARM_MAX_IN_FLIGHT)
+			{
+				inFlight[0][1].controller.abort()
+				warms.delete(inFlight[0][0])
+			}
+
+			const controller = new AbortController()
+			const entry = { controller, time: Date.now(), done: false, failed: false, promise: null }
+			entry.promise = request(key, controller)
+				.catch(error =>
+				{
+					// kept, not swallowed: a click that takes this warm handles it like its own
+					// request's error (offline notice, DESIGN.md B3 item 8)
+					entry.failed = true
+					return { error }
+				})
+				.then(result =>
+				{
+					entry.done = true
+					entry.time = Date.now()
+					return result
+				})
+			warms.set(key, entry)
+
+			while (warms.size > WARM_MAX_ENTRIES)
+			{
+				const oldest = warms.keys().next().value
+				warms.get(oldest).controller.abort()
+				warms.delete(oldest)
+			}
+		}
+
+		/**
+		 * The warm fetch for `key` (in flight, or finished less than WARM_TTL ago), used once.  The
+		 * navigation's abort aborts it too.
+		 */
+		const takeWarm = (key, abortController) =>
+		{
+			const entry = warms.get(key)
+			if (!entry)
+			{
+				return null
+			}
+
+			warms.delete(key)
+			if (isSpentWarm(entry))
+			{
+				return null // the click makes its own request
+			}
+
+			abortController.signal.addEventListener('abort', () => entry.controller.abort(), { once: true })
+			return entry.promise
+		}
+
+		// ################################ frame checks ################################
+
+		const isRenderable = json =>
+		{
+			if (json && json.uss && json.uss.forceFull)
+			{
+				return false // the server asks for a normal page load (DESIGN.md B2 item 12)
+			}
+			if (!json || !json.html || typeof json.html.content !== 'string' || !json.uss || json.uss.v !== 1)
+			{
+				return false
+			}
+			if (json.status !== 'ok' && json.status !== 'error')
+			{
+				return false
+			}
+
+			const uss = json.uss
+			if (Number(uss.userId || 0) !== Number(XF.config.userId || 0)
+				|| (config.styleId && Number(uss.styleId) !== Number(config.styleId))
+				|| (config.languageId && Number(uss.languageId) !== Number(config.languageId))
+			)
+			{
+				clearCache() // another visitor, style or language: nothing kept is valid any more
+				return false
+			}
+
+			// DESIGN.md B3 item 6: new JS or style revision since this page loaded
+			if (config.av && uss.av && String(uss.av) !== String(config.av))
+			{
+				clearCache()
+				return false
+			}
+
+			return true
+		}
+
+		const isErrorFrame = json => json.status === 'error' || Number(json.uss.error || 0) >= 400
+
+		/**
+		 * Resolves redirects and loads the frame.  Resolves to null when done (or superseded, or a
+		 * target was dropped), or to the URL that must be loaded normally instead.
+		 */
+		const navigate = async (href, mode, abortController, token, options) =>
+		{
+			let url = href
+			let json = null
+			let fromCache = false
+			let size = 0
+			let fetchedAt = 0
+
+			for (let hop = 0; ; hop++)
+			{
+				json = null
+				fromCache = false
+				let pending = null
+
+				if (hop === 0 && !options.bypassCache)
+				{
+					const entry = cacheGet(stripHash(url), mode === 'pop' ? RESTORE_TTL : WARM_TTL)
+					if (entry)
+					{
+						json = entry.json
+						size = entry.size
+						fetchedAt = entry.time
+						fromCache = true
+					}
+					else if (mode !== 'pop')
+					{
+						pending = takeWarm(stripHash(url), abortController)
+					}
+				}
+
+				if (!json)
+				{
+					const result = await (pending || request(stripHash(url), abortController))
+					if (token !== seq)
+					{
+						return null
+					}
+					if (result && result.error)
+					{
+						throw result.error // a failed warm: go() handles it as its own request's error
+					}
+					if (!result || !result.json)
+					{
+						return url
+					}
+
+					json = result.json
+					size = result.size
+					fetchedAt = Date.now()
+
+					if (result.finalUrl && stripHash(result.finalUrl) !== stripHash(url))
+					{
+						const parsed = toUrl(result.finalUrl)
+						if (!isHttp(parsed))
+						{
+							return null
+						}
+						if (!canHandle(parsed))
+						{
+							return parsed.href
+						}
+						url = parsed.href
+					}
+				}
+
+				if (json.status === 'ok' && json.redirect && !json.html)
+				{
+					// DESIGN.md B3 item 7: same origin and http(s) only; javascript: / data: are dropped
+					const next = toUrl(String(json.redirect))
+					if (!isHttp(next))
+					{
+						console.warn('USS Accelerator SPA: ignored a non-http redirect target')
+						return null
+					}
+					if (hop >= MAX_REDIRECTS || !canHandle(next))
+					{
+						return next.href
+					}
+
+					url = next.href
+					continue
+				}
+
+				break
+			}
+
+			if (!isRenderable(json))
+			{
+				return url
+			}
+
+			const isError = isErrorFrame(json)
+			if (!fromCache && !isError && json.status === 'ok')
+			{
+				cacheSet(stripHash(url), json, size, fetchedAt)
+			}
+
+			await render(json, url, mode, options, fromCache, token)
+
+			return null
+		}
+
+		const isOfflineError = error => !!error && error.name !== 'AbortError'
+			&& typeof navigator.onLine === 'boolean' && navigator.onLine === false
+
+		const showOffline = () =>
+		{
+			try
+			{
+				XF.flashMessage(XF.phrase('uss_acc_offline', null, 'You appear to be offline.'), 3000)
+			}
+			catch (e)
+			{
+				// ignore
+			}
+		}
+
+		const go = (href, options) =>
+		{
+			options = options || {}
+			let mode = options.mode || 'push'
+			const fail = typeof options.onFail === 'function' ? options.onFail : (url => fullLoad(url, mode))
+
+			if (!enabled)
+			{
+				fail(href)
+				return Promise.resolve(false)
+			}
+
+			const reloadAfter = Number(config.reloadAfter || 0)
+			if (reloadAfter > 0 && navCount >= reloadAfter)
+			{
+				fail(href)
+				return Promise.resolve(false)
+			}
+
+			// DESIGN.md B3 item 7: a repeat of the same URL within 500 ms is a double click / tap
+			const key = stripHash(href)
+			const now = Date.now()
+			if (mode !== 'pop' && lastStart.url === key && now - lastStart.time < SAME_URL_WINDOW)
+			{
+				return Promise.resolve(false)
+			}
+			lastStart = { url: key, time: now }
+
+			// the same URL again: replace the entry and fetch it fresh
+			if (mode !== 'pop' && key === currentUrl)
+			{
+				mode = 'replace'
+				options.bypassCache = true
+			}
+
+			const startDetail = { url: href, mode, popstate: mode === 'pop' }
+			if (!fire('uss-acc:start', startDetail) || startDetail.url === null)
+			{
+				fail(href) // vetoed by a listener: a normal page load
+				return Promise.resolve(false)
+			}
+
+			abortWarms(key)
+			if (activeRequest)
+			{
+				activeRequest.abort()
+			}
+
+			const abortController = new AbortController()
+			activeRequest = abortController
+			const token = ++seq
+
+			// DESIGN.md B3 item 10: progress only when the navigation takes a while; one show / hide pair
+			let progressShown = false
+			const progressTimer = setTimeout(() =>
+			{
+				progressShown = true
+				XF.trigger(document, 'xf:action-start')
+			}, PROGRESS_DELAY)
+			document.documentElement.setAttribute('aria-busy', 'true')
+
+			return navigate(href, mode, abortController, token, options)
+				.then(failUrl =>
+				{
+					if (failUrl && token === seq)
+					{
+						fail(failUrl)
+						return false
+					}
+
+					return !failUrl
+				})
+				.catch(error =>
+				{
+					if (token !== seq)
+					{
+						return false // superseded by a newer navigation
+					}
+
+					if (isOfflineError(error))
+					{
+						showOffline() // DESIGN.md B3 item 8: keep the page, no reload while offline
+						return false
+					}
+
+					console.error('USS Accelerator SPA:', error)
+					fail(href)
+					return false
+				})
+				.finally(() =>
+				{
+					clearTimeout(progressTimer)
+					if (progressShown)
+					{
+						XF.trigger(document, 'xf:action-stop')
+					}
+					if (token === seq)
+					{
+						document.documentElement.removeAttribute('aria-busy')
+					}
+					if (activeRequest === abortController)
+					{
+						activeRequest = null
+					}
+				})
+		}
+
+		// ################################ rendering ################################
+
+		const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
+
+		/** Resolves when every promise has settled or after `ms`, whichever comes first. */
+		const settleWithin = (promises, ms) => new Promise(resolve =>
+		{
+			const timer = setTimeout(resolve, ms)
+			Promise.all(promises).then(() =>
+			{
+				clearTimeout(timer)
+				resolve()
+			}, resolve)
+		})
+
+		/** Runs fn while document.querySelectorAll only returns matches inside `nodes`. */
+		const withScopedDocumentQuery = (nodes, fn) =>
+		{
+			const hadOwn = hasOwn(document, 'querySelectorAll')
+			const previous = document.querySelectorAll
+
+			document.querySelectorAll = selector =>
+			{
+				const found = []
+				nodes.forEach(node =>
+				{
+					selfAndDescendants(node, selector).forEach(element => found.push(element))
+				})
+				return found
+			}
+
+			try
+			{
+				fn()
+			}
+			catch (e)
+			{
+				console.error('USS Accelerator SPA:', e)
+			}
+			finally
+			{
+				if (hadOwn)
+				{
+					document.querySelectorAll = previous
+				}
+				else
+				{
+					delete document.querySelectorAll
+				}
+			}
+		}
+
+		/**
+		 * ussAccSpaPageChangeJs (DESIGN.md B2 item 8): an admin-written function body, compiled once,
+		 * run after every SPA navigation with the uss-acc:navigated detail as `event`.
+		 */
+		const runPageChangeJs = detail =>
+		{
+			if (pageChangeFn === undefined)
+			{
+				pageChangeFn = null
+
+				const code = String(config.pageChangeJs || '').trim()
+				if (code)
+				{
+					try
+					{
+						pageChangeFn = new Function('event', code) // eslint-disable-line no-new-func
+					}
+					catch (e)
+					{
+						console.error('USS Accelerator SPA: ussAccSpaPageChangeJs', e)
+					}
+				}
+			}
+
+			if (pageChangeFn)
+			{
+				try
+				{
+					pageChangeFn.call(window, detail)
+				}
+				catch (e)
+				{
+					console.error('USS Accelerator SPA: ussAccSpaPageChangeJs', e)
+				}
+			}
+		}
+
+		/**
+		 * XF.Loader appends <style> at the end of <head> (core.js:5663-5666, and cssInline at
+		 * core.js:2385-2393), after the public:extra.less link, so a style's extra.less overrides would
+		 * lose to template CSS first needed on an SPA page.  While a navigation loads its CSS, new
+		 * stylesheets are moved before that link, keeping a full page load's cascade order
+		 * (DESIGN.md B2 item 7).  Returns the function that stops watching.
+		 */
+		const watchHeadStyles = () =>
+		{
+			const head = document.head
+			if (!head || !window.MutationObserver)
+			{
+				return () => {}
+			}
+
+			const isStylesheet = node => node.nodeName === 'STYLE'
+				|| (node.nodeName === 'LINK' && /(?:^|\s)stylesheet(?:\s|$)/i.test(node.getAttribute('rel') || ''))
+
+			const fix = records =>
+			{
+				const extra = head.querySelector('link[rel="stylesheet"][href*="extra.less"]')
+				if (!extra)
+				{
+					return
+				}
+
+				records.forEach(record =>
+				{
+					Array.from(record.addedNodes).forEach(node =>
+					{
+						if (node !== extra && node.parentNode === head && isStylesheet(node)
+							&& (extra.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING))
+						{
+							head.insertBefore(node, extra)
+						}
+					})
+				})
+			}
+
+			const observer = new MutationObserver(fix)
+			observer.observe(head, { childList: true })
+
+			return () =>
+			{
+				fix(observer.takeRecords())
+				observer.disconnect()
+			}
+		}
+
+		/**
+		 * setupHtmlInsert strips every <script> from the HTML and evals its body (core.js:2400-2427),
+		 * so a <script src> (ad code in <xf:ad> positions, embeds) would never load.  Each one is
+		 * replaced by a placeholder comment here and recreated as a live script after the swap.
+		 */
+		const extractExternalScripts = html =>
+		{
+			const scripts = []
+			if (typeof html !== 'string' || !/<script/i.test(html))
+			{
+				return { content: html, scripts }
+			}
+
+			const content = html.replace(SCRIPT_TAG, (match, attributes) =>
+			{
+				if (!SCRIPT_SRC.test(attributes))
+				{
+					return match
+				}
+
+				const type = attributes.match(SCRIPT_TYPE)
+				if (type && !JS_TYPE.test(type[2]))
+				{
+					return match
+				}
+
+				scripts.push(attributes)
+				return '<!--ussAcc:script:' + (scripts.length - 1) + '-->'
+			})
+
+			return { content, scripts }
+		}
+
+		const createScript = attributes =>
+		{
+			// DOMParser scripts are inert: only read the attributes from it
+			const parsed = new DOMParser()
+				.parseFromString('<script' + attributes + '></script>', 'text/html')
+				.querySelector('script')
+			if (!parsed || !parsed.getAttribute('src'))
+			{
+				return null
+			}
+
+			const script = document.createElement('script')
+			Array.from(parsed.attributes).forEach(attribute =>
+			{
+				try
+				{
+					script.setAttribute(attribute.name, attribute.value)
+				}
+				catch (e)
+				{
+					// ignore an attribute name the DOM refuses
+				}
+			})
+
+			// inserted scripts are async by default; without async they keep their order
+			const ordered = !parsed.hasAttribute('async')
+			if (ordered)
+			{
+				script.async = false
+			}
+
+			const done = new Promise(resolve =>
+			{
+				script.addEventListener('load', resolve)
+				script.addEventListener('error', resolve)
+			})
+
+			return { script, ordered, done }
+		}
+
+		/** Turns the placeholders inside the (already inserted) nodes into live scripts, in order. */
+		const insertExternalScripts = (nodes, scripts) =>
+		{
+			const result = { blocking: [], all: [] }
+			if (!scripts.length)
+			{
+				return result
+			}
+
+			const placeholders = []
+			nodes.forEach(root =>
+			{
+				if (root.nodeType === 8)
+				{
+					placeholders.push(root)
+				}
+				else if (root.nodeType === 1)
+				{
+					const walker = document.createTreeWalker(root, NodeFilter.SHOW_COMMENT)
+					while (walker.nextNode())
+					{
+						placeholders.push(walker.currentNode)
+					}
+				}
+			})
+
+			placeholders.forEach(comment =>
+			{
+				const match = SCRIPT_PLACEHOLDER.exec((comment.nodeValue || '').trim())
+				if (!match || !comment.parentNode)
+				{
+					return
+				}
+
+				const created = createScript(scripts[Number(match[1])] || '')
+				if (!created)
+				{
+					comment.parentNode.removeChild(comment)
+					return
+				}
+
+				comment.parentNode.replaceChild(created.script, comment)
+				result.all.push(created.done)
+				if (created.ordered)
+				{
+					result.blocking.push(created.done)
+				}
+			})
+
+			return result
+		}
+
+		/**
+		 * Late listener patch (DESIGN.md B2 item 6): DOMContentLoaded / readystatechange / load fired
+		 * long ago, so a listener for them that frame scripts register while the patch is active is
+		 * called at once (asynchronously) instead.  The wrappers are own properties of document and
+		 * window and are removed when the last navigation using them ends; if another script wrapped
+		 * addEventListener after us, ours stays as a pass-through.  Returns the function that ends
+		 * this use of the patch.
+		 */
+		const LATE_EVENTS = [
+			[document, ['DOMContentLoaded', 'readystatechange']],
+			[window, ['DOMContentLoaded', 'load']],
+		]
+
+		const patchLateListeners = (target, types) =>
+		{
+			const hadOwn = hasOwn(target, 'addEventListener')
+			const previous = target.addEventListener
+
+			const wrapper = function (type, listener)
+			{
+				if (lateDepth > 0 && listener && types.indexOf(type) !== -1)
+				{
+					const event = new Event(type)
+					setTimeout(() =>
+					{
+						try
+						{
+							if (typeof listener === 'function')
+							{
+								listener.call(target, event)
+							}
+							else if (typeof listener.handleEvent === 'function')
+							{
+								listener.handleEvent(event)
+							}
+						}
+						catch (e)
+						{
+							console.error('USS Accelerator SPA:', e)
+						}
+					}, 0)
+					return undefined
+				}
+
+				return previous.apply(this, arguments)
+			}
+
+			target.addEventListener = wrapper
+
+			return () =>
+			{
+				if (target.addEventListener !== wrapper)
+				{
+					return
+				}
+				if (hadOwn)
+				{
+					target.addEventListener = previous
+				}
+				else
+				{
+					delete target.addEventListener
+				}
+			}
+		}
+
+		const beginLateListeners = () =>
+		{
+			if (lateDepth++ === 0)
+			{
+				const uninstall = LATE_EVENTS.map(([target, types]) => patchLateListeners(target, types))
+				lateUninstall = () => uninstall.forEach(fn => fn())
+			}
+
+			let ended = false
+			return () =>
+			{
+				if (ended)
+				{
+					return
+				}
+				ended = true
+
+				if (--lateDepth === 0 && lateUninstall)
+				{
+					lateUninstall()
+					lateUninstall = null
+				}
+			}
+		}
+
+		/** document.write after load replaces the whole page: ignore it while frame scripts run. */
+		const withoutDocumentWrite = fn =>
+		{
+			const restore = ['write', 'writeln'].map(name =>
+			{
+				const hadOwn = hasOwn(document, name)
+				const previous = document[name]
+
+				document[name] = () =>
+				{
+					console.warn('USS Accelerator SPA: document.' + name + '() ignored after page load')
+				}
+
+				return () =>
+				{
+					if (hadOwn)
+					{
+						document[name] = previous
+					}
+					else
+					{
+						delete document[name]
+					}
+				}
+			})
+
+			try
+			{
+				fn()
+			}
+			finally
+			{
+				restore.forEach(undo => undo())
+			}
+		}
+
+		const findFrameRegion = inner =>
+		{
+			let start = null
+			let end = null
+
+			for (const node of Array.from(inner.childNodes))
+			{
+				if (node.nodeType !== 8)
+				{
+					continue
+				}
+
+				const value = (node.nodeValue || '').trim()
+				if (value === FRAME_START && !start)
+				{
+					start = node
+				}
+				else if (value === FRAME_END && start)
+				{
+					end = node
+				}
+			}
+
+			if (start && end)
+			{
+				const nodes = []
+				for (let node = start.nextSibling; node && node !== end; node = node.nextSibling)
+				{
+					nodes.push(node)
+				}
+
+				return { nodes, before: end }
+			}
+
+			// markers missing (template modification not applied): everything but the notices
+			const nodes = Array.from(inner.childNodes).filter(node =>
+				!(node.nodeType === 1 && node.matches('.notices, .js-notices'))
+			)
+
+			return { nodes, before: null }
+		}
+
+		const collectOrphanMenus = nodes =>
+		{
+			const menus = []
+
+			nodes.forEach(node =>
+			{
+				selfAndDescendants(node, '[data-xf-click~="menu"]').forEach(trigger =>
+				{
+					const handlers = XF.DataStore ? XF.DataStore.get(trigger, 'xf-click-handlers') : null
+					const menu = handlers && handlers.menu ? handlers.menu.menu : null
+					if (menu && menu.parentNode === document.body)
+					{
+						menus.push(menu)
+					}
+				})
+			})
+
+			return menus
+		}
+
+		const beforeSwap = oldNodes =>
+		{
+			const inner = document.querySelector('.p-body-inner')
+
+			try
+			{
+				XF.hideOverlays()
+				XF.hideTooltips()
+				if (XF.MenuWatcher && typeof XF.MenuWatcher.closeAll === 'function')
+				{
+					XF.MenuWatcher.closeAll()
+				}
+			}
+			catch (e)
+			{
+				console.error(e)
+			}
+
+			// off-canvas drawers (the header navigation menu, the side-nav drawer in the frame) are
+			// XF.OffCanvasClick menus, not overlays: close each through its own handler so it runs
+			// XF.Modal.close() (core_handlers.js OffCanvasClick, 'off-canvas:close'), or the page
+			// stays scroll-locked behind a drawer that hides the new content
+			document.querySelectorAll('.offCanvasMenu.is-active').forEach(menu =>
+			{
+				try
+				{
+					XF.trigger(menu, 'off-canvas:close')
+				}
+				catch (e)
+				{
+					console.error(e)
+				}
+			})
+
+			// DESIGN.md B2 item 11: the inline moderation bar lives outside the frame (XF.bottomFix,
+			// core.js:3351) and belongs to the old page's handler; a full load would not have it either.
+			// The new page's XF.InlineMod handler shows it again from the inlinemod_* cookie when items
+			// are selected there.  Multi-quote state is in LocalStorage and its button is in the frame.
+			document.querySelectorAll('.inlineModBar, .inlineModBarCover').forEach(bar =>
+			{
+				if (!inner || !inner.contains(bar))
+				{
+					bar.remove()
+				}
+			})
+
+			oldNodes.forEach(node =>
+			{
+				// XF.Draft autosaves on a timer that is never cleared (action.js:656); a detached
+				// form must not save a draft of content that was just posted or left
+				selfAndDescendants(node, 'form[data-xf-init*="draft"]').forEach(form =>
+				{
+					form.addEventListener('draft:beforesave', e => e.preventDefault())
+				})
+			})
+
+			return collectOrphanMenus(oldNodes)
+		}
+
+		/**
+		 * Drops XF.eventHandlers entries (core.js:405-444 keeps a strong reference to every element)
+		 * and tooltip triggers whose element was inside the removed nodes, so they can be collected.
+		 */
+		const releaseRemoved = removed =>
+		{
+			const roots = removed.filter(node => node && node.nodeType === 1)
+			if (!roots.length)
+			{
+				return
+			}
+
+			const isRemoved = element => element instanceof Element && !element.isConnected
+				&& roots.some(root => root === element || root.contains(element))
+
+			const all = XF.eventHandlers
+			if (all)
+			{
+				Object.keys(all).forEach(namespace =>
+				{
+					const events = all[namespace]
+					Object.keys(events).forEach(eventName =>
+					{
+						const list = events[eventName]
+						if (Array.isArray(list))
+						{
+							events[eventName] = list.filter(entry => !(entry && isRemoved(entry.element)))
+						}
+					})
+				})
+			}
+
+			const triggers = XF.TooltipTrigger ? XF.TooltipTrigger.cache : null
+			if (triggers)
+			{
+				Object.keys(triggers).forEach(id =>
+				{
+					const trigger = triggers[id]
+					if (trigger && trigger.target && isRemoved(trigger.target))
+					{
+						try
+						{
+							if (trigger.tooltip && typeof trigger.tooltip.destroy === 'function')
+							{
+								trigger.tooltip.destroy()
+							}
+						}
+						catch (e)
+						{
+							// ignore
+						}
+						delete triggers[id]
+					}
+				})
+			}
+		}
+
+		const refreshTokens = nodes =>
+		{
+			// guest frames come from a shared cache: forms must carry this browser's token
+			const csrf = XF.config.csrf
+			if (!csrf)
+			{
+				return
+			}
+
+			nodes.forEach(node =>
+			{
+				selfAndDescendants(node, 'input[name="_xfToken"]').forEach(input =>
+				{
+					input.value = csrf
+				})
+			})
+		}
+
+		const replaceHead = headHtml =>
+		{
+			if (typeof headHtml !== 'string')
+			{
+				return
+			}
+
+			const parsed = new DOMParser().parseFromString(
+				'<!DOCTYPE html><html><head>' + headHtml + '</head><body></body></html>',
+				'text/html'
+			)
+			const incoming = Array.from(parsed.head.children).filter(el => el.matches(HEAD_SELECTOR))
+
+			document.head.querySelectorAll(HEAD_SELECTOR).forEach(el => el.remove())
+			incoming.forEach(el => document.head.appendChild(document.importNode(el, true)))
+		}
+
+		const patchOffCanvasNav = section =>
+		{
+			const list = document.querySelector('.js-headerOffCanvasMenu .offCanvasMenu-list')
+			if (!list)
+			{
+				return // not built yet: the builder copies the live nav on first open
+			}
+
+			Array.from(list.children).forEach(entry =>
+			{
+				const link = entry.querySelector('[data-nav-id]')
+				const selected = !!link && link.getAttribute('data-nav-id') === section
+
+				entry.classList.toggle('is-selected', selected)
+				Array.from(entry.children).forEach(child =>
+				{
+					if (child.classList.contains('offCanvasMenu-linkHolder'))
+					{
+						child.classList.toggle('is-selected', selected)
+						const toggle = child.querySelector('.offCanvasMenu-link--splitToggle')
+						if (toggle)
+						{
+							toggle.classList.toggle('is-active', selected)
+						}
+					}
+					else if (child.classList.contains('offCanvasMenu-subList'))
+					{
+						child.classList.toggle('is-active', selected)
+					}
+				})
+			})
+		}
+
+		const updateNav = (uss, removed) =>
+		{
+			const section = uss.section || ''
+			const list = document.querySelector('.p-nav-list')
+			if (!list)
+			{
+				return
+			}
+
+			if (typeof uss.navHtml === 'string' && uss.navHtml !== '')
+			{
+				const oldEntries = Array.from(list.childNodes)
+				collectOrphanMenus(oldEntries).forEach(menu => menu.remove())
+
+				list.innerHTML = uss.navHtml
+				oldEntries.forEach(node => removed.push(node))
+				XF.activate(list)
+			}
+			else
+			{
+				list.querySelectorAll('.p-navEl').forEach(el =>
+				{
+					const own = el.querySelector('[data-nav-id]')
+					el.classList.toggle('is-selected', !!own && own.getAttribute('data-nav-id') === section)
+				})
+			}
+
+			patchOffCanvasNav(section)
+		}
+
+		const updateSubNav = (subNavHtml, removed) =>
+		{
+			if (typeof subNavHtml !== 'string')
+			{
+				return
+			}
+
+			const existing = document.querySelector('.p-sectionLinks')
+			const html = subNavHtml.trim()
+			const fresh = html ? XF.createElementFromString(html) : null
+
+			if (existing)
+			{
+				collectOrphanMenus([existing]).forEach(menu => menu.remove())
+				removed.push(existing)
+
+				if (fresh)
+				{
+					existing.replaceWith(fresh)
+				}
+				else
+				{
+					existing.remove()
+				}
+			}
+			else if (fresh)
+			{
+				const stickyAll = document.querySelector('.p-navSticky--all')
+				if (stickyAll)
+				{
+					stickyAll.appendChild(fresh)
+				}
+				else
+				{
+					const anchor = document.querySelector('.p-navSticky--primary') || document.querySelector('.p-nav')
+					if (!anchor)
+					{
+						return
+					}
+					anchor.after(fresh)
+				}
+			}
+
+			if (fresh && fresh.nodeType === 1)
+			{
+				XF.activate(fresh)
+			}
+		}
+
+		/**
+		 * The header quick-search form is outside the frame; its "This forum / This thread" select is
+		 * built from the page's searchConstraints (PAGE_CONTAINER quick-search .menu-row), so it is
+		 * patched from uss.searchHtml (DESIGN.md B2 item 13).  XF.QuickSearch keeps a reference to the
+		 * select (core_handlers.js:3019-3037), so the select is kept and only its options change when
+		 * both pages have one.
+		 */
+		const updateQuickSearch = (searchHtml, removed) =>
+		{
+			if (typeof searchHtml !== 'string' || !searchHtml.trim())
+			{
+				return
+			}
+
+			const form = document.querySelector('form[data-xf-init~="quick-search"]')
+			const keywords = form ? form.querySelector('[name="keywords"]') : null
+			const row = keywords ? keywords.closest('.menu-row') : null
+			if (!row || !form.contains(row))
+			{
+				return
+			}
+
+			const fresh = XF.createElementFromString(searchHtml.trim())
+			if (!fresh || fresh.nodeType !== 1 || !fresh.matches('.menu-row'))
+			{
+				return
+			}
+
+			const oldSelect = row.querySelector('select.js-quickSearch-constraint')
+			const newSelect = fresh.querySelector('select.js-quickSearch-constraint')
+
+			if (oldSelect && newSelect)
+			{
+				if (oldSelect.innerHTML !== newSelect.innerHTML)
+				{
+					oldSelect.innerHTML = newSelect.innerHTML
+					oldSelect.selectedIndex = 0
+					XF.trigger(oldSelect, 'change') // XF.QuickSearch resizes the select on change
+				}
+				return
+			}
+			if (!oldSelect && !newSelect)
+			{
+				return
+			}
+
+			const newKeywords = fresh.querySelector('[name="keywords"]')
+			if (newKeywords && keywords.value)
+			{
+				newKeywords.value = keywords.value
+			}
+
+			collectOrphanMenus([row]).forEach(menu => menu.remove())
+			row.replaceWith(fresh)
+			removed.push(row)
+			XF.activate(fresh)
+
+			if (newSelect && XF.Element && typeof XF.Element.getHandler === 'function')
+			{
+				const handler = XF.Element.getHandler(form, 'quick-search')
+				if (handler && typeof handler.updateSelectWidth === 'function')
+				{
+					handler.select = newSelect
+					XF.on(newSelect, 'change', handler.updateSelectWidth.bind(handler))
+					handler.updateSelectWidth()
+				}
+			}
+		}
+
+		const applyPageState = (uss, removed) =>
+		{
+			const counterMatch = document.title.match(/^\(([^)]+)\) /)
+
+			document.title = uss.title || document.title
+			XF.pageTitleCache = ''
+
+			const root = document.documentElement
+			const template = String(uss.template || '')
+			root.setAttribute('data-template', template)
+			root.setAttribute('data-container-key', String(uss.containerKey || ''))
+			root.setAttribute('data-content-key', String(uss.contentKey || ''))
+			Array.from(root.classList).forEach(className =>
+			{
+				if (className.indexOf('template-') === 0)
+				{
+					root.classList.remove(className)
+				}
+			})
+			if (template && !/\s/.test(template))
+			{
+				root.classList.add('template-' + template)
+			}
+			if (document.body)
+			{
+				document.body.setAttribute('data-template', template)
+			}
+
+			replaceHead(uss.headHtml)
+
+			const section = uss.section || ''
+			if (section !== currentSection)
+			{
+				updateNav(uss, removed)
+				updateSubNav(uss.subNavHtml, removed)
+				currentSection = section
+			}
+
+			try
+			{
+				updateQuickSearch(uss.searchHtml, removed)
+			}
+			catch (e)
+			{
+				console.error('USS Accelerator SPA:', e)
+			}
+
+			return counterMatch ? counterMatch[1] : null
+		}
+
+		// ################################ history and scroll memory ################################
+
+		/** Bottom edge of the sticky navigation bar while it is stuck, else 0. */
+		const stickyOffset = () =>
+		{
+			const sticky = document.querySelector('.p-navSticky.is-sticky')
+			return sticky ? Math.max(0, sticky.getBoundingClientRect().bottom) : 0
+		}
+
+		/**
+		 * DESIGN.md B3 item 11: the first message whose bottom is below the sticky header, with its
+		 * distance from the viewport top.  Late images and embeds above it then cannot move the
+		 * restored position.  null on pages without messages.
+		 */
+		const computeAnchor = () =>
+		{
+			const inner = document.querySelector('.p-body-inner')
+			if (!inner)
+			{
+				return null
+			}
+
+			const top = stickyOffset()
+			for (const message of inner.querySelectorAll('.message[data-content]'))
+			{
+				const rect = message.getBoundingClientRect()
+				if (rect.bottom > top)
+				{
+					return { id: message.getAttribute('data-content'), dy: Math.round(rect.top) }
+				}
+			}
+
+			return null
+		}
+
+		const findMessage = id =>
+		{
+			if (!id || !window.CSS || typeof CSS.escape !== 'function')
+			{
+				return null
+			}
+
+			const inner = document.querySelector('.p-body-inner')
+			return inner ? inner.querySelector('.message[data-content="' + CSS.escape(String(id)) + '"]') : null
+		}
+
+		/** The list row (thread list item ...) a link is in, as its js-...ListItem-N class. */
+		const rowKeyOf = link =>
+		{
+			const row = link ? link.closest('.structItem') : null
+			if (!row)
+			{
+				return null
+			}
+
+			const match = /(?:^|\s)(js-[A-Za-z]+ListItem-\d+)(?:\s|$)/.exec(row.className || '')
+			return match ? match[1] : null
+		}
+
+		const currentState = () => XF.extendObject({}, window.history.state || {})
+
+		/**
+		 * False while the address bar shows another URL than the page on screen (a back / forward
+		 * that ended offline or on a dropped redirect target): the entry is not this page's, so no
+		 * scroll position or anchor of this page may be written into it.
+		 */
+		const entryMatchesPage = () => stripHash(window.location.href) === currentUrl
+
+		/** Saves scroll position, message anchor and (when leaving a list) the clicked row. */
+		const rememberScroll = extra =>
+		{
+			if (!entryMatchesPage())
+			{
+				return
+			}
+
+			try
+			{
+				if ('scrollRestoration' in window.history)
+				{
+					window.history.scrollRestoration = 'manual'
+				}
+
+				XF.History.replace(
+					XF.extendObject(currentState(), { ussSpa: 1, scrollY: window.scrollY, anchor: computeAnchor() }, extra || {}),
+					'',
+					window.location.href
+				)
+			}
+			catch (e)
+			{
+				// ignore
+			}
+		}
+
+		/**
+		 * Keeps the anchor of the current entry up to date while reading (throttled, trailing), so
+		 * a back navigation that loads the entry as a new document restores it (restoreOnLoad).
+		 * The visible URL never changes.  A pending update is dropped if the page was swapped in the
+		 * meantime or the entry is not this page's.
+		 */
+		const onScroll = () =>
+		{
+			if (anchorTimer || !enabled)
+			{
+				return
+			}
+
+			const href = window.location.href
+			const page = pageSeq
+			anchorTimer = setTimeout(() =>
+			{
+				anchorTimer = null
+				if (page !== pageSeq || href !== window.location.href || !entryMatchesPage()
+					|| !window.history.state || !window.history.state.ussSpa)
+				{
+					return
+				}
+
+				const anchor = computeAnchor()
+				const state = window.history.state
+				if (!anchor && !state.anchor && state.scrollY === window.scrollY)
+				{
+					return
+				}
+
+				try
+				{
+					XF.History.replace(
+						XF.extendObject(currentState(), { scrollY: window.scrollY, anchor }),
+						'',
+						href
+					)
+				}
+				catch (e)
+				{
+					// ignore (rate limits on replaceState)
+				}
+			}, ANCHOR_THROTTLE)
+		}
+
+		const updateHistory = (url, mode) =>
+		{
+			const state = { ussSpa: 1, scrollY: 0 }
+
+			if (mode === 'push')
+			{
+				XF.History.push(state, '', url)
+			}
+			else if (mode === 'replace')
+			{
+				XF.History.replace(state, '', url)
+			}
+			else if (stripHash(url) !== stripHash(window.location.href))
+			{
+				// back / forward that ended on a redirect: show where the content came from
+				XF.History.replace(XF.extendObject(currentState(), { ussSpa: 1 }), '', url)
+			}
+		}
+
+		/** Back / forward: restore the message anchor, else the scroll position; then the clicked row. */
+		const restoreScroll = options =>
+		{
+			const anchor = options.anchor
+			const message = anchor ? findMessage(anchor.id) : null
+			if (message)
+			{
+				window.scrollTo(0, window.scrollY + message.getBoundingClientRect().top - Number(anchor.dy || 0))
+			}
+			else
+			{
+				window.scrollTo(0, Number(options.scrollY || 0))
+			}
+
+			if (typeof options.lastRow === 'string' && /^js-[A-Za-z]+ListItem-\d+$/.test(options.lastRow))
+			{
+				const row = document.querySelector('.p-body-inner .structItem.' + options.lastRow)
+				if (row)
+				{
+					const rect = row.getBoundingClientRect()
+					if (rect.bottom < stickyOffset() || rect.top > window.innerHeight)
+					{
+						row.scrollIntoView({ block: 'nearest' })
+					}
+				}
+			}
+		}
+
+		/**
+		 * rememberScroll() sets history.scrollRestoration to "manual" (per entry, and copied to every
+		 * entry pushed from it).  When the document goes away (reload, a normal link, closing the tab)
+		 * the entry on screen gets "auto" back, so a reload or a cross-document back / forward to it
+		 * uses the browser's own restoration; a bfcache restore sets "manual" again, because SPA
+		 * back / forward inside the document restores the position itself.
+		 */
+		const onPageHide = () =>
+		{
+			try
+			{
+				if ('scrollRestoration' in window.history)
+				{
+					window.history.scrollRestoration = 'auto'
+				}
+			}
+			catch (e)
+			{
+				// ignore
+			}
+		}
+
+		const onPageShow = e =>
+		{
+			if (!e.persisted || !window.history.state || !window.history.state.ussSpa)
+			{
+				return
+			}
+
+			try
+			{
+				if ('scrollRestoration' in window.history)
+				{
+					window.history.scrollRestoration = 'manual'
+				}
+			}
+			catch (err)
+			{
+				// ignore
+			}
+		}
+
+		/**
+		 * A reload or a back / forward that loads an SPA-created entry as a new document (no bfcache
+		 * hit, or an entry the visitor left by an SPA navigation, whose mode is still "manual"): the
+		 * browser restores nothing, so restore the saved anchor / scroll position here, and once more
+		 * after the load event (images above the anchor) unless the visitor scrolled meanwhile.
+		 */
+		const restoreOnLoad = () =>
+		{
+			const state = window.history.state
+			if (!state || !state.ussSpa || !('scrollRestoration' in window.history)
+				|| window.history.scrollRestoration !== 'manual')
+			{
+				return
+			}
+
+			let type = ''
+			try
+			{
+				const entry = performance.getEntriesByType('navigation')[0]
+				type = entry ? String(entry.type || '') : ''
+			}
+			catch (e)
+			{
+				return
+			}
+			if (type !== 'reload' && type !== 'back_forward')
+			{
+				return
+			}
+
+			const options = {
+				scrollY: Number(state.scrollY || 0),
+				anchor: (state.anchor && typeof state.anchor === 'object') ? state.anchor : null,
+				lastRow: typeof state.lastRow === 'string' ? state.lastRow : null,
+			}
+			if (!options.anchor && !options.scrollY && !options.lastRow)
+			{
+				return
+			}
+
+			const page = pageSeq
+			restoreScroll(options)
+
+			if (document.readyState !== 'complete')
+			{
+				const y = window.scrollY
+				window.addEventListener('load', () =>
+				{
+					if (page === pageSeq && Math.abs(window.scrollY - y) < 2)
+					{
+						restoreScroll(options)
+					}
+				}, { once: true })
+			}
+		}
+
+		/**
+		 * DESIGN.md B3 item 14: lazily registered handlers activate the document ~50 ms after their
+		 * script loads (core.js checkLazyRegistration) and may change the layout above the target,
+		 * so scroll to the #hash target once more after the next layout change (or 400 ms), unless the
+		 * visitor scrolled in the meantime.
+		 */
+		const rescrollToHash = target =>
+		{
+			const y = window.scrollY
+			const page = pageSeq
+			let done = false
+			let fallback = null
+
+			const run = () =>
+			{
+				if (done)
+				{
+					return
+				}
+				done = true
+				clearTimeout(fallback)
+				document.body.removeEventListener('xf:layout', run)
+
+				if (page === pageSeq && target.isConnected && Math.abs(window.scrollY - y) < 2)
+				{
+					target.scrollIntoView()
+				}
+			}
+
+			// after our own XF.layoutChange() (next tick) and the lazy activation timer
+			setTimeout(() =>
+			{
+				if (!done)
+				{
+					document.body.addEventListener('xf:layout', run, { once: true })
+				}
+			}, 60)
+			fallback = setTimeout(run, 400)
+		}
+
+		const findAnchor = hash =>
+		{
+			const id = safeDecode(String(hash).replace(/^#/, ''))
+			if (!id)
+			{
+				return null
+			}
+
+			return document.getElementById(id) || document.getElementsByName(id)[0] || null
+		}
+
+		const collectAdSlots = nodes =>
+		{
+			const slots = []
+			nodes.forEach(node =>
+			{
+				selfAndDescendants(node, AD_SLOT).forEach(slot => slots.push(slot))
+			})
+			return slots
+		}
+
+		/**
+		 * DESIGN.md B3 item 5 (ussAccSpaAnalytics): "history" (default) and "off" send nothing (GA4
+		 * enhanced measurement and GTM history triggers already count XF.History.push, and the title
+		 * is set before the push); "gtag" sends a page_view, "datalayer" a GTM virtualPageView.
+		 * Replace-only and same-URL navigations are not page views.
+		 */
+		const sendPageView = (mode, previousUrl) =>
+		{
+			const analytics = String(config.analytics || 'history')
+			if ((analytics !== 'gtag' && analytics !== 'datalayer') || mode === 'replace'
+				|| stripHash(window.location.href) === stripHash(previousUrl))
+			{
+				return
+			}
+
+			const send = () =>
+			{
+				try
+				{
+					const data = { page_location: window.location.href, page_title: document.title }
+					if (analytics === 'gtag' && typeof window.gtag === 'function')
+					{
+						window.gtag('event', 'page_view', data)
+					}
+					else if (analytics === 'datalayer' && Array.isArray(window.dataLayer))
+					{
+						window.dataLayer.push(XF.extendObject({ event: 'virtualPageView' }, data))
+					}
+				}
+				catch (e)
+				{
+					// ignore
+				}
+			}
+
+			if (document.prerendering)
+			{
+				document.addEventListener('prerenderingchange', send, { once: true })
+			}
+			else
+			{
+				send()
+			}
+		}
+
+		const afterSwap = (json, url, mode, options, fromCache, newNodes, previousCounter, previousUrl) =>
+		{
+			const visitorCounts = XF.config.visitorCounts || {}
+
+			if (json.visitor && !fromCache)
+			{
+				XF.updateVisitorCounts(json.visitor, true)
+			}
+			else if (previousCounter && visitorCounts.title_count && typeof XF.pageTitleCounterUpdate === 'function')
+			{
+				XF.pageTitleCounterUpdate(previousCounter)
+			}
+
+			if (json.job && !fromCache && XF.JobRunner)
+			{
+				const job = json.job
+				if (job.manual)
+				{
+					XF.JobRunner.runManual(job.manual)
+				}
+
+				if (job.autoBlocking)
+				{
+					XF.JobRunner.runAutoBlocking(job.autoBlocking, job.autoBlockingMessage)
+				}
+				else if (job.auto)
+				{
+					setTimeout(XF.JobRunner.runAuto, 0)
+				}
+			}
+
+			// LinkWatcher binds per element at page load only (core.js:7096-7113, 7251-7270) and walks
+			// document.querySelectorAll: scope that walk to the new nodes, or every link outside the
+			// frame would get one more click handler per navigation
+			const has = selector => newNodes.some(node => selfAndDescendants(node, selector).length > 0)
+			if (XF.LinkWatcher)
+			{
+				if (has('a[data-proxy-href]'))
+				{
+					withScopedDocumentQuery(newNodes, XF.LinkWatcher.initLinkProxy)
+				}
+				if (has('a[target=_blank]'))
+				{
+					withScopedDocumentQuery(newNodes, XF.LinkWatcher.initExternalWatcher)
+				}
+			}
+
+			XF.layoutChange()
+
+			let anchor = null
+			const parsed = toUrl(url)
+			if (mode === 'pop')
+			{
+				restoreScroll(options)
+			}
+			else
+			{
+				anchor = parsed && parsed.hash ? findAnchor(parsed.hash) : null
+				if (anchor)
+				{
+					anchor.scrollIntoView()
+					rescrollToHash(anchor)
+				}
+				else
+				{
+					window.scrollTo(0, 0)
+				}
+
+				// move focus to the new page heading for keyboard and screen reader users
+				const heading = document.querySelector('.p-body-header .p-title-value')
+					|| document.querySelector('.p-body-inner h1')
+				if (heading && !anchor)
+				{
+					if (!heading.hasAttribute('tabindex'))
+					{
+						heading.setAttribute('tabindex', '-1')
+					}
+					try
+					{
+						heading.focus({ preventScroll: true })
+					}
+					catch (e)
+					{
+						// ignore
+					}
+				}
+			}
+
+			setTimeout(() =>
+			{
+				const inner = document.querySelector('.p-body-inner')
+				const autoClick = inner ? inner.querySelector('[data-load-auto-click]') : null
+				if (autoClick)
+				{
+					autoClick.click()
+				}
+			}, 100)
+
+			navCount++
+
+			const detail = {
+				url: window.location.href,
+				title: document.title,
+				template: String(json.uss.template || ''),
+				cold: false,
+				popstate: mode === 'pop',
+				fromCache,
+				adSlots: collectAdSlots(newNodes),
+				uss: json.uss,
+			}
+
+			XF.trigger(document, 'xf:page-load-complete')
+			fire('uss-acc:navigated', detail)
+			runPageChangeJs(detail)
+			sendPageView(mode, previousUrl)
+		}
+
+		/**
+		 * DESIGN.md B3 item 16 (ussAccViewTransitions = spa / all): a same-document view transition
+		 * around the swap, for link clicks only (never back / forward), never under reduced motion
+		 * and never while one is running.
+		 */
+		const useViewTransition = mode =>
+		{
+			const setting = String(config.viewTransitions || 'off')
+			if ((setting !== 'spa' && setting !== 'all') || mode === 'pop' || activeTransition
+				|| typeof document.startViewTransition !== 'function')
+			{
+				return false
+			}
+
+			try
+			{
+				return !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+			}
+			catch (e)
+			{
+				return false
+			}
+		}
+
+		const render = (json, url, mode, options, fromCache, token) => new Promise((resolve, reject) =>
+		{
+			const inner = document.querySelector('.p-body-inner')
+			if (!inner)
+			{
+				reject(new Error('.p-body-inner not found'))
+				return
+			}
+
+			let settled = false
+			let stopStyleWatch = watchHeadStyles()
+			const stopWatchingStyles = () =>
+			{
+				if (stopStyleWatch)
+				{
+					const stop = stopStyleWatch
+					stopStyleWatch = null
+					stop()
+				}
+			}
+
+			const watchdog = setTimeout(() =>
+			{
+				if (!settled)
+				{
+					settled = true
+					stopWatchingStyles()
+					reject(new Error('render timeout'))
+				}
+			}, RENDER_TIMEOUT)
+
+			const finish = error =>
+			{
+				if (settled)
+				{
+					return
+				}
+				settled = true
+				clearTimeout(watchdog)
+				stopWatchingStyles()
+				if (error)
+				{
+					reject(error)
+				}
+				else
+				{
+					resolve()
+				}
+			}
+
+			// setupHtmlInsert appends extracted <script> bodies to container.jsInline: work on a copy
+			// so a cached frame can be rendered again
+			const container = XF.extendObject({}, json.html)
+			container.jsInline = Array.isArray(json.html.jsInline) ? json.html.jsInline.slice() : []
+
+			const external = extractExternalScripts(container.content)
+			container.content = external.content
+
+			XF.setupHtmlInsert(container, (element, insertContainer, onComplete) =>
+			{
+				if (settled)
+				{
+					return false
+				}
+				if (token !== seq)
+				{
+					finish(null) // a newer navigation started while CSS / JS were loading
+					return false
+				}
+
+				// every CSS file and inline style is in <head> by now (XF.Loader runs this callback
+				// after them); the swap below is the point of no return, so the watchdog stops too
+				clearTimeout(watchdog)
+				stopWatchingStyles()
+
+				const swap = () =>
+				{
+					if (token !== seq)
+					{
+						finish(null)
+						return
+					}
+
+					try
+					{
+						const region = findFrameRegion(inner)
+						// the page being left: on back / forward the address bar already shows the new URL
+						const previousUrl = currentUrl
+
+						if (mode === 'push')
+						{
+							rememberScroll(options.lastRow ? { lastRow: options.lastRow } : null)
+						}
+
+						// listeners added with onPage() still receive this cleanup event
+						fire('uss-acc:cleanup', { url, nodes: region.nodes.slice() })
+						removePageListeners()
+						const orphanMenus = beforeSwap(region.nodes)
+
+						const isWrapper = element.nodeType === 1 && element.classList.contains('js-createdContainer')
+						const newNodes = isWrapper ? Array.from(element.childNodes) : [element]
+
+						region.nodes.forEach(node =>
+						{
+							if (node.parentNode === inner)
+							{
+								inner.removeChild(node)
+							}
+						})
+						orphanMenus.forEach(menu => menu.remove())
+
+						const fragment = document.createDocumentFragment()
+						newNodes.forEach(node => fragment.appendChild(node))
+						inner.insertBefore(fragment, region.before)
+						const swappedPage = ++pageSeq
+
+						refreshTokens(newNodes)
+
+						const removed = region.nodes.concat(orphanMenus)
+						const previousCounter = applyPageState(json.uss, removed)
+
+						updateHistory(url, mode)
+						currentUrl = stripHash(url)
+
+						// inserted scripts run in a later task, so the patch below is active by then
+						const scripts = insertExternalScripts(newNodes, external.scripts)
+						const endLateListeners = beginLateListeners()
+
+						const complete = () =>
+						{
+							try
+							{
+								releaseRemoved(removed)
+
+								// activate while this page is still the one on screen, even when a newer
+								// navigation started during the wait for page scripts (it may still end
+								// without rendering: offline, dropped redirect); once a newer one has
+								// swapped, these nodes are gone and nothing of them may run
+								if (swappedPage === pageSeq)
+								{
+									// inline scripts + jsState, without activating the wrapper
+									withoutDocumentWrite(() => onComplete(true))
+
+									newNodes.forEach(node =>
+									{
+										if (node.nodeType === 1)
+										{
+											XF.activate(node)
+										}
+									})
+
+									fire('uss-acc:loaded', { url: window.location.href, nodes: newNodes.slice() })
+									afterSwap(json, url, mode, options, fromCache, newNodes, previousCounter, previousUrl)
+								}
+
+								finish(null)
+							}
+							catch (e)
+							{
+								finish(e)
+							}
+							finally
+							{
+								settleWithin(scripts.all, LATE_LISTENER_WINDOW).then(endLateListeners)
+							}
+						}
+
+						if (scripts.blocking.length)
+						{
+							// inline code after a classic <script src> expects it to have run, as on a full load
+							settleWithin(scripts.blocking, BLOCKING_SCRIPT_WAIT).then(complete)
+						}
+						else
+						{
+							complete()
+						}
+					}
+					catch (e)
+					{
+						finish(e)
+					}
+				}
+
+				if (useViewTransition(mode))
+				{
+					try
+					{
+						const transition = document.startViewTransition(swap)
+						activeTransition = transition
+						transition.finished.catch(() => {}).then(() =>
+						{
+							if (activeTransition === transition)
+							{
+								activeTransition = null
+							}
+						})
+						transition.updateCallbackDone.catch(e => finish(e))
+					}
+					catch (e)
+					{
+						activeTransition = null
+						swap()
+					}
+				}
+				else
+				{
+					swap()
+				}
+
+				return false
+			})
+		})
+
+		// ################################ entry points ################################
+
+		/**
+		 * DESIGN.md B2 item 4: a link to a post that is already on this page (posts/N/,
+		 * threads/x.1/post-N, goto/post?id=N) scrolls to it without a fetch.  Returns the anchor or null.
+		 */
+		const findSamePagePost = url =>
+		{
+			const route = routeOf(url)
+			if (!route)
+			{
+				return null
+			}
+
+			let match = /^posts\/(\d+)\/?$/.exec(route) || /^threads\/[^/]+\/post-(\d+)\/?$/.exec(route)
+			let postId = match ? match[1] : null
+			if (!postId && /^goto\/post\/?$/.test(route))
+			{
+				match = /(?:^|[?&])id=(\d+)(?:&|$)/.exec(url.search)
+				postId = match ? match[1] : null
+			}
+			if (!postId)
+			{
+				return null
+			}
+
+			const inner = document.querySelector('.p-body-inner')
+			const post = document.getElementById('js-post-' + postId)
+			if (!inner || !post || !inner.contains(post))
+			{
+				return null
+			}
+
+			return document.getElementById('post-' + postId) || post
+		}
+
+		const jumpToPost = anchor =>
+		{
+			try
+			{
+				XF.History.replace(
+					XF.extendObject({}, window.history.state || {}, { ussSpa: 1, ussJump: 1, scrollY: window.scrollY }),
+					'',
+					window.location.href
+				)
+				XF.History.push({ ussSpa: 1, scrollY: 0 }, '', stripHash(currentUrl) + '#' + (anchor.id || ''))
+			}
+			catch (e)
+			{
+				console.error('USS Accelerator SPA:', e)
+			}
+
+			anchor.scrollIntoView()
+		}
+
+		const onClick = e =>
+		{
+			if (!enabled || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)
+			{
+				return
+			}
+
+			const target = e.target
+			if (!(target instanceof Element))
+			{
+				return
+			}
+
+			const link = target.closest('a[href]')
+			if (!link || !isEligibleLink(link))
+			{
+				return
+			}
+
+			const url = toUrl(typeof link.href === 'string' ? link.href : link.getAttribute('href'))
+			if (!url || !canHandle(url) || isHashOnlyChange(url))
+			{
+				return
+			}
+
+			const postAnchor = findSamePagePost(url)
+			if (postAnchor)
+			{
+				e.preventDefault()
+				jumpToPost(postAnchor)
+				return
+			}
+
+			if (XF.isRedirecting || isPageDirty())
+			{
+				return
+			}
+
+			e.preventDefault()
+			go(url.href, {
+				mode: stripHash(url.href) === currentUrl ? 'replace' : 'push',
+				lastRow: rowKeyOf(link),
+			})
+		}
+
+		/**
+		 * Press on a link: warm fetch, members and guests (DESIGN.md B3 item 2).  A touch that starts on
+		 * a link is often the start of a scroll, and a member warm is a full render, so for members a
+		 * touch warms only once it has stayed put for TOUCH_HOLD ms (a touchmove or touchend first
+		 * cancels it; after a quick tap the click follows at once anyway).
+		 */
+		const onPress = e =>
+		{
+			clearTimeout(touchTimer)
+			touchTimer = null
+
+			if (!enabled || (e.type === 'mousedown' && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)))
+			{
+				return
+			}
+
+			const link = e.target instanceof Element ? e.target.closest('a[href]') : null
+			if (!link)
+			{
+				return
+			}
+
+			if (e.type === 'touchstart' && Number(XF.config.userId || 0))
+			{
+				touchTimer = setTimeout(() =>
+				{
+					touchTimer = null
+					warm(link)
+				}, TOUCH_HOLD)
+				return
+			}
+
+			warm(link)
+		}
+
+		const cancelTouchWarm = () =>
+		{
+			clearTimeout(touchTimer)
+			touchTimer = null
+		}
+
+		/**
+		 * Guests only (SPA for guests on): hover warm after 75 ms, started when the pointer enters a
+		 * link from outside it.  Guest frames are nginx cache hits; members never warm on hover (each
+		 * abandoned hover would be a full PHP render).
+		 */
+		const onHoverOver = e =>
+		{
+			const link = e.target instanceof Element ? e.target.closest('a[href]') : null
+			if (!link || link === hoverLink || (e.relatedTarget instanceof Node && link.contains(e.relatedTarget)))
+			{
+				return
+			}
+
+			clearTimeout(hoverTimer)
+			hoverLink = link
+			hoverTimer = setTimeout(() =>
+			{
+				hoverTimer = null
+				if (hoverLink === link)
+				{
+					warm(link)
+				}
+			}, HOVER_DELAY)
+		}
+
+		const onHoverOut = e =>
+		{
+			if (!hoverLink || (e.relatedTarget instanceof Node && hoverLink.contains(e.relatedTarget)))
+			{
+				return
+			}
+
+			clearTimeout(hoverTimer)
+			hoverTimer = null
+			hoverLink = null
+		}
+
+		/**
+		 * DESIGN.md B2 item 10: GET forms (search filters, member lists, add-on filters) navigate like
+		 * a link to the URL the browser would build.  POST forms never do (XF submits those itself and
+		 * the XF.redirect wrapper below picks up the redirect).
+		 */
+		const onSubmit = e =>
+		{
+			if (!enabled || e.defaultPrevented)
+			{
+				return
+			}
+
+			const form = e.target
+			if (!(form instanceof HTMLFormElement) || form.closest(OPT_OUT))
+			{
+				return
+			}
+
+			const submitter = e.submitter instanceof Element ? e.submitter : null
+			const method = ((submitter && submitter.getAttribute('formmethod')) || form.getAttribute('method') || 'get').toLowerCase()
+			const target = (submitter && submitter.getAttribute('formtarget')) || form.getAttribute('target')
+			if (method !== 'get' || (target && target !== '_self') || XF.isRedirecting)
+			{
+				return
+			}
+
+			const action = toUrl((submitter && submitter.hasAttribute('formaction')) ? submitter.formAction : form.action)
+			if (!action || !canHandle(action))
+			{
+				return
+			}
+
+			let data
+			try
+			{
+				data = new FormData(form, submitter || undefined)
+			}
+			catch (error)
+			{
+				data = new FormData(form)
+				if (submitter && submitter.name)
+				{
+					data.append(submitter.name, submitter.value || '')
+				}
+			}
+
+			const params = new URLSearchParams()
+			data.forEach((value, name) =>
+			{
+				params.append(name, typeof value === 'string' ? value : (value && value.name) || '')
+			})
+
+			action.search = params.toString()
+			action.hash = ''
+			if (!canHandle(action))
+			{
+				return
+			}
+
+			e.preventDefault()
+			go(action.href, { mode: stripHash(action.href) === currentUrl ? 'replace' : 'push' })
+		}
+
+		const onPopState = state =>
+		{
+			if (!enabled || !state || !state.ussSpa)
+			{
+				return false
+			}
+
+			const href = window.location.href
+			if (stripHash(href) === currentUrl)
+			{
+				// same document: only the hash changed (back / forward over a same-page post jump)
+				const anchor = window.location.hash ? findAnchor(window.location.hash) : null
+				if (anchor)
+				{
+					anchor.scrollIntoView()
+				}
+				else if (state.ussJump && typeof state.scrollY === 'number')
+				{
+					window.scrollTo(0, state.scrollY)
+				}
+				return true
+			}
+
+			go(href, {
+				mode: 'pop',
+				scrollY: state.scrollY || 0,
+				anchor: (state.anchor && typeof state.anchor === 'object') ? state.anchor : null,
+				lastRow: state.lastRow || null,
+			})
+			return true
+		}
+
+		const wrapRedirect = () =>
+		{
+			if (typeof XF.redirect !== 'function' || XF.redirect.ussAccWrapped)
+			{
+				return
+			}
+
+			originalRedirect = XF.redirect
+
+			const redirect = url =>
+			{
+				try
+				{
+					const blocking = XF.JobRunner && typeof XF.JobRunner.isBlockingJobRunning === 'function'
+						&& XF.JobRunner.isBlockingJobRunning()
+					const reloadAfter = Number(config.reloadAfter || 0)
+
+					if (enabled && typeof url === 'string' && !blocking && !XF.isRedirecting
+						&& !(reloadAfter > 0 && navCount >= reloadAfter))
+					{
+						const target = toUrl(XF.canonicalizeUrl(url))
+						if (target && canHandle(target) && !isHashOnlyChange(target))
+						{
+							go(target.href, {
+								mode: stripHash(target.href) === currentUrl ? 'replace' : 'push',
+								onFail: failUrl => originalRedirect(failUrl),
+							})
+							return true
+						}
+					}
+				}
+				catch (e)
+				{
+					console.error('USS Accelerator SPA:', e)
+				}
+
+				return originalRedirect(url)
+			}
+
+			redirect.ussAccWrapped = true
+			XF.redirect = redirect
+		}
+
+		/** DESIGN.md B3 item 9: uss-acc:navigated for the first, normal page load (cold: true). */
+		const fireColdNavigated = () =>
+		{
+			fire('uss-acc:navigated', {
+				url: window.location.href,
+				title: document.title,
+				template: document.documentElement.getAttribute('data-template') || '',
+				cold: true,
+				popstate: false,
+				fromCache: false,
+				adSlots: Array.from(document.querySelectorAll(AD_SLOT)),
+				uss: null,
+			})
+		}
+
+		const init = () =>
+		{
+			if (enabled)
+			{
+				return
+			}
+
+			config = (XF.config && XF.config.ussAcc) || {}
+			if (!config.spa || XF.getApp() !== 'public')
+			{
+				return
+			}
+
+			// ussAccSpaStyleIds (DESIGN.md B2 item 9): staged rollout on some styles only; the server
+			// answers forceFull for any other style as well
+			const styleIds = String(config.spaStyleIds || '').split(/[\s,]+/).filter(Boolean).map(Number)
+			if (styleIds.length && styleIds.indexOf(Number(config.styleId || 0)) === -1)
+			{
+				return
+			}
+
+			// a style without the standard page structure cannot be patched: stay on full loads
+			if (!document.querySelector('.p-body-inner') || !document.querySelector('.p-nav-list'))
+			{
+				return
+			}
+
+			basePath = (XF.config.url && XF.config.url.basePath) || '/'
+			if (basePath.slice(-1) !== '/')
+			{
+				basePath += '/'
+			}
+
+			parseExcludes(config.spaExclude)
+
+			currentUrl = stripHash(window.location.href)
+			currentSection = readCurrentSection()
+
+			if (!window.history.state)
+			{
+				// claim the entry the page was loaded with, so "back" to it is an SPA navigation too
+				XF.History.replace({ ussSpa: 1, scrollY: window.scrollY }, '', window.location.href)
+			}
+			else
+			{
+				restoreOnLoad()
+			}
+			XF.on(window, 'pagehide', onPageHide)
+			XF.on(window, 'pageshow', onPageShow)
+
+			XF.History.handle(onPopState)
+
+			// on window, not document: runs after every delegated XF handler and sees defaultPrevented
+			XF.on(window, 'click', onClick)
+			XF.on(window, 'submit', onSubmit)
+			XF.on(document, 'mousedown', onPress, { passive: true })
+			XF.on(document, 'touchstart', onPress, { passive: true })
+			XF.on(document, 'touchmove', cancelTouchWarm, { passive: true })
+			XF.on(document, 'touchend', cancelTouchWarm, { passive: true })
+			XF.on(document, 'touchcancel', cancelTouchWarm, { passive: true })
+			if (!Number(XF.config.userId || 0))
+			{
+				XF.on(document, 'mouseover', onHoverOver, { passive: true })
+				XF.on(document, 'mouseout', onHoverOut, { passive: true })
+			}
+			XF.on(window, 'scroll', onScroll, { passive: true })
+
+			wrapRedirect()
+
+			enabled = true
+
+			fireColdNavigated()
+		}
+
+		return {
+			init,
+			go: (url, options) => go(String(url), options),
+			canHandle: url => canHandle(toUrl(url)),
+			isEnabled: () => enabled,
+			onPage,
+			clearCache,
+		}
+	})()
+
+	XF.ready(() =>
+	{
+		try
+		{
+			XF.UssAcc.Spa.init()
+		}
+		catch (e)
+		{
+			console.error('USS Accelerator SPA:', e)
+		}
+	})
+})(window, document)

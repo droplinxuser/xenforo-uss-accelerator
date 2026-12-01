@@ -1,0 +1,130 @@
+<?php
+
+namespace USS\Accelerator\XF\Session;
+
+use XF\Pub\App as PubApp;
+
+use function hash, intdiv, serialize;
+
+/**
+ * DESIGN.md A4: skip the session write when nothing changed.
+ *
+ * Core saves a member's session on every public request (Pub\App::complete, src/XF/Pub/App.php
+ * 499-512: save() whenever hasData()), and save() always calls the storage
+ * (src/XF/Session/Session.php:216-227). For a member the data is normally identical between
+ * requests, so the write only refreshes the TTL. This extension skips it when
+ *   - the session existed when it was started, under the same id (regenerate(), changeUser() and
+ *     logoutUser() all get a new id through expunge() + start(), so they always write),
+ *   - the serialised data is unchanged since start(), and
+ *   - the last real write ("_ussW") is less than lifetime / 4 old.
+ * The TTL is therefore refreshed at least every lifetime / 4 (1 h with the 4 h default): an idle
+ * member's session can end up to lifetime / 4 earlier than with core.
+ */
+class Session extends XFCP_Session
+{
+	/** Hash of the data as loaded, or null when elision does not apply to this session. */
+	protected ?string $ussAccHash = null;
+
+	protected $ussAccStartId = null;
+
+	#[\Override]
+	public function start($ownerIp, $sessionId = null)
+	{
+		$result = parent::start($ownerIp, $sessionId);
+
+		$this->ussAccHash = null;
+		$this->ussAccStartId = null;
+
+		if ($this->exists && self::ussAccIsActive())
+		{
+			try
+			{
+				$this->ussAccStartId = $this->sessionId;
+				$this->ussAccHash = hash('xxh128', serialize($this->data));
+			}
+			catch (\Throwable $e)
+			{
+				$this->ussAccHash = null;
+				\XF::logException($e, false, 'USS Accelerator: ');
+			}
+		}
+
+		return $result;
+	}
+
+	#[\Override]
+	public function save()
+	{
+		if ($this->ussAccHash !== null && $this->sessionId)
+		{
+			try
+			{
+				if ($this->ussAccCanSkipWrite())
+				{
+					return true;
+				}
+
+				$this->data['_ussW'] = \XF::$time;
+			}
+			catch (\Throwable $e)
+			{
+				\XF::logException($e, false, 'USS Accelerator: ');
+			}
+		}
+		else if ($this->sessionId && self::ussAccIsActive())
+		{
+			// A new or regenerated session: stamp the write so the next request can elide.
+			$this->data['_ussW'] = \XF::$time;
+		}
+
+		return parent::save();
+	}
+
+	protected function ussAccCanSkipWrite(): bool
+	{
+		if (!$this->exists || $this->sessionId !== $this->ussAccStartId)
+		{
+			return false;
+		}
+
+		$lifetime = (int) ($this->config['lifetime'] ?? 0);
+		$lastWrite = (int) ($this->data['_ussW'] ?? 0);
+		if ($lifetime <= 0 || $lastWrite <= 0)
+		{
+			return false;
+		}
+
+		$age = \XF::$time - $lastWrite;
+		if ($age < 0 || $age >= intdiv($lifetime, 4))
+		{
+			return false;
+		}
+
+		return hash('xxh128', serialize($this->data)) === $this->ussAccHash;
+	}
+
+	protected static function ussAccIsActive(): bool
+	{
+		static $active = null;
+
+		if ($active === null)
+		{
+			$active = false;
+
+			try
+			{
+				if (\XF::app() instanceof PubApp)
+				{
+					$options = \XF::options();
+					$active = !empty($options['ussAccEnabled']) && !empty($options['ussAccSessionElision']);
+				}
+			}
+			catch (\Throwable $e)
+			{
+				$active = false;
+			}
+		}
+
+		return $active;
+	}
+}

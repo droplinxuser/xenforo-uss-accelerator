@@ -1,0 +1,205 @@
+<?xml version="1.0" encoding="utf-8"?>
+<templates>
+  <template type="public" title="uss_acc_page_js" version_id="1000070" version_string="1.0.0"><![CDATA[<xf:if is="$xf.options.ussAccEnabled AND ($xf.options.ussAccSpa == 'all' OR ($xf.options.ussAccSpa == 'members' AND $xf.visitor.user_id))">
+	<xf:js src="uss/accelerator/spa.js" />
+</xf:if>
+<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
+	<xf:include template="uss_acc_realtime_js" />
+</xf:if>]]></template>
+  <template type="public" title="uss_acc_realtime_js" version_id="1000070" version_string="1.0.0"><![CDATA[<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
+	<xf:js src="uss/accelerator/realtime.js" />
+</xf:if>]]></template>
+  <template type="public" title="uss_acc_spa_frame" version_id="1000070" version_string="1.0.0"><![CDATA[<xf:comment>uss-acc-page-container-region-sha256: 40d26d2e09c9f7971cabce96ae908988c35499f0f18e5a0127ab4ca39524fb98 (XenForo 2.3.14)
+USS Accelerator SPA frame (Feature B). The block from the container_breadcrumb_top_above ad to the container_breadcrumb_bottom_below ad is a copy of the public PAGE_CONTAINER (XenForo 2.3.14) .p-body-inner region without the notices; local macros are called as PAGE_CONTAINER::..., and each ad position is wrapped in the same data-uss-ad element the uss_acc_spa_ad_slots modification adds to PAGE_CONTAINER. Rendered by USS\Accelerator\Spa\Frame with the params Pub\App::renderPageHtml passes to PAGE_CONTAINER.
+Drift check (DESIGN.md B3 item 13, tools/build-xf-addon.sh): the hash above is sha256 of XF's master public PAGE_CONTAINER (src/addons/XF/_data/templates.xml) lines from the first one containing the container_breadcrumb_top_above xf:ad tag through the next one containing the container_breadcrumb_bottom_below xf:ad tag, CR removed, each line trimmed, empty lines dropped, joined with LF plus a final LF. When it changes, re-copy this block and update the hash.</xf:comment>
+<xf:set var="$siteName" value="{$xf.options.boardTitle}" />
+<xf:set var="$h1"><xf:h1 fallback="{$siteName}" /></xf:set>
+<xf:set var="$description"><xf:description /></xf:set>
+
+<xf:if contentcheck="true"><div class="ussAcc-ad" data-uss-ad="container_breadcrumb_top_above"><xf:contentcheck><xf:ad position="container_breadcrumb_top_above" /></xf:contentcheck></div></xf:if>
+<xf:macro id="PAGE_CONTAINER::breadcrumbs"
+	arg-breadcrumbs="{$breadcrumbs}"
+	arg-navTree="{$navTree}"
+	arg-selectedNavEntry="{$selectedNavEntry}" />
+<xf:if contentcheck="true"><div class="ussAcc-ad" data-uss-ad="container_breadcrumb_top_below"><xf:contentcheck><xf:ad position="container_breadcrumb_top_below" /></xf:contentcheck></div></xf:if>
+
+<xf:macro id="browser_warning_macros::javascript"/>
+<xf:macro id="browser_warning_macros::browser"/>
+
+<xf:if is="$headerHtml is not empty">
+	<div class="p-body-header">
+		{$headerHtml|raw}
+	</div>
+	<xf:elseif contentcheck="true" />
+	<div class="p-body-header">
+		<xf:contentcheck>
+			<xf:if contentcheck="true">
+				<div class="p-title {{ $noH1 ? 'p-title--noH1' : '' }}">
+					<xf:contentcheck>
+						<xf:if is="!$noH1">
+							<h1 class="p-title-value">{$h1}</h1>
+						</xf:if>
+						<xf:if contentcheck="true">
+							<div class="p-title-pageAction"><xf:contentcheck><xf:pageaction /></xf:contentcheck></div>
+						</xf:if>
+					</xf:contentcheck>
+				</div>
+			</xf:if>
+
+			<xf:if is="$description is not empty">
+				<div class="p-description">{$description}</div>
+			</xf:if>
+		</xf:contentcheck>
+	</div>
+</xf:if>
+
+<div class="p-body-main {{ $sidebar ? 'p-body-main--withSidebar' : '' }} {{ $sideNav ? 'p-body-main--withSideNav' : '' }}">
+	<xf:if is="$sideNav">
+		<div class="p-body-sideNavCol"></div>
+	</xf:if>
+	<div class="p-body-contentCol"></div>
+	<xf:if is="$sidebar">
+		<div class="p-body-sidebarCol"></div>
+	</xf:if>
+
+	<xf:if is="$sideNav">
+		<div class="p-body-sideNav">
+			<div class="p-body-sideNavTrigger">
+				<xf:button class="button--link" data-xf-click="off-canvas" data-menu="#js-SideNavOcm">
+					{{ $sideNavTitle ?: phrase('navigation') }}
+				</xf:button>
+			</div>
+			<div class="p-body-sideNavInner" data-ocm-class="offCanvasMenu offCanvasMenu--blocks" id="js-SideNavOcm" data-ocm-builder="sideNav">
+				<div data-ocm-class="offCanvasMenu-backdrop" data-menu-close="true"></div>
+				<div data-ocm-class="offCanvasMenu-content">
+					<div class="p-body-sideNavContent">
+						<xf:if contentcheck="true"><div class="ussAcc-ad" data-uss-ad="container_sidenav_above"><xf:contentcheck><xf:ad position="container_sidenav_above" /></xf:contentcheck></div></xf:if>
+						<xf:foreach loop="$sideNav" value="$sideNavHtml">
+							{$sideNavHtml}
+						</xf:foreach>
+						<xf:if contentcheck="true"><div class="ussAcc-ad" data-uss-ad="container_sidenav_below"><xf:contentcheck><xf:ad position="container_sidenav_below" /></xf:contentcheck></div></xf:if>
+					</div>
+				</div>
+			</div>
+		</div>
+	</xf:if>
+
+	<div class="p-body-content">
+		<xf:if contentcheck="true"><div class="ussAcc-ad" data-uss-ad="container_content_above"><xf:contentcheck><xf:ad position="container_content_above" /></xf:contentcheck></div></xf:if>
+		<div class="p-body-pageContent">{$content|raw}</div>
+		<xf:if contentcheck="true"><div class="ussAcc-ad" data-uss-ad="container_content_below"><xf:contentcheck><xf:ad position="container_content_below" /></xf:contentcheck></div></xf:if>
+	</div>
+
+	<xf:if is="$sidebar">
+		<div class="p-body-sidebar">
+			<xf:if contentcheck="true"><div class="ussAcc-ad" data-uss-ad="container_sidebar_above"><xf:contentcheck><xf:ad position="container_sidebar_above" /></xf:contentcheck></div></xf:if>
+			<xf:foreach loop="$sidebar" value="$sidebarHtml">
+				{$sidebarHtml}
+			</xf:foreach>
+			<xf:if contentcheck="true"><div class="ussAcc-ad" data-uss-ad="container_sidebar_below"><xf:contentcheck><xf:ad position="container_sidebar_below" /></xf:contentcheck></div></xf:if>
+		</div>
+	</xf:if>
+</div>
+
+<xf:if contentcheck="true"><div class="ussAcc-ad" data-uss-ad="container_breadcrumb_bottom_above"><xf:contentcheck><xf:ad position="container_breadcrumb_bottom_above" /></xf:contentcheck></div></xf:if>
+<xf:macro id="PAGE_CONTAINER::breadcrumbs"
+	arg-breadcrumbs="{$breadcrumbs}"
+	arg-navTree="{$navTree}"
+	arg-selectedNavEntry="{$selectedNavEntry}"
+	arg-variant="bottom" />
+<xf:if contentcheck="true"><div class="ussAcc-ad" data-uss-ad="container_breadcrumb_bottom_below"><xf:contentcheck><xf:ad position="container_breadcrumb_bottom_below" /></xf:contentcheck></div></xf:if>
+
+<xf:macro id="sub_nav" arg-selectedNavEntry="{{ null }}" arg-selectedNavChildren="{{ [] }}">
+	<xf:if is="$selectedNavChildren is not empty">
+		<div class="p-sectionLinks">
+			<div class="p-sectionLinks-inner hScroller" data-xf-init="h-scroller">
+				<div class="hScroller-scroll">
+					<ul class="p-sectionLinks-list">
+						<xf:foreach loop="$selectedNavChildren" key="$navId" value="$navEntry" i="$i">
+							<li>
+								<xf:macro id="PAGE_CONTAINER::nav_entry" arg-navId="{$navId}" arg-nav="{$navEntry}" arg-shortcut="alt+{$i}" />
+							</li>
+						</xf:foreach>
+					</ul>
+				</div>
+			</div>
+		</div>
+		<xf:elseif is="{$selectedNavEntry}" />
+		<div class="p-sectionLinks p-sectionLinks--empty"></div>
+	</xf:if>
+</xf:macro>
+
+<xf:macro id="nav_list" arg-navTree="!" arg-pageSection="">
+	<xf:foreach loop="$navTree" key="$navSection" value="$navEntry" i="$i" if="{{ $navSection != $xf.app.defaultNavigationId }}">
+		<li>
+			<xf:macro id="PAGE_CONTAINER::nav_entry"
+				arg-navId="{$navSection}"
+				arg-nav="{$navEntry}"
+				arg-selected="{{ $navSection == $pageSection }}"
+				arg-shortcut="{$i}" />
+		</li>
+	</xf:foreach>
+</xf:macro>
+
+<xf:macro id="search_row" arg-searchConstraints="{{ null }}">
+	<xf:comment>Copy of the first .menu-row of the PAGE_CONTAINER quick-search form (XenForo 2.3.14).</xf:comment>
+	<div class="menu-row">
+		<xf:if is="$searchConstraints">
+			<div class="inputGroup inputGroup--joined">
+				<xf:textbox name="keywords"
+					data-xf-init="{{ $xf.searchAutoComplete ? 'search-auto-complete' : '' }}"
+					data-acurl="{{ link('search/auto-complete') }}"
+					placeholder="{{ phrase('search...') }}"
+					aria-label="{{ phrase('search') }}"
+					data-menu-autofocus="true" />
+				<xf:select name="constraints"
+					class="js-quickSearch-constraint"
+					aria-label="{{ phrase('search_within') }}">
+
+					<xf:option value="">{{ phrase('everywhere') }}</xf:option>
+					<xf:foreach loop="$searchConstraints" key="$constraintName" value="$constraint">
+						<xf:option value="{$constraint|json}">{$constraintName}</xf:option>
+					</xf:foreach>
+				</xf:select>
+			</div>
+		<xf:else />
+			<xf:textbox name="keywords"
+				data-xf-init="{{ $xf.searchAutoComplete ? 'search-auto-complete' : '' }}"
+				data-acurl="{{ link('search/auto-complete') }}"
+				placeholder="{{ phrase('search...') }}"
+				aria-label="{{ phrase('search') }}"
+				data-menu-autofocus="true" />
+		</xf:if>
+	</div>
+</xf:macro>
+
+<xf:macro id="head" arg-head="{{ [] }}" arg-pageDescriptionMeta="{{ false }}">
+	<xf:set var="$siteName" value="{$xf.options.boardTitle}" />
+	<xf:set var="$description"><xf:description /></xf:set>
+
+	<xf:foreach loop="$head" value="$headTag">
+		{$headTag}
+	</xf:foreach>
+
+	<xf:if is="!$head.meta_site_name && $siteName is not empty">
+		<xf:macro id="metadata_macros::site_name" arg-siteName="{$siteName}" arg-output="{{ true }}" />
+	</xf:if>
+	<xf:if is="!$head.meta_type">
+		<xf:macro id="metadata_macros::type" arg-type="website" arg-output="{{ true }}" />
+	</xf:if>
+	<xf:if is="!$head.meta_title">
+		<xf:macro id="metadata_macros::title" arg-title="{{ page_title() ?: $siteName }}" arg-output="{{ true }}" />
+	</xf:if>
+	<xf:if is="!$head.meta_description && $description is not empty && $pageDescriptionMeta">
+		<xf:macro id="metadata_macros::description" arg-description="{$description}" arg-output="{{ true }}" />
+	</xf:if>
+	<xf:if is="!$head.meta_share_url">
+		<xf:macro id="metadata_macros::share_url" arg-shareUrl="{$xf.fullUri}" arg-output="{{ true }}" />
+	</xf:if>
+	<xf:if is="!$head.meta_image_url && property('publicMetadataLogoUrl')">
+		<xf:macro id="metadata_macros::image_url"
+			arg-imageUrl="{{ base_url(property('publicMetadataLogoUrl'), true) }}"
+			arg-output="{{ true }}" />
+	</xf:if>
+</xf:macro>]]></template>
+</templates>

@@ -1,0 +1,41 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "http_server": {
+    "address": "127.0.0.1",
+    "port": 8000
+  },
+  "client": {
+    "token": {
+      "hmac_secret_key": "REPLACE_WITH_64_PLUS_RANDOM_CHARACTERS_SAME_AS_ussAccelerator_realtime_secret"
+    },
+    "allowed_origins": [
+      "https://site-a.example"
+    ],
+    "ping_interval": "25s",
+    "pong_timeout": "8s"
+  },
+  "channel": {
+    "namespaces": [
+      {
+        "name": "xf"
+      }
+    ]
+  },
+  "http_api": {
+    "key": "REPLACE_WITH_RANDOM_API_KEY_SAME_AS_ussAccelerator_realtime_apiKey"
+  },
+  "admin": {
+    "enabled": false
+  },
+  "prometheus": {
+    "enabled": false
+  },
+  "health": {
+    "enabled": false
+  },
+  "usage_stats": {
+    "disabled": true
+  }
+}
