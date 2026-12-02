@@ -268,10 +268,31 @@ class MessengerController extends AbstractController
 
 		$this->prepareMessages($messages);
 
-		if ($mode === 'after' && $input['read'] && $messages->count())
+		if ($mode === 'after' && $input['read'])
 		{
 			// the client asks for this only while the chat is visible and scrolled to the bottom
-			$this->markRead($userConv, $messages);
+			if ($messages->count())
+			{
+				$this->markRead($userConv, $messages);
+			}
+			else if ($input['after_id'] && $userConv->is_unread)
+			{
+				// Nothing newer, but the conversation is still unread: the bubbles on screen were
+				// fetched while the tab was hidden (read=0), and the visible-again catch-up names the
+				// newest of them.  Mark read up to that boundary, once it is checked to be a message of
+				// this conversation at the date the client sent (only when the row is unread, so a
+				// normal empty catch-up costs nothing).
+				/** @var ConversationMessage|null $boundary */
+				$boundary = $this->em()->find(ConversationMessage::class, $input['after_id']);
+				if (
+					$boundary
+					&& (int) $boundary->conversation_id === (int) $conversation->conversation_id
+					&& (int) $boundary->message_date === (int) $input['after_date']
+				)
+				{
+					$this->markRead($userConv, new ArrayCollection([$boundary->message_id => $boundary]));
+				}
+			}
 		}
 
 		$seenDate = $this->getSeenDate($conversation, null);

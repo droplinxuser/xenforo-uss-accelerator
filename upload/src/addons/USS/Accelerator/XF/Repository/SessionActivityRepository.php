@@ -12,10 +12,12 @@ use function intval, is_array;
  * seconds, after the response.
  *
  * Core runs SELECT view_date + UPDATE/REPLACE on every non-XHR member page and only skips a write
- * within the same second (src/XF/Repository/SessionActivityRepository.php:131-177). Online status
- * uses a 15 minute window and xf_user.last_activity is copied from this table by the hourly
- * clean-up, so a 60 s granularity changes neither. What does lag by up to the interval is the
- * "current location" shown in the online list.
+ * within the same second (src/XF/Repository/SessionActivityRepository.php:131-177). view_date,
+ * xf_user.last_activity (copied from this table by the hourly clean-up) and the "current location"
+ * in the online list all lag by up to the interval. Online status compares view_date with the
+ * onlineStatusTimeout option (15 minutes by default), so it is unaffected only while the interval
+ * stays well below that timeout: with a short timeout, an active member can show as offline for up
+ * to the interval.
  *
  * The time of the last real write is kept in the session as [user_id, time] under "ussAccAct". It
  * changes once per interval, so it does not defeat the session write elision (A4).
@@ -65,17 +67,13 @@ class SessionActivityRepository extends XFCP_SessionActivityRepository
 			return parent::updateSessionActivity($userId, $ip, $controller, $action, $params, $viewState, $robotKey);
 		}
 
+		// A closure keeps the class scope: parent:: is this extension's parent.
 		Defer::push(function () use ($userId, $ip, $controller, $action, $params, $viewState, $robotKey): void
 		{
-			$this->ussAccWriteActivity($userId, $ip, $controller, $action, $params, $viewState, $robotKey);
+			parent::updateSessionActivity($userId, $ip, $controller, $action, $params, $viewState, $robotKey);
 		}, 'ussAccActivity');
 
 		return null;
-	}
-
-	private function ussAccWriteActivity($userId, $ip, $controller, $action, array $params, $viewState, $robotKey): void
-	{
-		parent::updateSessionActivity($userId, $ip, $controller, $action, $params, $viewState, $robotKey);
 	}
 
 	private function ussAccInterval(): int

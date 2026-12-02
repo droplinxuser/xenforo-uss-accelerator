@@ -30,9 +30,9 @@ class Realtime
 
 	/**
 	 * entity_post_save, hint XF\Entity\UserAlert (code_events.xml: fn(\XF\Mvc\Entity\Entity $entity)).
-	 * A new unviewed alert: remember its id for the `counts` publish (`alert_id`), so the leader tab knows
-	 * a toast is due.  UserAlertRepository::insertAlert() already queues the counts; insertAlert()
-	 * returns true only, so the id is taken here.
+	 * A new unviewed alert: queue the `counts` publish for its receiver with its id (`alert_id`), so the
+	 * leader tab knows a toast is due.  The only place new alerts are counted (every UserAlert insert,
+	 * whether or not it came through UserAlertRepository::insertAlert()).
 	 */
 	public static function alertPostSave(Entity $entity)
 	{
@@ -83,7 +83,6 @@ class Realtime
 			/** @var Templater $templater */
 			$language = $templater->getLanguage();
 			$data = [
-				'v' => 1,
 				'ws' => $config->wsUrl,
 				'uid' => (int) $visitor->user_id,
 				'ch' => $config->personalChannel((int) $visitor->user_id),
@@ -98,6 +97,8 @@ class Realtime
 					'dm' => $config->liveDm,
 					'seen' => $config->dmSeen,
 					'typing' => $config->typing,
+					// typing frames go to '<tns>:thread_N' / '<tns>:dm_N', never to the main channels
+					'tns' => $config->typing ? $config->typingNamespace() : '',
 					'presence' => $config->presence,
 					'perMin' => $config->fetchPerMinute,
 					'postUrl' => $templater->getRouter()->buildLink('uss-acc/live/post'),
@@ -144,6 +145,7 @@ class Realtime
 				'channel' => $sub['channel'],
 				'token' => $sub['token'],
 				'exp' => $sub['exp'],
+				'typing' => $sub['typing'] ?? null,
 			];
 		}
 		catch (\Throwable $e)
@@ -175,6 +177,7 @@ class Realtime
 				'channel' => $sub['channel'],
 				'token' => $sub['token'],
 				'exp' => $sub['exp'],
+				'typing' => $sub['typing'] ?? null,
 			];
 		}
 		catch (\Throwable $e)

@@ -1,6 +1,6 @@
-# USS Accelerator — XenForo 2.3 add-on design (v1.1.0)
+# USS Accelerator — XenForo 2.3 add-on design (v1.1.1)
 
-Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.1.0` (`version_id` 1010070),
+Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.1.1` (`version_id` 1010170),
 requires XenForo 2.3.0 (`2030070`) and PHP 8.5+.  Built for the `setup.sh` stack: compiled nginx with
 the guest `fastcgi_cache` (server-configs-nginx `h5bp/php_xf.conf`), source PHP-FPM 8.5 (static pool,
 OPcache JIT, `validate_timestamps=1`), MariaDB, Valkey on `/run/valkey/valkey.sock` used by
@@ -9,7 +9,7 @@ SV RedisCache for the XF cache **and sessions** (maxmemory-policy `allkeys-lru`)
 Guests on cacheable URLs never reach PHP.  This add-on targets everything else: logged-in members,
 guest cache bypasses, cache misses, and the page container work behind them.
 
-This document describes what **is implemented** in 1.1.0 (sections A, B, C, C2, request lifecycle)
+This document describes what **is implemented** in 1.1.1 (sections A, B, C, C2, request lifecycle)
 and keeps the design history (B2, B3) with a status on every item.  1.0.x and 1.1.0 were installed,
 linted with `php -l` and tested end to end on a XenForo 2.3.14 test forum; see "Verification" at
 the end.
@@ -36,7 +36,7 @@ xenforo-uss-accelerator/   (repository root)
     Realtime/Config.php  Jwt.php  Tokens.php  Publisher.php              (C)
     Pub/Controller/RealtimeController.php                                (C)
   upload/js/uss/accelerator/spa.js  realtime.js
-tools/build-xf-addon.sh        -> dist/xenforo_addon_USS-Accelerator-<ver>.zip
+tools/build-xf-addon.sh        -> dist/USS-Accelerator-<ver>.zip (XenForo xf-addon:build-release)
                                   (with the PAGE_CONTAINER drift check, B3.13)
 ```
 
@@ -317,7 +317,8 @@ ad wrappers; its first comment line pins the drift hash, B3.13).
   bypasses the cache.
 * Errors: 4xx frames render in place; 502/504 one retry after 300–800 ms jitter, then full load;
   network error while offline → `XF.flashMessage(uss_acc_offline)`, page kept.  Full load on:
-  non-JSON, missing `uss`, `forceFull`, style/language/user/`av` mismatch, `reloadAfter`, exception.
+  non-JSON, missing `uss`, `forceFull`, style/language/user/`av` mismatch, `reloadAfter` (link navigations only:
+  back/forward stay SPA so the saved position is restored), exception.
 * Scroll anchor (B3.11): throttled `replaceState` of `{scrollY, anchor:{id,dy}}`; back/forward
   restores to the message; leaving a list stores the `js-*ListItem-N` row (`lastRow`), returning
   scrolls it into view if off screen.  The visible URL never changes while scrolling.
@@ -475,8 +476,14 @@ dynamic default avatar `[background, colour, letter]` when there is no avatar, a
 member hides their online status, which keeps them out of presence lists).  Centrifugo attaches it to
 client publications (`Publication.info.conn_info`) and presence entries (`ClientInfo.conn_info`).
 - **Sending:** while a member types in a thread's or conversation's quick reply, the client publishes
-  `{t:'typing'}` to that channel at most once every 4 s. This needs `allow_publish_for_subscriber` in the
-  `xf` namespace.
+  `{t:'typing'}` at most once every 4 s to the channel's typing twin in the `<prefix>_typing` namespace
+  (`xf_typing:thread_<id>`, `xf_typing:dm_<id>`), the only namespace with `allow_publish_for_subscriber`.
+  `Tokens::thread()` / `dm()` sign a second subscription token for the twin (same claims and lifetime;
+  no presence override) and return it as `typing: {channel, token}`; markers carry it as
+  `data-uss-rt-typing-token`, the Messenger as `data-rt-typing-token`, and `cfg.live.tns` names the
+  namespace (empty when typing is off).  The main namespace refuses client publishes (Centrifugo error
+  103), so a subscriber cannot publish anything there at all.  When a channel is revoked its twin is
+  revoked with it; the dm unsubscribe on recipient removal covers both.
 - **Display:** receivers read the publisher's name from Centrifugo's trusted `pub.info`, never from the
   data, and show "Name is typing…". It expires 6 s after the last event and ignores the user's own events.
 - **Rate limit:** the client throttle only.  Centrifugo OSS has no per-client publish rate limit
@@ -484,9 +491,9 @@ client publications (`Publication.info.conn_info`) and presence entries (`Client
   caps one frame.
 - **Data checks:** the namespace sets `publication_data_format: "json_object"`, so Centrifugo rejects
   any publication that is not a JSON object (error 107), from browsers and the server API alike.
-  Clients honour only `{t:'typing'}` from publications that carry client info (browser publishes) and
-  every other event type only from publications without it (the server API), so a subscriber cannot
-  forge posts, counts or state changes.
+  Clients honour only `{t:'typing'}`, only on typing channels, from publications that carry client info
+  (browser publishes), and every other event type only from publications without it (the server API) on
+  the main channels, so a subscriber cannot forge posts, counts or state changes.
 - **Removal:** when a member stops being a recipient (their `xf_conversation_user` row is deleted:
   leaving, or the conversation deleted) the same batch sends a server API `unsubscribe {user, channel}`
   for `<prefix>:dm_<id>`; the client treats it as final (code 2000) and its next token request gets no
@@ -728,6 +735,13 @@ Navigation API rewrite for 1.0.
   a diff and fails).  Without `XF_TEMPLATES_XML` the upstream check is skipped with a warning.
 
 ## Verification
+
+1.1.1 (2026-12-03, XenForo 2.3.14 test forum, Centrifugo v6.10): a 12-member, 10-minute load run on
+one thread (replies, edits, reactions, unreactions, soft deletes and direct messages at the same time)
+with browser observers recording layout shifts, animations, stale or missing posts and SPA back /
+forward; 41 feature checks passed, including the main channels refusing client publishes (103), the
+typing namespace taking only typing, and the live-fetch cap (429 with `retry_after`).  Add-on off /
+on benchmark in BENCHMARKS.md.
 
 1.1.0 (2026-12-02, XenForo 2.3.14 test forum, Centrifugo v6.10): the E2E suites for SPA, live threads,
 live direct messages, toasts and the Messenger on the default style, a heavily customised

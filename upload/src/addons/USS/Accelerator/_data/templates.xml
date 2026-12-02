@@ -1,24 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <templates>
-  <template type="public" title="uss_acc_page_js" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:if is="$xf.options.ussAccEnabled AND ($xf.options.ussAccSpa == 'all' OR ($xf.options.ussAccSpa == 'members' AND $xf.visitor.user_id))">
-	<xf:js src="uss/accelerator/spa.js" min="1" />
-</xf:if>
-<xf:if is="!$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccSpa != 'all' AND $xf.options.ussAccSpeculation != 'off'">
-	<xf:callback class="USS\Accelerator\Listener\Spa" method="renderSpeculationRules"></xf:callback>
-</xf:if>
-<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
-	<xf:include template="uss_acc_realtime_js" />
-	<xf:include template="uss_acc_live_activity" />
-</xf:if>]]></template>
-  <template type="public" title="uss_acc_realtime_js" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
-	<xf:css src="uss_acc_live.less" />
-	<xf:js src="uss/accelerator/realtime.js" min="1" />
-</xf:if>]]></template>
-  <template type="public" title="uss_acc_live.less" version_id="1010070" version_string="1.1.0"><![CDATA[// USS Accelerator live UI (DESIGN.md C2): Activity block, "Seen" receipts, alert toasts.
+  <template type="public" title="uss_acc_live.less" version_id="1010170" version_string="1.1.1"><![CDATA[// USS Accelerator live UI (DESIGN.md C2): Activity block, "Seen" receipts, alert toasts.
 // Style auto-adaptation: every colour, font, size, radius, border, shadow and spacing comes from
 // style properties or XF's own mixins; the markup reuses block / block-row / listHeap / avatar /
 // menu-content / menu-row / menu-footer / contentRow / button, so styles and their dark variations
 // restyle it.  Logical properties keep RTL right.
+// Motion: opacity / transform only, short fixed durations (the style's animation speed may be slower),
+// nothing that moves page content, and none at all with prefers-reduced-motion.
+
+@ussAcc-fade: 200ms;
+@ussAcc-slide: 250ms;
+
+@keyframes ussAcc-fadeIn
+{
+	from { opacity: 0; }
+	to { opacity: 1; }
+}
 
 // ------------------------------------------------ Activity block (after the quick reply)
 
@@ -30,30 +27,89 @@
 		display: none !important;
 	}
 
+	&:not([hidden])
+	{
+		animation: ussAcc-fadeIn @ussAcc-fade ease-out;
+	}
+
+	transition: opacity @ussAcc-fade ease-out, visibility @ussAcc-fade;
+
+	&.is-empty
+	{
+		visibility: hidden;
+		opacity: 0;
+	}
+
+	// while the block shows, both rows keep their single line: a viewer leaving or a member who stops
+	// typing never changes the block's height, so nothing after it moves
+	.ussAcc-activity-row[hidden]
+	{
+		display: flex !important;
+	}
+
+	.ussAcc-activity-typing[hidden]
+	{
+		display: block !important;
+	}
+
+	.ussAcc-activity-row,
+	.ussAcc-activity-typing
+	{
+		transition: opacity @ussAcc-fade ease-out, visibility @ussAcc-fade;
+
+		&[hidden]
+		{
+			visibility: hidden;
+			opacity: 0;
+		}
+	}
+
 	.ussAcc-activity-row
 	{
 		display: flex;
-		flex-wrap: wrap;
+		flex-wrap: nowrap;
 		align-items: center;
 		gap: @xf-paddingSmall @xf-paddingMedium;
+		min-width: 0;
+		overflow: hidden;
+
+		// block-row's clearfix pseudo-elements would become flex items and indent the row by a gap
+		&:before,
+		&:after
+		{
+			content: none;
+		}
 	}
 
 	.ussAcc-activity-label,
 	.ussAcc-activity-more
 	{
+		flex: none;
 		color: @xf-textColorMuted;
 		font-size: @xf-fontSizeSmaller;
 	}
 
+	.ussAcc-activity-more:empty
+	{
+		display: none;
+	}
+
+	// one avatar high: avatars that do not fit wrap to a clipped second line (whole avatars only, never
+	// a cut slice); realtime.js counts them into "N more"
 	.ussAcc-activity-viewers.listHeap
 	{
-		margin-top: 0;
+		display: flex;
+		flex-wrap: wrap;
+		gap: @xf-paddingSmall;
+		flex: 0 1 auto;
+		min-width: 0;
+		block-size: @avatar-xxs;
+		margin: 0;
+		overflow: hidden;
 
 		> li
 		{
-			margin-top: 0;
-			margin-inline-end: @xf-paddingSmall;
-			margin-right: 0;
+			margin: 0;
 		}
 	}
 
@@ -62,6 +118,12 @@
 		color: @xf-textColorMuted;
 		font-size: @xf-fontSizeSmaller;
 		font-style: italic;
+		.m-overflowEllipsis();
+
+		&:empty::before
+		{
+			content: '\a0';
+		}
 	}
 }
 
@@ -74,6 +136,7 @@
 	font-size: @xf-fontSizeSmallest;
 	padding-block-start: @xf-paddingSmall;
 	padding-inline: @xf-paddingMedium;
+	animation: ussAcc-fadeIn @ussAcc-fade ease-out;
 }
 
 // ------------------------------------------------ alert toasts (anchored to the viewport)
@@ -89,23 +152,34 @@
 	gap: @xf-paddingMedium;
 	width: ~"min(@{xf-responsiveNarrow}, calc(100vw - 2 * @{xf-pageEdgeSpacer}))";
 	pointer-events: none;
+	// clear of a sticky header or bottom bar by a transform, not by its inset: the stack glides when
+	// that offset changes (the header sticking while scrolling) instead of jumping and relaying out
+	transition: transform @ussAcc-slide ease-out;
+
+	@media (prefers-reduced-motion: reduce)
+	{
+		transition: none;
+	}
 
 	&.ussAcc-toasts--top-right
 	{
-		inset-block-start: ~"calc(var(--ussAcc-toast-offset) + @{xf-paddingLarge})";
+		inset-block-start: @xf-paddingLarge;
 		inset-inline-end: @xf-pageEdgeSpacer;
+		transform: translateY(var(--ussAcc-toast-offset));
 	}
 
 	&.ussAcc-toasts--bottom-right
 	{
-		inset-block-end: ~"calc(var(--ussAcc-toast-offset) + @{xf-paddingLarge})";
+		inset-block-end: @xf-paddingLarge;
 		inset-inline-end: @xf-pageEdgeSpacer;
+		transform: translateY(calc(-1 * var(--ussAcc-toast-offset)));
 	}
 
 	&.ussAcc-toasts--bottom-left
 	{
-		inset-block-end: ~"calc(var(--ussAcc-toast-offset) + @{xf-paddingLarge})";
+		inset-block-end: @xf-paddingLarge;
 		inset-inline-start: @xf-pageEdgeSpacer;
+		transform: translateY(calc(-1 * var(--ussAcc-toast-offset)));
 	}
 }
 
@@ -114,7 +188,7 @@
 	pointer-events: auto;
 	opacity: 0;
 	transform: translateY(@xf-paddingMedium);
-	transition: opacity @xf-animationSpeed ease, transform @xf-animationSpeed ease;
+	transition: opacity @ussAcc-fade ease-out, transform @ussAcc-slide ease-out;
 
 	.ussAcc-toasts--top-right &
 	{
@@ -127,10 +201,11 @@
 		transform: none;
 	}
 
-	@media (prefers-reduced-motion: reduce)
+	// dismissed or evicted: fades where it is, then the others glide into its place (realtime.js)
+	&.is-leaving
 	{
-		transition: none;
 		transform: none;
+		pointer-events: none;
 	}
 
 	.ussAcc-toast-content
@@ -166,21 +241,35 @@
 			width: auto;
 		}
 	}
+}
+
+// touch: the toast's buttons are comfortable tap targets
+@media (pointer: coarse)
+{
+	.ussAcc-toast .ussAcc-toast-footer .button
+	{
+		min-block-size: 40px;
+		min-inline-size: 40px;
+	}
+}
+
+@media (prefers-reduced-motion: reduce)
+{
+	.ussAcc-activity,
+	.ussAcc-activity .ussAcc-activity-row,
+	.ussAcc-activity .ussAcc-activity-typing,
+	.ussAcc-seen,
+	.ussAcc-toasts .ussAcc-toast
+	{
+		animation: none !important;
+		transition: none !important;
+	}
+
+	.ussAcc-toasts .ussAcc-toast
+	{
+		transform: none !important;
+	}
 }]]></template>
-  <template type="public" title="uss_acc_live_posts" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:comment>USS Accelerator live threads (DESIGN.md C2): several posts re-rendered for one viewer in one request (POST uss-acc/live/post with post_ids). The same macros and arguments as the core post_edit_new_post template, once per post.</xf:comment>
-<xf:foreach loop="$posts" value="$post">
-	<xf:if is="$firstPostPinned AND $post.isFirstPost()">
-		<xf:macro id="{{ $templateOverrides.pinned_first_post_macro ?: 'post_macros::post' }}"
-			arg-post="{$post}"
-			arg-thread="{$thread}"
-			args="{$templateOverrides.pinned_first_post_macro_args}" />
-	<xf:else />
-		<xf:macro id="{{ $templateOverrides.post_macro ?: 'post_macros::post' }}"
-			arg-post="{$post}"
-			arg-thread="{$thread}"
-			args="{$templateOverrides.post_macro_args}" />
-	</xf:if>
-</xf:foreach>]]></template>
   <template type="public" title="uss_acc_live_activity" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:comment>USS Accelerator live threads / direct messages (DESIGN.md C2): markup of the thread and conversation "Activity" block (who is viewing, who is typing). realtime.js clones it and inserts it after the style's quick reply (.js-quickReply). Edit freely per style; keep the js-ussAcc* classes. Rendered once per member page, outside the SPA region; no query.</xf:comment>
 <xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime AND ($xf.options.ussAccLivePresence OR $xf.options.ussAccLiveTyping)">
 <template id="ussAcc-liveActivityTpl">
@@ -197,6 +286,1371 @@
 		</div>
 	</div>
 </template>
+</xf:if>]]></template>
+  <template type="public" title="uss_acc_live_posts" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:comment>USS Accelerator live threads (DESIGN.md C2): several posts re-rendered for one viewer in one request (POST uss-acc/live/post with post_ids). The same macros and arguments as the core post_edit_new_post template, once per post.</xf:comment>
+<xf:foreach loop="$posts" value="$post">
+	<xf:if is="$firstPostPinned AND $post.isFirstPost()">
+		<xf:macro id="{{ $templateOverrides.pinned_first_post_macro ?: 'post_macros::post' }}"
+			arg-post="{$post}"
+			arg-thread="{$thread}"
+			args="{$templateOverrides.pinned_first_post_macro_args}" />
+	<xf:else />
+		<xf:macro id="{{ $templateOverrides.post_macro ?: 'post_macros::post' }}"
+			arg-post="{$post}"
+			arg-thread="{$thread}"
+			args="{$templateOverrides.post_macro_args}" />
+	</xf:if>
+</xf:foreach>]]></template>
+  <template type="public" title="uss_acc_messenger" version_id="1010170" version_string="1.1.1"><![CDATA[<xf:comment>USS Accelerator Messenger (DESIGN.md C2).  mode "page": the full two-pane page (MessengerController::
+actionIndex, messenger/ and messenger/<id>/); mode "chat": only the chat pane (actionChat, JSON).  Built on
+XF's own block / avatar / button / menu / message / bbWrapper / badge / blockStatus classes so styles restyle
+it; every design value lives in uss_acc_messenger.less (style properties only).</xf:comment>
+<xf:css src="uss_acc_messenger.less" />
+<xf:if is="$mode == 'chat'">
+	<xf:macro id="chat" arg-chat="{$chat}" arg-enterSend="{$enterSend}" />
+<xf:else />
+	<xf:title>{{ phrase('uss_acc_messenger') }}</xf:title>
+	<xf:breadcrumb href="{{ link('direct-messages') }}">{{ phrase('direct_messages') }}</xf:breadcrumb>
+	<xf:js src="xf/form.js" min="1" />
+	<xf:js src="uss/accelerator/messenger.js" min="1" />
+
+	<xf:set var="$sentinel" value="2147483647" />
+	<div class="ussAccMsgr{{ $chat ? ' is-chatOpen' : '' }}"
+		data-xf-init="uss-acc-messenger"
+		data-cursor-date="{$list.cursor.date}"
+		data-cursor-id="{$list.cursor.id}"
+		data-has-more="{{ $list.hasMore ? 1 : 0 }}"
+		data-uss-msgr="{{ {
+			'baseUrl': link('messenger'),
+			'pageUrl': link('messenger', {'conversation_id': $sentinel}),
+			'chatUrl': link('messenger/chat', {'conversation_id': $sentinel}),
+			'messagesUrl': link('messenger/messages', {'conversation_id': $sentinel}),
+			'listUrl': link('messenger/list'),
+			'sentinel': $sentinel,
+			'phrases': {
+				'uss_acc_messenger_today': phrase('uss_acc_messenger_today'),
+				'uss_acc_messenger_yesterday': phrase('uss_acc_messenger_yesterday'),
+				'uss_acc_messenger_x_is_typing': phrase('uss_acc_messenger_x_is_typing', {'name': '{name}'}),
+				'uss_acc_messenger_several_typing': phrase('uss_acc_messenger_several_typing'),
+				'uss_acc_messenger_seen': phrase('uss_acc_messenger_seen'),
+				'uss_acc_messenger_sent': phrase('uss_acc_messenger_sent'),
+				'uss_acc_messenger_sending': phrase('uss_acc_messenger_sending'),
+				'uss_acc_messenger_you_prefix': phrase('uss_acc_messenger_you_prefix'),
+				'uss_acc_messenger_x_prefix': phrase('uss_acc_messenger_x_prefix', {'name': '{name}'})
+			}
+		}|json }}">
+		<div class="block-container ussAccMsgr-container js-ussMsgrContainer">
+			<aside class="ussAccMsgr-list" aria-label="{{ phrase('direct_messages')|for_attr }}">
+				<div class="ussAccMsgr-listHeader">
+					<input type="search" class="input ussAccMsgr-search js-ussMsgrSearch"
+						placeholder="{{ phrase('uss_acc_messenger_search')|for_attr }}"
+						aria-label="{{ phrase('uss_acc_messenger_search')|for_attr }}"
+						autocomplete="off" maxlength="50" />
+					<xf:if is="$canStart">
+						<a href="{{ link('direct-messages/add') }}"
+							class="button button--primary ussAccMsgr-new js-ussMsgrOverlay"
+							data-xf-click="overlay" data-cache="false" data-msgr-action="add"
+							title="{{ phrase('send_direct_message')|for_attr }}">
+							<xf:fa icon="fa-edit" /><span class="u-srOnly">{{ phrase('send_direct_message') }}</span>
+						</a>
+					</xf:if>
+				</div>
+				<div class="ussAccMsgr-listScroll js-ussMsgrListScroll">
+					<ol class="ussAccMsgr-rows js-ussMsgrRows">
+						<xf:foreach loop="$list.rows" value="$row">
+							<xf:macro id="uss_acc_messenger_row::row" arg-row="{$row}" arg-activeId="{$activeId}" />
+						</xf:foreach>
+					</ol>
+					<xf:if is="$list.rows is empty">
+						<div class="blockMessage ussAccMsgr-emptyList">{{ phrase('uss_acc_messenger_no_conversations') }}</div>
+					</xf:if>
+					<div class="ussAccMsgr-more js-ussMsgrMore"{{ $list.hasMore ? '' : ' hidden' }}>
+						<button type="button" class="button button--link js-ussMsgrMoreButton">{{ phrase('uss_acc_messenger_load_more') }}</button>
+					</div>
+					<div class="ussAccMsgr-searchHead js-ussMsgrSearchHead" hidden>{{ phrase('uss_acc_messenger_more_results') }}</div>
+					<ol class="ussAccMsgr-rows js-ussMsgrSearchRows" hidden></ol>
+					<div class="blockMessage ussAccMsgr-noRows js-ussMsgrNoRows" hidden>{{ phrase('no_results_found') }}</div>
+				</div>
+			</aside>
+			<section class="ussAccMsgr-chat js-ussMsgrChat">
+				<xf:if is="$chat">
+					<xf:macro id="chat" arg-chat="{$chat}" arg-enterSend="{$enterSend}" />
+				<xf:else />
+					<xf:macro id="empty" />
+				</xf:if>
+			</section>
+		</div>
+
+		<template class="js-ussMsgrEmptyTpl"><xf:macro id="empty" /></template>
+		<template class="js-ussMsgrDayTpl"><div class="ussAccMsgr-day js-ussMsgrDay" role="separator"><span class="ussAccMsgr-dayText js-ussMsgrDayText"></span></div></template>
+		<template class="js-ussMsgrUnreadTpl"><div class="ussAccMsgr-unread" role="separator"><span class="ussAccMsgr-unreadText">{{ phrase('uss_acc_messenger_unread_messages') }}</span></div></template>
+		<template class="js-ussMsgrPendingTpl"><div class="ussAccMsgr-msg js-ussMsgrMsg is-own is-pending" aria-busy="true"><div class="ussAccMsgr-msgMain"><div class="ussAccMsgr-bubble"><div class="ussAccMsgr-pendingText js-ussMsgrPendingText"></div><div class="ussAccMsgr-msgMeta"><span class="ussAccMsgr-ticks" title="{{ phrase('uss_acc_messenger_sending')|for_attr }}"><xf:fa icon="fa-clock" /></span></div></div></div></div></template>
+	</div>
+</xf:if>
+
+<xf:macro id="empty">
+	<div class="ussAccMsgr-empty">
+		<div class="ussAccMsgr-emptyInner">
+			<xf:fa icon="fa-comments" class="ussAccMsgr-emptyIcon" />
+			<p>{{ phrase('uss_acc_messenger_select_conversation') }}</p>
+		</div>
+	</div>
+</xf:macro>
+
+<xf:macro id="chat" arg-chat="!" arg-enterSend="{{ true }}">
+	<xf:set var="$conversation" value="{$chat.conversation}" />
+	<xf:set var="$userConv" value="{$chat.userConv}" />
+	<xf:set var="$rt" value="{{ uss_acc_rt_dm_token($userConv) }}" />
+	<div class="ussAccMsgr-chatInner js-ussMsgrChatInner"
+		data-conversation-id="{$conversation.conversation_id}"
+		data-has-older="{{ $chat.hasOlder ? 1 : 0 }}"
+		data-seen-date="{$chat.seenDate}"
+		data-last-read="{$chat.lastRead}"
+		data-rt-channel="{$rt.channel}"
+		data-rt-token="{$rt.token}"
+		data-rt-typing-token="{$rt.typing.token}">
+
+		<header class="ussAccMsgr-chatHeader">
+			<a href="{{ link('messenger') }}" class="button button--link ussAccMsgr-back js-ussMsgrBack" data-uss-spa="false"
+				title="{{ phrase('back')|for_attr }}"><xf:fa icon="fa-chevron-left" class="ussAccMsgr-backIcon" /><span class="u-srOnly">{{ phrase('back') }}</span></a>
+
+			<span class="ussAccMsgr-peers{{ count($chat.others) > 1 ? ' ussAccMsgr-peers--group' : '' }}">
+				<xf:foreach loop="$chat.others" value="$user" if="$i < 2" i="$i">
+					<span class="ussAccMsgr-peer js-ussMsgrPeer{{ $user.isOnline() ? ' is-online' : '' }}" data-user-id="{$user.user_id}">
+						<xf:avatar user="{$user}" size="{{ count($chat.others) > 1 ? 'xs' : 's' }}" />
+						<span class="ussAccMsgr-onlineDot" aria-hidden="true"></span>
+					</span>
+				</xf:foreach>
+			</span>
+
+			<div class="ussAccMsgr-chatTitle">
+				<h2 class="ussAccMsgr-chatTitleText" dir="auto">{$conversation.title}</h2>
+				<div class="ussAccMsgr-chatSub">
+					<div class="ussAccMsgr-names js-ussMsgrSub">
+						<ul class="listInline listInline--comma"><xf:foreach loop="$chat.others" value="$user" if="$i < 5" i="$i"><xf:trim>
+							<li><xf:username user="$user" /></li>
+						</xf:trim></xf:foreach></ul>
+						<xf:if is="count($chat.others) > 5">{{ phrase('ellipsis_and_x_more', {'count': (count($chat.others) - 5)|number}) }}</xf:if>
+					</div>
+					<span class="ussAccMsgr-typing js-ussMsgrTyping" aria-live="polite" hidden></span>
+				</div>
+			</div>
+
+			<div class="ussAccMsgr-chatMenu">
+				<a class="button button--link menuTrigger" data-xf-click="menu" role="button" tabindex="0"
+					aria-expanded="false" aria-haspopup="true" title="{{ phrase('more_options')|for_attr }}">
+					<xf:fa icon="fa-ellipsis-v" /><span class="u-srOnly">{{ phrase('more_options') }}</span>
+				</a>
+				<div class="menu" data-menu="menu" aria-hidden="true">
+					<div class="menu-content">
+						<a href="{{ link('direct-messages', $conversation) }}" class="menu-linkRow">{{ phrase('uss_acc_messenger_classic_view') }}</a>
+						<a href="{{ link('direct-messages/star', $conversation) }}" class="menu-linkRow"
+							data-xf-click="switch"
+							data-sk-star="{{ phrase('star')|for_attr }}"
+							data-sk-unstar="{{ phrase('unstar')|for_attr }}">{{ $userConv.is_starred ? phrase('unstar') : phrase('star') }}</a>
+						<xf:if is="$conversation.canEdit()">
+							<a href="{{ link('direct-messages/edit', $conversation) }}" class="menu-linkRow js-ussMsgrOverlay"
+								data-xf-click="overlay" data-cache="false"
+								data-msgr-action="conversation" data-conversation-id="{$conversation.conversation_id}">{{ phrase('edit') }}</a>
+						</xf:if>
+						<xf:if is="$conversation.canInvite()">
+							<a href="{{ link('direct-messages/invite', $conversation) }}" class="menu-linkRow js-ussMsgrOverlay"
+								data-xf-click="overlay" data-cache="false"
+								data-msgr-action="conversation" data-conversation-id="{$conversation.conversation_id}">{{ phrase('invite_more') }}</a>
+						</xf:if>
+						<a href="{{ link('direct-messages/leave', $conversation) }}" class="menu-linkRow js-ussMsgrOverlay"
+							data-xf-click="overlay" data-cache="false"
+							data-msgr-action="leave" data-conversation-id="{$conversation.conversation_id}">{{ phrase('leave') }}</a>
+					</div>
+				</div>
+			</div>
+		</header>
+
+		<div class="ussAccMsgr-scrollWrap">
+			<div class="ussAccMsgr-scroll js-ussMsgrScroll lbContainer" tabindex="-1"
+				role="log" aria-label="{{ $conversation.title|for_attr }}"
+				data-xf-init="lightbox"
+				data-message-selector=".js-message"
+				data-lb-id="conversation-{$conversation.conversation_id}"
+				data-lb-universal="{$xf.options.lightBoxUniversal}">
+				<div class="ussAccMsgr-older js-ussMsgrOlder{{ $chat.hasOlder ? '' : ' is-start' }}">
+					<button type="button" class="button button--link ussAccMsgr-olderButton js-ussMsgrOlderButton">{{ phrase('uss_acc_messenger_load_older') }}</button>
+					<span class="ussAccMsgr-startText">{{ phrase('uss_acc_messenger_start_of_conversation') }}</span>
+				</div>
+				<div class="ussAccMsgr-msgs js-ussMsgrMsgs">
+					<xf:foreach loop="$chat.messages" value="$message">
+						<xf:macro id="uss_acc_messenger_message::bubble"
+							arg-message="{$message}"
+							arg-conversation="{$conversation}"
+							arg-seenDate="{$chat.seenDate}" />
+					</xf:foreach>
+				</div>
+			</div>
+			<button type="button" class="button ussAccMsgr-jump js-ussMsgrJump" hidden
+				title="{{ phrase('uss_acc_messenger_jump_to_new')|for_attr }}">
+				<xf:fa icon="fa-arrow-down" /><span class="u-srOnly">{{ phrase('uss_acc_messenger_jump_to_new') }}</span>
+				<span class="badge badge--highlighted ussAccMsgr-jumpCount js-ussMsgrJumpCount" hidden></span>
+			</button>
+		</div>
+
+		<xf:if is="$conversation.canReply()">
+			<xf:form action="{{ link('direct-messages/add-reply', $conversation) }}"
+				ajax="true"
+				data-redirect="off"
+				draft="{{ link('direct-messages/draft', $conversation) }}"
+				class="ussAccMsgr-composer js-ussMsgrComposer"
+				data-xf-init="{{ $chat.attachmentData ? 'attachment-manager' : '' }}">
+
+				<xf:editor name="message"
+					value="{$conversation.draft_reply.message}"
+					attachments="{{ $chat.attachmentData ? $chat.attachmentData.attachments : [] }}"
+					data-min-height="40"
+					placeholder="{{ phrase('uss_acc_messenger_write_message') }}"
+					data-deferred="off"
+					data-preview-url="{{ link('direct-messages/reply-preview', $conversation) }}" />
+
+				<xf:if is="$chat.attachmentData">
+					<xf:macro id="helper_attach_upload::uploaded_files_list"
+						arg-attachments="{$chat.attachmentData.attachments}"
+						arg-class="attachmentUploads--spaced" />
+				</xf:if>
+
+				<div class="ussAccMsgr-composerBar">
+					<label class="iconic ussAccMsgr-enterSend">
+						<input type="checkbox" class="js-ussMsgrEnterSend"{{ $enterSend ? ' checked="checked"' : '' }} />
+						<i aria-hidden="true"></i><span class="iconic-label">{{ phrase('uss_acc_messenger_enter_to_send') }}</span>
+					</label>
+					<span class="ussAccMsgr-composerTools">
+						<xf:if is="$chat.attachmentData">
+							<xf:macro id="helper_attach_upload::upload_link_from_data"
+								arg-attachmentData="{$chat.attachmentData}"
+								arg-forceHash="{$conversation.draft_reply.attachment_hash}" />
+						</xf:if>
+						<xf:button type="submit" class="button--primary ussAccMsgr-send" fa="fa-paper-plane">{{ phrase('send') }}</xf:button>
+					</span>
+				</div>
+			</xf:form>
+		<xf:else />
+			<dl class="blockStatus ussAccMsgr-closed">
+				<dt>{{ phrase('status') }}</dt>
+				<dd class="blockStatus-message blockStatus-message--locked">{{ phrase('this_direct_message_is_closed_for_new_replies') }}</dd>
+			</dl>
+		</xf:if>
+	</div>
+</xf:macro>]]></template>
+  <template type="public" title="uss_acc_messenger.less" version_id="1010170" version_string="1.1.1"><![CDATA[// USS Accelerator Messenger (DESIGN.md C2), two panes on XF's own direct messages.
+// Style auto-adaptation: every colour, font, size, radius, border and spacing comes from style
+// properties (@xf-*) and XF's property mixins (.xf-contentAltBase() ...), so any style and its dark
+// variation restyle it.  Own bubbles use the accented content colours, others the alternate content
+// colours.  Logical properties and XF's @rtl guard keep RTL right (own messages sit at the inline end).
+// The pane height (--ussAccMsgr-h) is measured by messenger.js below the theme's own header.
+// Motion: opacity / transform only, short fixed durations, none with prefers-reduced-motion.
+
+@ussAccMsgr-speed: 200ms;
+
+@keyframes ussAccMsgr-fadeIn
+{
+	from { opacity: 0; }
+	to { opacity: 1; }
+}
+
+.ussAccMsgr
+{
+	--ussAccMsgr-h: 70vh;
+
+	margin-bottom: @xf-elementSpacer;
+
+	[hidden],
+	&[hidden]
+	{
+		display: none !important;
+	}
+}
+
+.ussAccMsgr-container
+{
+	display: flex;
+	height: var(--ussAccMsgr-h);
+	min-height: 0;
+	overflow: hidden;
+}
+
+// ------------------------------------------------ list pane
+
+.ussAccMsgr-list
+{
+	display: flex;
+	flex-direction: column;
+	flex: 0 0 @xf-sidebarWidth;
+	min-width: 0;
+	border-inline-end: @xf-borderSize solid @xf-borderColorLight;
+}
+
+// stretch: the search box and the compose button share one height (desktop and the 40px touch size)
+.ussAccMsgr-listHeader
+{
+	display: flex;
+	align-items: stretch;
+	gap: @xf-paddingMedium;
+	padding: @xf-paddingMedium;
+	border-bottom: @xf-borderSize solid @xf-borderColorLight;
+}
+
+// icon-only: core .button's 80px min-width would take the search box's room (its placeholder got cut);
+// square to the search box's height (stretch) — the touch rule below still makes it 40px wide
+.ussAccMsgr-new
+{
+	flex: none;
+	min-width: 0;
+	min-inline-size: 0;
+	padding-inline: @xf-paddingLarge;
+}
+
+.ussAccMsgr-search
+{
+	flex: 1 1 auto;
+	min-width: 0;
+
+	.ussAccMsgr.is-searchLoading &
+	{
+		.xf-inputFocus();
+	}
+}
+
+.ussAccMsgr-listScroll
+{
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+
+.ussAccMsgr-rows
+{
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+.ussAccMsgr-searchHead
+{
+	.xf-blockMinorHeader();
+	padding: @xf-paddingSmall @xf-paddingLarge;
+}
+
+.ussAccMsgr-more
+{
+	padding: @xf-paddingMedium;
+	text-align: center;
+
+	.ussAccMsgr.is-loadingRows &
+	{
+		color: @xf-textColorMuted;
+	}
+}
+
+.ussAccMsgr-row
+{
+	border-bottom: @xf-borderSize solid @xf-borderColorFaint;
+
+	&.is-active .ussAccMsgr-rowLink
+	{
+		background: @xf-selectedItemBgColor;
+		color: @xf-selectedItemColor;
+
+		.ussAccMsgr-rowTime,
+		.ussAccMsgr-rowSnippet,
+		.ussAccMsgr-rowWho
+		{
+			color: inherit;
+		}
+	}
+
+	&.is-unread .ussAccMsgr-rowTitle
+	{
+		font-weight: @xf-fontWeightHeavy;
+	}
+
+	&:not(.is-unread) .ussAccMsgr-rowBadge
+	{
+		display: none;
+	}
+}
+
+.ussAccMsgr-rowLink
+{
+	display: flex;
+	align-items: center;
+	gap: @xf-paddingMedium;
+	padding: @xf-paddingMedium @xf-paddingLarge;
+	color: @xf-textColor;
+	text-decoration: none;
+
+	&:hover,
+	&:focus-visible
+	{
+		background: @xf-contentHighlightBg;
+		color: @xf-textColor;
+		text-decoration: none;
+	}
+}
+
+// one fixed square for every row, so titles line up whether a row shows one avatar or a pair
+.ussAccMsgr-rowAvatars
+{
+	position: relative;
+	flex: none;
+	display: inline-flex;
+	inline-size: @avatar-s;
+	block-size: @avatar-s;
+
+	// two participants (size xs): a diagonal pair inside the same square, the second in front with a
+	// ring in the row's background colour
+	&.ussAccMsgr-rowAvatars--group .avatar
+	{
+		position: absolute;
+		inset-block-start: 0;
+		inset-inline-start: 0;
+	}
+
+	&.ussAccMsgr-rowAvatars--group .avatar + .avatar
+	{
+		inset-block-start: auto;
+		inset-inline-start: auto;
+		inset-block-end: 0;
+		inset-inline-end: 0;
+		box-shadow: 0 0 0 2px @xf-contentBg;
+	}
+}
+
+// the ring follows the row background: hover / focus colour, but the selected colour on the open
+// conversation, whose background does not change on hover (this rule comes last to win the tie)
+.ussAccMsgr-rowLink:hover .ussAccMsgr-rowAvatars--group .avatar + .avatar,
+.ussAccMsgr-rowLink:focus-visible .ussAccMsgr-rowAvatars--group .avatar + .avatar
+{
+	box-shadow: 0 0 0 2px @xf-contentHighlightBg;
+}
+
+.ussAccMsgr-row.is-active .ussAccMsgr-rowAvatars--group .avatar + .avatar
+{
+	box-shadow: 0 0 0 2px @xf-selectedItemBgColor;
+}
+
+.ussAccMsgr-rowMain
+{
+	display: flex;
+	flex-direction: column;
+	gap: @xf-paddingSmall;
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.ussAccMsgr-rowTop,
+.ussAccMsgr-rowBottom
+{
+	display: flex;
+	align-items: baseline;
+	gap: @xf-paddingMedium;
+	min-width: 0;
+}
+
+.ussAccMsgr-rowTitle
+{
+	flex: 1 1 auto;
+	min-width: 0;
+	.m-overflowEllipsis();
+}
+
+// XF's compact date ("5m", "3h", "Nov 28": data-short, kept current by XF.DynamicDate) so a long
+// "Yesterday at 10:30 PM" never squeezes the title; the full date stays in the element (read by screen
+// readers, the ::before text is not) and in its title tooltip
+.ussAccMsgr-rowTime
+{
+	flex: none;
+	color: @xf-textColorMuted;
+	font-size: 0;
+
+	&[data-short]::before
+	{
+		content: attr(data-short);
+		content: attr(data-short) / "";
+		font-size: @xf-fontSizeSmaller;
+	}
+
+	&:not([data-short])
+	{
+		font-size: @xf-fontSizeSmaller;
+	}
+}
+
+.ussAccMsgr-rowSnippet,
+.ussAccMsgr-rowTyping
+{
+	flex: 1 1 auto;
+	min-width: 0;
+	.m-overflowEllipsis();
+	color: @xf-textColorDimmed;
+	font-size: @xf-fontSizeSmaller;
+}
+
+.ussAccMsgr-rowWho
+{
+	color: @xf-textColorMuted;
+}
+
+.ussAccMsgr-rowTyping
+{
+	color: @xf-textColorFeature;
+	font-style: italic;
+}
+
+.ussAccMsgr-rowBadge
+{
+	flex: none;
+	font-size: @xf-fontSizeSmallest;
+}
+
+.ussAccMsgr-emptyList,
+.ussAccMsgr-noRows
+{
+	margin: @xf-paddingLarge;
+}
+
+// "no conversations" goes as soon as a live row arrives
+.ussAccMsgr-rows:has(> li) ~ .ussAccMsgr-emptyList
+{
+	display: none;
+}
+
+// ------------------------------------------------ chat pane
+
+.ussAccMsgr-chat
+{
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 auto;
+	min-width: 0;
+	min-height: 0;
+	position: relative;
+
+	> *
+	{
+		transition: opacity @ussAccMsgr-speed ease-out;
+	}
+
+	&.is-loading > *
+	{
+		opacity: .5;
+	}
+}
+
+.ussAccMsgr-empty
+{
+	display: flex;
+	flex: 1 1 auto;
+	align-items: center;
+	justify-content: center;
+	padding: @xf-paddingLarge;
+	color: @xf-textColorMuted;
+	text-align: center;
+}
+
+.ussAccMsgr-emptyIcon
+{
+	font-size: @xf-fontSizeLargest;
+}
+
+.ussAccMsgr-chatInner
+{
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 auto;
+	min-height: 0;
+}
+
+.ussAccMsgr-chatHeader
+{
+	display: flex;
+	align-items: center;
+	gap: @xf-paddingMedium;
+	padding: @xf-paddingMedium @xf-paddingLarge;
+	border-bottom: @xf-borderSize solid @xf-borderColorLight;
+	.xf-contentBase();
+}
+
+.ussAccMsgr-back
+{
+	display: none;
+	flex: none;
+}
+
+.ussAccMsgr-backIcon
+{
+	// the chevron points to the inline start
+	& when(@rtl)
+	{
+		transform: scaleX(-1);
+	}
+}
+
+// same fixed square as a list row's avatars: the title starts at the same place in every conversation
+.ussAccMsgr-peers
+{
+	position: relative;
+	display: inline-flex;
+	flex: none;
+	inline-size: @avatar-s;
+	block-size: @avatar-s;
+
+	&.ussAccMsgr-peers--group .ussAccMsgr-peer
+	{
+		position: absolute;
+		inset-block-start: 0;
+		inset-inline-start: 0;
+
+		// the front avatar covers the back one's lower corner: its dot moves to the upper corner
+		.ussAccMsgr-onlineDot
+		{
+			inset-block-start: 0;
+			inset-inline-start: 0;
+			inset-block-end: auto;
+			inset-inline-end: auto;
+		}
+	}
+
+	&.ussAccMsgr-peers--group .ussAccMsgr-peer + .ussAccMsgr-peer
+	{
+		inset-block-start: auto;
+		inset-inline-start: auto;
+		inset-block-end: 0;
+		inset-inline-end: 0;
+
+		.avatar
+		{
+			box-shadow: 0 0 0 2px @xf-contentBg;
+		}
+
+		.ussAccMsgr-onlineDot
+		{
+			inset-block-start: auto;
+			inset-inline-start: auto;
+			inset-block-end: 0;
+			inset-inline-end: 0;
+		}
+	}
+}
+
+.ussAccMsgr-peer
+{
+	position: relative;
+	display: inline-flex;
+
+	.ussAccMsgr-onlineDot
+	{
+		display: none;
+		position: absolute;
+		inset-block-end: 0;
+		inset-inline-end: 0;
+		width: @xf-paddingLarge;
+		height: @xf-paddingLarge;
+		border-radius: 50%;
+		background: @xf-successFeatureColor;
+		box-shadow: 0 0 0 @xf-borderSizeFeature @xf-contentBg;
+	}
+
+	&.is-online .ussAccMsgr-onlineDot
+	{
+		display: block;
+	}
+}
+
+.ussAccMsgr-chatTitle
+{
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.ussAccMsgr-chatTitleText
+{
+	margin: 0;
+	font-size: @xf-fontSizeLarge;
+	font-weight: @xf-fontWeightHeavy;
+	.m-overflowEllipsis();
+}
+
+.ussAccMsgr-chatSub
+{
+	color: @xf-textColorMuted;
+	font-size: @xf-fontSizeSmaller;
+	.m-overflowEllipsis();
+}
+
+// participant names: core's listInline--comma adds the language's own separator
+// ($xf.language.comma_separator) between them; kept on one line with an ellipsis
+.ussAccMsgr-names
+{
+	.m-overflowEllipsis();
+
+	.listInline
+	{
+		display: inline;
+	}
+}
+
+.ussAccMsgr-typing
+{
+	color: @xf-textColorFeature;
+	font-style: italic;
+}
+
+.ussAccMsgr-chatMenu
+{
+	flex: none;
+}
+
+.ussAccMsgr-scrollWrap
+{
+	position: relative;
+	display: flex;
+	flex: 1 1 auto;
+	min-height: 0;
+}
+
+.ussAccMsgr-scroll
+{
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	// the client keeps the reading position itself when older messages are prepended
+	overflow-anchor: none;
+	padding: @xf-paddingLarge;
+
+	&:focus
+	{
+		outline: none;
+	}
+}
+
+.ussAccMsgr-older
+{
+	padding-bottom: @xf-paddingMedium;
+	text-align: center;
+	color: @xf-textColorMuted;
+	font-size: @xf-fontSizeSmaller;
+
+	.ussAccMsgr-startText
+	{
+		display: none;
+	}
+
+	&.is-start
+	{
+		.ussAccMsgr-olderButton { display: none; }
+		.ussAccMsgr-startText { display: inline; }
+	}
+
+	&.is-loading .ussAccMsgr-olderButton
+	{
+		opacity: .5;
+		pointer-events: none;
+	}
+}
+
+.ussAccMsgr-msgs
+{
+	display: flex;
+	flex-direction: column;
+	gap: @xf-paddingSmall;
+}
+
+.ussAccMsgr-day,
+.ussAccMsgr-unread
+{
+	display: flex;
+	justify-content: center;
+	margin: @xf-paddingLarge 0 @xf-paddingMedium;
+}
+
+.ussAccMsgr-dayText,
+.ussAccMsgr-unreadText
+{
+	padding: @xf-paddingSmall @xf-paddingLarge;
+	border-radius: @xf-borderRadiusLarge;
+	font-size: @xf-fontSizeSmaller;
+}
+
+.ussAccMsgr-dayText
+{
+	.xf-minorBlockContent();
+	border-style: solid;
+	color: @xf-textColorMuted;
+}
+
+.ussAccMsgr-unreadText
+{
+	.xf-contentHighlightBase();
+}
+
+// ------------------------------------------------ bubbles
+
+// The avatar shares a grid row with the bubble only (bottom-aligned with it); the actions and the
+// reactions bar get rows of their own under the bubble, so a reaction arriving or the actions showing
+// never moves the avatar.
+.ussAccMsgr-msg
+{
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	grid-template-areas: "avatar bubble" ". actions" ". reactions";
+	align-items: end;
+	column-gap: @xf-paddingMedium;
+	max-width: 85%;
+	align-self: flex-start;
+
+	&.is-own
+	{
+		grid-template-columns: minmax(0, 1fr);
+		grid-template-areas: "bubble" "actions" "reactions";
+		align-self: flex-end;
+	}
+
+	&.is-groupStart:not(:first-child)
+	{
+		margin-top: @xf-paddingMedium;
+	}
+
+	&.is-other:not(.is-groupEnd) .ussAccMsgr-msgAvatar
+	{
+		visibility: hidden;
+	}
+
+	&.is-other:not(.is-groupStart) .ussAccMsgr-msgName
+	{
+		display: none;
+	}
+
+	&.is-pending
+	{
+		opacity: .7;
+	}
+}
+
+.ussAccMsgr-msgAvatar
+{
+	grid-area: avatar;
+	display: flex;
+}
+
+// its children are placed in the message's grid
+.ussAccMsgr-msgMain
+{
+	display: contents;
+
+	> *
+	{
+		min-width: 0;
+		justify-self: start;
+	}
+
+	> .ussAccMsgr-bubble
+	{
+		grid-area: bubble;
+	}
+
+	> .ussAccMsgr-msgActions
+	{
+		grid-area: actions;
+	}
+
+	> .reactionsBar
+	{
+		grid-area: reactions;
+	}
+
+	.is-own > & > *
+	{
+		justify-self: end;
+	}
+}
+
+.ussAccMsgr-bubble
+{
+	min-width: 0;
+	max-width: 100%;
+	padding: @xf-paddingMedium @xf-paddingLarge @xf-paddingSmall;
+	border: @xf-borderSize solid @xf-borderColorLight;
+	border-radius: @xf-borderRadiusLarge;
+	overflow-wrap: anywhere;
+	.xf-contentAltBase();
+
+	.is-own &
+	{
+		.xf-contentAccentBase();
+		border-color: @xf-borderColorAccentContent;
+
+		a:not(.button):not(.u-concealed)
+		{
+			.xf-contentAccentLink();
+		}
+	}
+
+	// grouped bubbles: the corner towards the neighbour from the same sender is small
+	.is-other:not(.is-groupStart) &
+	{
+		border-start-start-radius: @xf-borderRadiusSmall;
+	}
+
+	.is-other:not(.is-groupEnd) &
+	{
+		border-end-start-radius: @xf-borderRadiusSmall;
+	}
+
+	.is-own:not(.is-groupStart) &
+	{
+		border-start-end-radius: @xf-borderRadiusSmall;
+	}
+
+	.is-own:not(.is-groupEnd) &
+	{
+		border-end-end-radius: @xf-borderRadiusSmall;
+	}
+
+	.message-userContent,
+	.message-body
+	{
+		margin: 0;
+		padding: 0;
+	}
+
+	// the bubble is the box: no extra block spacing around a short message
+	.bbWrapper
+	{
+		> :first-child { margin-top: 0; }
+		> :last-child { margin-bottom: 0; }
+	}
+
+	.message-attachments
+	{
+		margin-top: @xf-paddingMedium;
+	}
+
+	.messageNotice
+	{
+		margin: 0 0 @xf-paddingSmall;
+	}
+}
+
+.ussAccMsgr-msgName
+{
+	font-size: @xf-fontSizeSmaller;
+	font-weight: @xf-fontWeightHeavy;
+	margin-bottom: @xf-paddingSmall;
+}
+
+.ussAccMsgr-pendingText
+{
+	white-space: pre-wrap;
+}
+
+.ussAccMsgr-msgMeta
+{
+	display: flex;
+	justify-content: flex-end;
+	align-items: center;
+	gap: @xf-paddingSmall;
+	margin-top: @xf-paddingSmall;
+	font-size: @xf-fontSizeSmallest;
+	color: @xf-textColorMuted;
+
+	.is-own &
+	{
+		color: @xf-textColorAccentContent;
+	}
+
+	.ussAccMsgr-msgTime
+	{
+		color: inherit;
+	}
+}
+
+.ussAccMsgr-ticks
+{
+	display: inline-flex;
+
+	.ussAccMsgr-tickSeen
+	{
+		display: none;
+	}
+
+	.is-seen &
+	{
+		color: @xf-textColorFeature;
+
+		.ussAccMsgr-tickSent { display: none; }
+		.ussAccMsgr-tickSeen { display: inline-block; }
+	}
+}
+
+// Like (core's reaction link), Edit and Report all carry core's actionBar-action box (padding and
+// border), so their text shares one baseline; the flex gap replaces core's margin-left
+.ussAccMsgr-msgActions
+{
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: @xf-paddingMedium;
+
+	.actionBar-action
+	{
+		margin: 0;
+	}
+	padding: @xf-paddingSmall @xf-paddingSmall 0;
+	font-size: @xf-fontSizeSmaller;
+
+	&:empty
+	{
+		display: none;
+	}
+
+	a
+	{
+		color: @xf-textColorMuted;
+	}
+
+	// pointer devices: the actions appear with the bubble's hover / focus; touch keeps them visible
+	@media (hover: hover)
+	{
+		visibility: hidden;
+
+		.ussAccMsgr-msg:hover &,
+		.ussAccMsgr-msg:focus-within &
+		{
+			visibility: visible;
+		}
+	}
+}
+
+.ussAccMsgr-msg .reactionsBar
+{
+	margin: @xf-paddingSmall 0 0;
+	padding: 0;
+	border: 0;
+	font-size: @xf-fontSizeSmaller;
+}
+
+.ussAccMsgr-jump
+{
+	position: absolute;
+	inset-block-end: @xf-paddingLarge;
+	inset-inline-end: @xf-paddingLarge;
+	z-index: 1;
+	border-radius: 50%;
+
+	&:not([hidden])
+	{
+		animation: ussAccMsgr-fadeIn @ussAccMsgr-speed ease-out;
+	}
+
+	.ussAccMsgr-jumpCount
+	{
+		position: absolute;
+		inset-block-start: -(@xf-paddingMedium);
+		inset-inline-end: -(@xf-paddingSmall);
+	}
+}
+
+// ------------------------------------------------ composer
+
+.ussAccMsgr-composer
+{
+	flex: none;
+	max-height: 50%;
+	overflow-y: auto;
+	padding: @xf-paddingMedium @xf-paddingLarge;
+	border-top: @xf-borderSize solid @xf-borderColorLight;
+	.xf-contentBase();
+}
+
+.ussAccMsgr-composerBar
+{
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: @xf-paddingMedium;
+	margin-top: @xf-paddingSmall;
+}
+
+.ussAccMsgr-composerTools
+{
+	display: inline-flex;
+	align-items: center;
+	gap: @xf-paddingMedium;
+	margin-inline-start: auto;
+}
+
+.ussAccMsgr-enterSend
+{
+	font-size: @xf-fontSizeSmaller;
+	color: @xf-textColorMuted;
+}
+
+.ussAccMsgr-closed
+{
+	flex: none;
+	margin: 0;
+	padding: @xf-paddingMedium @xf-paddingLarge;
+	border-top: @xf-borderSize solid @xf-borderColorLight;
+}
+
+// ------------------------------------------------ one pane at a time (phones, narrow windows)
+
+@media (max-width: @xf-responsiveWide)
+{
+	.ussAccMsgr-list
+	{
+		flex: 1 1 auto;
+		border-inline-end: 0;
+	}
+
+	.ussAccMsgr-chat
+	{
+		display: none;
+	}
+
+	.ussAccMsgr.is-chatOpen
+	{
+		.ussAccMsgr-list
+		{
+			display: none;
+		}
+
+		.ussAccMsgr-chat
+		{
+			display: flex;
+		}
+	}
+
+	.ussAccMsgr-back
+	{
+		display: inline-flex;
+	}
+
+	.ussAccMsgr-msg
+	{
+		max-width: 92%;
+	}
+}
+
+@media (max-width: @xf-responsiveWide) and (prefers-reduced-motion: no-preference)
+{
+	.ussAccMsgr.is-chatOpen .ussAccMsgr-chat
+	{
+		animation: ussAccMsgr-slideIn @ussAccMsgr-speed ease-out;
+
+		& when(@rtl)
+		{
+			animation-name: ussAccMsgr-slideInRtl;
+		}
+	}
+}
+
+@keyframes ussAccMsgr-slideIn
+{
+	from { transform: translateX(6%); opacity: 0; }
+	to { transform: none; opacity: 1; }
+}
+
+@keyframes ussAccMsgr-slideInRtl
+{
+	from { transform: translateX(-6%); opacity: 0; }
+	to { transform: none; opacity: 1; }
+}
+
+// touch: every control is a comfortable tap target; the small message actions get a larger hit
+// area without growing the bubble
+@media (pointer: coarse)
+{
+	.ussAccMsgr-new,
+	.ussAccMsgr-back,
+	.ussAccMsgr-chatMenu .menuTrigger,
+	.ussAccMsgr-jump,
+	.ussAccMsgr-send,
+	.ussAccMsgr-olderButton,
+	.ussAccMsgr-more .button
+	{
+		min-block-size: 40px;
+		min-inline-size: 40px;
+	}
+
+	.ussAccMsgr-msgActions > a
+	{
+		position: relative;
+
+		&::after
+		{
+			content: '';
+			position: absolute;
+			// grown only into the surrounding gaps (actions padding, flex gap, reactions bar margin): a
+			// fixed 40px box would overlap the bubble's time link and the reactions list and take their taps
+			inset-block: -(@xf-paddingSmall);
+			inset-inline: -(@xf-paddingSmall);
+		}
+	}
+}
+
+@media (prefers-reduced-motion: reduce)
+{
+	.ussAccMsgr-chat > *,
+	.ussAccMsgr-jump
+	{
+		animation: none !important;
+		transition: none !important;
+	}
+}]]></template>
+  <template type="public" title="uss_acc_messenger_message" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:comment>USS Accelerator Messenger bubbles (DESIGN.md C2).  As a template: the bubbles of a messenger/<id>/messages
+reply (history, new messages, refreshed bubbles); the bubble macro is also used by uss_acc_messenger.  The body
+is XF's own renderer (bb_code context conversation_message, message_macros::attachments, xf:react, xf:reactions);
+the bubble is a thin layer around message-userContent / message-body / bbWrapper.  Date separators and sender
+grouping are added by messenger.js across pages.</xf:comment>
+<xf:css src="uss_acc_messenger.less" />
+<xf:foreach loop="$messages" value="$message">
+	<xf:macro id="bubble" arg-message="{$message}" arg-conversation="{$conversation}" arg-seenDate="{$seenDate}" />
+</xf:foreach>
+
+<xf:macro id="bubble" arg-message="!" arg-conversation="!" arg-seenDate="0">
+	<xf:css src="message.less" />
+	<xf:set var="$isOwn" value="{{ $message.user_id == $xf.visitor.user_id }}" />
+	<xf:set var="$isSeen" value="{{ $isOwn AND $seenDate AND $message.message_date <= $seenDate }}" />
+	<article class="ussAccMsgr-msg js-ussMsgrMsg js-message{{ $isOwn ? ' is-own' : ' is-other' }}{{ $isSeen ? ' is-seen' : '' }}{{ $message.isIgnored() ? ' is-ignored' : '' }}"
+		id="ussAccMsgr-{$message.message_id}"
+		data-message-id="{$message.message_id}"
+		data-user-id="{$message.user_id}"
+		data-date="{$message.message_date}"
+		data-day="{{ date($message.message_date) }}"
+		data-author="{{ $message.User ? $message.User.username : $message.username }}">
+		<xf:if is="!$isOwn">
+			<div class="ussAccMsgr-msgAvatar">
+				<xf:avatar user="{$message.User}" size="xs" defaultname="{$message.username}" />
+			</div>
+		</xf:if>
+		<div class="ussAccMsgr-msgMain">
+			<div class="ussAccMsgr-bubble">
+				<xf:if is="!$isOwn">
+					<div class="ussAccMsgr-msgName"><xf:username user="{$message.User}" defaultname="{$message.username}" /></div>
+				</xf:if>
+
+				<xf:if is="$message.isIgnored()">
+					<div class="messageNotice messageNotice--ignored">{{ phrase('you_are_ignoring_content_by_this_member') }}</div>
+				</xf:if>
+
+				<div class="message-userContent lbContainer js-lbContainer"
+					data-lb-id="message-{$message.message_id}"
+					data-lb-caption-title="{{ $message.User ? $message.User.username : $message.username }}"
+					data-lb-caption-desc="{{ date_time($message.message_date) }}">
+					<div class="message-body ussAccMsgr-msgBody">
+						{{ bb_code($message.message, 'conversation_message', $message) }}
+					</div>
+					<xf:if is="$message.attach_count">
+						<xf:macro id="message_macros::attachments"
+							arg-attachments="{$message.Attachments}"
+							arg-message="{$message}"
+							arg-canView="{{ true }}" />
+					</xf:if>
+				</div>
+
+				<div class="ussAccMsgr-msgMeta">
+					<a href="{{ link('direct-messages/replies', $message) }}" class="ussAccMsgr-msgTime u-concealed" rel="nofollow"
+						title="{{ date_time($message.message_date)|for_attr }}">{{ time($message.message_date) }}</a>
+					<xf:if is="$isOwn">
+						<span class="ussAccMsgr-ticks js-ussMsgrTicks"
+							title="{{ $isSeen ? phrase('uss_acc_messenger_seen') : phrase('uss_acc_messenger_sent') }}">
+							<xf:fa icon="fa-check" class="ussAccMsgr-tickSent" />
+							<xf:fa icon="fa-check-double" class="ussAccMsgr-tickSeen" />
+						</span>
+					</xf:if>
+				</div>
+			</div>
+
+			<div class="ussAccMsgr-msgActions">
+				<xf:react content="{$message}" link="direct-messages/replies/react" list="< .js-message | .js-reactionsList" />
+				<xf:if is="$message.canEdit()">
+					<a href="{{ link('direct-messages/replies/edit', $message) }}" class="ussAccMsgr-msgAction actionBar-action actionBar-action--edit js-ussMsgrOverlay"
+						data-xf-click="overlay" data-cache="false"
+						data-msgr-action="edit-message" data-message-id="{$message.message_id}">{{ phrase('edit') }}</a>
+				</xf:if>
+				<xf:if is="$message.canReport()">
+					<a href="{{ link('direct-messages/replies/report', $message) }}" class="ussAccMsgr-msgAction actionBar-action actionBar-action--report"
+						data-xf-click="overlay" data-cache="false">{{ phrase('report_verb') }}</a>
+				</xf:if>
+			</div>
+
+			<div class="reactionsBar js-reactionsList{{ $message.reactions ? ' is-active' : '' }}">
+				<xf:reactions content="{$message}" link="direct-messages/replies/reactions" />
+			</div>
+		</div>
+	</article>
+</xf:macro>]]></template>
+  <template type="public" title="uss_acc_messenger_row" version_id="1010170" version_string="1.1.1"><![CDATA[<xf:comment>USS Accelerator Messenger list rows (DESIGN.md C2).  As a template: the rows of a messenger/list reply
+(more rows, search results, live row refresh); the row macro is also used by uss_acc_messenger.</xf:comment>
+<xf:css src="uss_acc_messenger.less" />
+<xf:foreach loop="$list.rows" value="$row">
+	<xf:macro id="row" arg-row="{$row}" arg-activeId="{$activeId}" />
+</xf:foreach>
+
+<xf:macro id="row" arg-row="!" arg-activeId="0">
+	<xf:set var="$userConv" value="{$row.userConv}" />
+	<xf:set var="$conversation" value="{$userConv.Master}" />
+	<xf:set var="$rt" value="{{ uss_acc_rt_dm_token($userConv) }}" />
+	<xf:set var="$isActive" value="{{ $activeId AND $activeId == $userConv.conversation_id }}" />
+	<li class="ussAccMsgr-row js-ussMsgrRow{{ $userConv.is_unread ? ' is-unread' : '' }}{{ $isActive ? ' is-active' : '' }}"
+		data-conversation-id="{$userConv.conversation_id}"
+		data-date="{$userConv.last_message_date}"
+		data-last-id="{$userConv.last_message_id}"
+		data-search="{$conversation.title} {$row.names}"
+		data-rt-channel="{$rt.channel}"
+		data-rt-token="{$rt.token}"
+		data-rt-typing-token="{$rt.typing.token}">
+		<a href="{{ link('messenger', $conversation) }}" class="ussAccMsgr-rowLink js-ussMsgrRowLink" data-uss-spa="false"{{ $isActive ? ' aria-current="page"' : '' }}>
+			<span class="ussAccMsgr-rowAvatars{{ count($row.users) > 1 ? ' ussAccMsgr-rowAvatars--group' : '' }}">
+				<xf:if is="$row.users is not empty">
+					<xf:foreach loop="$row.users" value="$user">
+						<xf:avatar user="{$user}" size="{{ count($row.users) > 1 ? 'xs' : 's' }}" href="" />
+					</xf:foreach>
+				<xf:else />
+					<xf:avatar user="{{ null }}" size="s" defaultname="{$conversation.title}" href="" />
+				</xf:if>
+			</span>
+			<span class="ussAccMsgr-rowMain">
+				<span class="ussAccMsgr-rowTop">
+					<span class="ussAccMsgr-rowTitle" dir="auto">{$conversation.title}</span>
+					<xf:date time="{$userConv.last_message_date}" class="ussAccMsgr-rowTime" />
+				</span>
+				<span class="ussAccMsgr-rowBottom">
+					<span class="ussAccMsgr-rowSnippet js-ussMsgrRowSnippet" dir="auto">
+						<span class="ussAccMsgr-rowWho js-ussMsgrRowWho">{{ $userConv.last_message_user_id == $xf.visitor.user_id ? phrase('uss_acc_messenger_you_prefix') : phrase('uss_acc_messenger_x_prefix', {'name': $userConv.last_message_username}) }}</span>
+						<span class="js-ussMsgrRowSnippetText">{{ snippet($conversation.LastMessage.message, 100, {'stripQuote': true}) }}</span>
+					</span>
+					<span class="ussAccMsgr-rowTyping js-ussMsgrRowTyping" hidden></span>
+					<span class="badge badge--highlighted ussAccMsgr-rowBadge">{{ phrase('new') }}</span>
+				</span>
+			</span>
+		</a>
+	</li>
+</xf:macro>]]></template>
+  <template type="public" title="uss_acc_page_js" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:if is="$xf.options.ussAccEnabled AND ($xf.options.ussAccSpa == 'all' OR ($xf.options.ussAccSpa == 'members' AND $xf.visitor.user_id))">
+	<xf:js src="uss/accelerator/spa.js" min="1" />
+</xf:if>
+<xf:if is="!$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccSpa != 'all' AND $xf.options.ussAccSpeculation != 'off'">
+	<xf:callback class="USS\Accelerator\Listener\Spa" method="renderSpeculationRules"></xf:callback>
+</xf:if>
+<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
+	<xf:include template="uss_acc_realtime_js" />
+	<xf:include template="uss_acc_live_activity" />
+</xf:if>]]></template>
+  <template type="public" title="uss_acc_realtime_js" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
+	<xf:css src="uss_acc_live.less" />
+	<xf:js src="uss/accelerator/realtime.js" min="1" />
 </xf:if>]]></template>
   <template type="public" title="uss_acc_spa_frame" version_id="1000070" version_string="1.0.0"><![CDATA[<xf:comment>uss-acc-page-container-region-sha256: 40d26d2e09c9f7971cabce96ae908988c35499f0f18e5a0127ab4ca39524fb98 (XenForo 2.3.14)
 USS Accelerator SPA frame (Feature B). The block from the container_breadcrumb_top_above ad to the container_breadcrumb_bottom_below ad is a copy of the public PAGE_CONTAINER (XenForo 2.3.14) .p-body-inner region without the notices; local macros are called as PAGE_CONTAINER::..., and each ad position is wrapped in the same data-uss-ad element the uss_acc_spa_ad_slots modification adds to PAGE_CONTAINER. Rendered by USS\Accelerator\Spa\Frame with the params Pub\App::renderPageHtml passes to PAGE_CONTAINER.
@@ -390,1132 +1844,5 @@ Drift check (DESIGN.md B3 item 13, tools/build-xf-addon.sh): the hash above is s
 			arg-imageUrl="{{ base_url(property('publicMetadataLogoUrl'), true) }}"
 			arg-output="{{ true }}" />
 	</xf:if>
-</xf:macro>]]></template>
-  <template type="public" title="uss_acc_messenger" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:comment>USS Accelerator Messenger (DESIGN.md C2).  mode "page": the full two-pane page (MessengerController::
-actionIndex, messenger/ and messenger/<id>/); mode "chat": only the chat pane (actionChat, JSON).  Built on
-XF's own block / avatar / button / menu / message / bbWrapper / badge / blockStatus classes so styles restyle
-it; every design value lives in uss_acc_messenger.less (style properties only).</xf:comment>
-<xf:css src="uss_acc_messenger.less" />
-<xf:if is="$mode == 'chat'">
-	<xf:macro id="chat" arg-chat="{$chat}" arg-enterSend="{$enterSend}" />
-<xf:else />
-	<xf:title>{{ phrase('uss_acc_messenger') }}</xf:title>
-	<xf:breadcrumb href="{{ link('direct-messages') }}">{{ phrase('direct_messages') }}</xf:breadcrumb>
-	<xf:js src="uss/accelerator/messenger.js" min="1" />
-
-	<xf:set var="$sentinel" value="2147483647" />
-	<div class="ussAccMsgr{{ $chat ? ' is-chatOpen' : '' }}"
-		data-xf-init="uss-acc-messenger"
-		data-cursor-date="{$list.cursor.date}"
-		data-cursor-id="{$list.cursor.id}"
-		data-has-more="{{ $list.hasMore ? 1 : 0 }}"
-		data-uss-msgr="{{ {
-			'baseUrl': link('messenger'),
-			'pageUrl': link('messenger', {'conversation_id': $sentinel}),
-			'chatUrl': link('messenger/chat', {'conversation_id': $sentinel}),
-			'messagesUrl': link('messenger/messages', {'conversation_id': $sentinel}),
-			'listUrl': link('messenger/list'),
-			'sentinel': $sentinel,
-			'phrases': {
-				'uss_acc_messenger_today': phrase('uss_acc_messenger_today'),
-				'uss_acc_messenger_yesterday': phrase('uss_acc_messenger_yesterday'),
-				'uss_acc_messenger_x_is_typing': phrase('uss_acc_messenger_x_is_typing', {'name': '{name}'}),
-				'uss_acc_messenger_several_typing': phrase('uss_acc_messenger_several_typing'),
-				'uss_acc_messenger_seen': phrase('uss_acc_messenger_seen'),
-				'uss_acc_messenger_sent': phrase('uss_acc_messenger_sent'),
-				'uss_acc_messenger_sending': phrase('uss_acc_messenger_sending'),
-				'uss_acc_messenger_you_prefix': phrase('uss_acc_messenger_you_prefix'),
-				'uss_acc_messenger_x_prefix': phrase('uss_acc_messenger_x_prefix', {'name': '{name}'})
-			}
-		}|json }}">
-		<div class="block-container ussAccMsgr-container js-ussMsgrContainer">
-			<aside class="ussAccMsgr-list" aria-label="{{ phrase('direct_messages')|for_attr }}">
-				<div class="ussAccMsgr-listHeader">
-					<input type="search" class="input ussAccMsgr-search js-ussMsgrSearch"
-						placeholder="{{ phrase('uss_acc_messenger_search')|for_attr }}"
-						aria-label="{{ phrase('uss_acc_messenger_search')|for_attr }}"
-						autocomplete="off" maxlength="50" />
-					<xf:if is="$canStart">
-						<a href="{{ link('direct-messages/add') }}"
-							class="button button--primary ussAccMsgr-new js-ussMsgrOverlay"
-							data-xf-click="overlay" data-cache="false" data-msgr-action="add"
-							title="{{ phrase('send_direct_message')|for_attr }}">
-							<xf:fa icon="fa-edit" /><span class="u-srOnly">{{ phrase('send_direct_message') }}</span>
-						</a>
-					</xf:if>
-				</div>
-				<div class="ussAccMsgr-listScroll js-ussMsgrListScroll">
-					<ol class="ussAccMsgr-rows js-ussMsgrRows">
-						<xf:foreach loop="$list.rows" value="$row">
-							<xf:macro id="uss_acc_messenger_row::row" arg-row="{$row}" arg-activeId="{$activeId}" />
-						</xf:foreach>
-					</ol>
-					<xf:if is="$list.rows is empty">
-						<div class="blockMessage ussAccMsgr-emptyList">{{ phrase('uss_acc_messenger_no_conversations') }}</div>
-					</xf:if>
-					<div class="ussAccMsgr-more js-ussMsgrMore"{{ $list.hasMore ? '' : ' hidden' }}>
-						<button type="button" class="button button--link js-ussMsgrMoreButton">{{ phrase('uss_acc_messenger_load_more') }}</button>
-					</div>
-					<div class="ussAccMsgr-searchHead js-ussMsgrSearchHead" hidden>{{ phrase('uss_acc_messenger_more_results') }}</div>
-					<ol class="ussAccMsgr-rows js-ussMsgrSearchRows" hidden></ol>
-					<div class="blockMessage ussAccMsgr-noRows js-ussMsgrNoRows" hidden>{{ phrase('no_results_found') }}</div>
-				</div>
-			</aside>
-			<section class="ussAccMsgr-chat js-ussMsgrChat">
-				<xf:if is="$chat">
-					<xf:macro id="chat" arg-chat="{$chat}" arg-enterSend="{$enterSend}" />
-				<xf:else />
-					<xf:macro id="empty" />
-				</xf:if>
-			</section>
-		</div>
-
-		<template class="js-ussMsgrEmptyTpl"><xf:macro id="empty" /></template>
-		<template class="js-ussMsgrDayTpl"><div class="ussAccMsgr-day js-ussMsgrDay" role="separator"><span class="ussAccMsgr-dayText js-ussMsgrDayText"></span></div></template>
-		<template class="js-ussMsgrUnreadTpl"><div class="ussAccMsgr-unread" role="separator"><span class="ussAccMsgr-unreadText">{{ phrase('uss_acc_messenger_unread_messages') }}</span></div></template>
-		<template class="js-ussMsgrPendingTpl"><div class="ussAccMsgr-msg js-ussMsgrMsg is-own is-pending" aria-busy="true"><div class="ussAccMsgr-msgMain"><div class="ussAccMsgr-bubble"><div class="ussAccMsgr-pendingText js-ussMsgrPendingText"></div><div class="ussAccMsgr-msgMeta"><span class="ussAccMsgr-ticks" title="{{ phrase('uss_acc_messenger_sending')|for_attr }}"><xf:fa icon="fa-clock" /></span></div></div></div></div></template>
-	</div>
-</xf:if>
-
-<xf:macro id="empty">
-	<div class="ussAccMsgr-empty">
-		<div class="ussAccMsgr-emptyInner">
-			<xf:fa icon="fa-comments" class="ussAccMsgr-emptyIcon" />
-			<p>{{ phrase('uss_acc_messenger_select_conversation') }}</p>
-		</div>
-	</div>
-</xf:macro>
-
-<xf:macro id="chat" arg-chat="!" arg-enterSend="{{ true }}">
-	<xf:set var="$conversation" value="{$chat.conversation}" />
-	<xf:set var="$userConv" value="{$chat.userConv}" />
-	<xf:set var="$rt" value="{{ uss_acc_rt_dm_token($userConv) }}" />
-	<div class="ussAccMsgr-chatInner js-ussMsgrChatInner"
-		data-conversation-id="{$conversation.conversation_id}"
-		data-has-older="{{ $chat.hasOlder ? 1 : 0 }}"
-		data-seen-date="{$chat.seenDate}"
-		data-last-read="{$chat.lastRead}"
-		data-rt-channel="{$rt.channel}"
-		data-rt-token="{$rt.token}">
-
-		<header class="ussAccMsgr-chatHeader">
-			<a href="{{ link('messenger') }}" class="button button--link ussAccMsgr-back js-ussMsgrBack" data-uss-spa="false"
-				title="{{ phrase('back')|for_attr }}"><xf:fa icon="fa-chevron-left" class="ussAccMsgr-backIcon" /><span class="u-srOnly">{{ phrase('back') }}</span></a>
-
-			<span class="ussAccMsgr-peers">
-				<xf:foreach loop="$chat.others" value="$user" i="$i">
-					<xf:if is="$i <= 3">
-						<span class="ussAccMsgr-peer js-ussMsgrPeer{{ $user.isOnline() ? ' is-online' : '' }}" data-user-id="{$user.user_id}">
-							<xf:avatar user="{$user}" size="xs" />
-							<span class="ussAccMsgr-onlineDot" aria-hidden="true"></span>
-						</span>
-					</xf:if>
-				</xf:foreach>
-			</span>
-
-			<div class="ussAccMsgr-chatTitle">
-				<h2 class="ussAccMsgr-chatTitleText" dir="auto">{$conversation.title}</h2>
-				<div class="ussAccMsgr-chatSub">
-					<span class="ussAccMsgr-names js-ussMsgrSub">
-						<xf:foreach loop="$chat.others" value="$user" i="$i"><xf:if is="$i <= 5"><xf:if is="$i > 1">{{ phrase('comma_separator') }}</xf:if><xf:username user="$user" /></xf:if></xf:foreach>
-						<xf:if is="count($chat.others) > 5">{{ phrase('ellipsis_and_x_more', {'count': (count($chat.others) - 5)|number}) }}</xf:if>
-					</span>
-					<span class="ussAccMsgr-typing js-ussMsgrTyping" aria-live="polite" hidden></span>
-				</div>
-			</div>
-
-			<div class="ussAccMsgr-chatMenu">
-				<a class="button button--link menuTrigger" data-xf-click="menu" role="button" tabindex="0"
-					aria-expanded="false" aria-haspopup="true" title="{{ phrase('more_options')|for_attr }}">
-					<xf:fa icon="fa-ellipsis-v" /><span class="u-srOnly">{{ phrase('more_options') }}</span>
-				</a>
-				<div class="menu" data-menu="menu" aria-hidden="true">
-					<div class="menu-content">
-						<a href="{{ link('direct-messages', $conversation) }}" class="menu-linkRow">{{ phrase('uss_acc_messenger_classic_view') }}</a>
-						<a href="{{ link('direct-messages/star', $conversation) }}" class="menu-linkRow"
-							data-xf-click="switch"
-							data-sk-star="{{ phrase('star')|for_attr }}"
-							data-sk-unstar="{{ phrase('unstar')|for_attr }}">{{ $userConv.is_starred ? phrase('unstar') : phrase('star') }}</a>
-						<xf:if is="$conversation.canEdit()">
-							<a href="{{ link('direct-messages/edit', $conversation) }}" class="menu-linkRow js-ussMsgrOverlay"
-								data-xf-click="overlay" data-cache="false"
-								data-msgr-action="conversation" data-conversation-id="{$conversation.conversation_id}">{{ phrase('edit') }}</a>
-						</xf:if>
-						<xf:if is="$conversation.canInvite()">
-							<a href="{{ link('direct-messages/invite', $conversation) }}" class="menu-linkRow js-ussMsgrOverlay"
-								data-xf-click="overlay" data-cache="false"
-								data-msgr-action="conversation" data-conversation-id="{$conversation.conversation_id}">{{ phrase('invite_more') }}</a>
-						</xf:if>
-						<a href="{{ link('direct-messages/leave', $conversation) }}" class="menu-linkRow js-ussMsgrOverlay"
-							data-xf-click="overlay" data-cache="false"
-							data-msgr-action="leave" data-conversation-id="{$conversation.conversation_id}">{{ phrase('leave') }}</a>
-					</div>
-				</div>
-			</div>
-		</header>
-
-		<div class="ussAccMsgr-scrollWrap">
-			<div class="ussAccMsgr-scroll js-ussMsgrScroll lbContainer" tabindex="-1"
-				role="log" aria-label="{{ $conversation.title|for_attr }}"
-				data-xf-init="lightbox"
-				data-message-selector=".js-message"
-				data-lb-id="conversation-{$conversation.conversation_id}"
-				data-lb-universal="{$xf.options.lightBoxUniversal}">
-				<div class="ussAccMsgr-older js-ussMsgrOlder{{ $chat.hasOlder ? '' : ' is-start' }}">
-					<button type="button" class="button button--link ussAccMsgr-olderButton js-ussMsgrOlderButton">{{ phrase('uss_acc_messenger_load_older') }}</button>
-					<span class="ussAccMsgr-startText">{{ phrase('uss_acc_messenger_start_of_conversation') }}</span>
-				</div>
-				<div class="ussAccMsgr-msgs js-ussMsgrMsgs">
-					<xf:foreach loop="$chat.messages" value="$message">
-						<xf:macro id="uss_acc_messenger_message::bubble"
-							arg-message="{$message}"
-							arg-conversation="{$conversation}"
-							arg-seenDate="{$chat.seenDate}" />
-					</xf:foreach>
-				</div>
-			</div>
-			<button type="button" class="button ussAccMsgr-jump js-ussMsgrJump" hidden
-				title="{{ phrase('uss_acc_messenger_jump_to_new')|for_attr }}">
-				<xf:fa icon="fa-arrow-down" /><span class="u-srOnly">{{ phrase('uss_acc_messenger_jump_to_new') }}</span>
-				<span class="badge badge--highlighted ussAccMsgr-jumpCount js-ussMsgrJumpCount" hidden></span>
-			</button>
-		</div>
-
-		<xf:if is="$conversation.canReply()">
-			<xf:form action="{{ link('direct-messages/add-reply', $conversation) }}"
-				ajax="true"
-				draft="{{ link('direct-messages/draft', $conversation) }}"
-				class="ussAccMsgr-composer js-ussMsgrComposer"
-				data-xf-init="{{ $chat.attachmentData ? 'attachment-manager' : '' }}">
-
-				<xf:editor name="message"
-					value="{$conversation.draft_reply.message}"
-					attachments="{{ $chat.attachmentData ? $chat.attachmentData.attachments : [] }}"
-					data-min-height="40"
-					placeholder="{{ phrase('uss_acc_messenger_write_message') }}"
-					data-deferred="off"
-					data-preview-url="{{ link('direct-messages/reply-preview', $conversation) }}" />
-
-				<xf:if is="$chat.attachmentData">
-					<xf:macro id="helper_attach_upload::uploaded_files_list"
-						arg-attachments="{$chat.attachmentData.attachments}"
-						arg-class="attachmentUploads--spaced" />
-				</xf:if>
-
-				<div class="ussAccMsgr-composerBar">
-					<label class="iconic ussAccMsgr-enterSend">
-						<input type="checkbox" class="js-ussMsgrEnterSend"{{ $enterSend ? ' checked="checked"' : '' }} />
-						<i aria-hidden="true"></i><span class="iconic-label">{{ phrase('uss_acc_messenger_enter_to_send') }}</span>
-					</label>
-					<span class="ussAccMsgr-composerTools">
-						<xf:if is="$chat.attachmentData">
-							<xf:macro id="helper_attach_upload::upload_link_from_data"
-								arg-attachmentData="{$chat.attachmentData}"
-								arg-forceHash="{$conversation.draft_reply.attachment_hash}" />
-						</xf:if>
-						<xf:button type="submit" class="button--primary ussAccMsgr-send" fa="fa-paper-plane">{{ phrase('send') }}</xf:button>
-					</span>
-				</div>
-			</xf:form>
-		<xf:else />
-			<dl class="blockStatus ussAccMsgr-closed">
-				<dt>{{ phrase('status') }}</dt>
-				<dd class="blockStatus-message blockStatus-message--locked">{{ phrase('this_direct_message_is_closed_for_new_replies') }}</dd>
-			</dl>
-		</xf:if>
-	</div>
-</xf:macro>]]></template>
-  <template type="public" title="uss_acc_messenger.less" version_id="1010070" version_string="1.1.0"><![CDATA[// USS Accelerator Messenger (DESIGN.md C2), two panes on XF's own direct messages.
-// Style auto-adaptation: every colour, font, size, radius, border and spacing comes from style
-// properties (@xf-*) and XF's property mixins (.xf-contentAltBase() ...), so any style and its dark
-// variation restyle it.  Own bubbles use the accented content colours, others the alternate content
-// colours.  Logical properties and XF's @rtl guard keep RTL right (own messages sit at the inline end).
-// The pane height (--ussAccMsgr-h) is measured by messenger.js below the theme's own header.
-
-.ussAccMsgr
-{
-	--ussAccMsgr-h: 70vh;
-
-	margin-bottom: @xf-elementSpacer;
-
-	[hidden],
-	&[hidden]
-	{
-		display: none !important;
-	}
-}
-
-.ussAccMsgr-container
-{
-	display: flex;
-	height: var(--ussAccMsgr-h);
-	min-height: 0;
-	overflow: hidden;
-}
-
-// ------------------------------------------------ list pane
-
-.ussAccMsgr-list
-{
-	display: flex;
-	flex-direction: column;
-	flex: 0 0 @xf-sidebarWidth;
-	min-width: 0;
-	border-inline-end: @xf-borderSize solid @xf-borderColorLight;
-}
-
-.ussAccMsgr-listHeader
-{
-	display: flex;
-	align-items: center;
-	gap: @xf-paddingMedium;
-	padding: @xf-paddingMedium;
-	border-bottom: @xf-borderSize solid @xf-borderColorLight;
-}
-
-.ussAccMsgr-search
-{
-	flex: 1 1 auto;
-	min-width: 0;
-
-	.ussAccMsgr.is-searchLoading &
-	{
-		.xf-inputFocus();
-	}
-}
-
-.ussAccMsgr-listScroll
-{
-	flex: 1 1 auto;
-	min-height: 0;
-	overflow-y: auto;
-	overscroll-behavior: contain;
-}
-
-.ussAccMsgr-rows
-{
-	list-style: none;
-	margin: 0;
-	padding: 0;
-}
-
-.ussAccMsgr-searchHead
-{
-	.xf-blockMinorHeader();
-	padding: @xf-paddingSmall @xf-paddingLarge;
-}
-
-.ussAccMsgr-more
-{
-	padding: @xf-paddingMedium;
-	text-align: center;
-
-	.ussAccMsgr.is-loadingRows &
-	{
-		color: @xf-textColorMuted;
-	}
-}
-
-.ussAccMsgr-row
-{
-	border-bottom: @xf-borderSize solid @xf-borderColorFaint;
-
-	&.is-active .ussAccMsgr-rowLink
-	{
-		background: @xf-selectedItemBgColor;
-		color: @xf-selectedItemColor;
-
-		.ussAccMsgr-rowTime,
-		.ussAccMsgr-rowSnippet,
-		.ussAccMsgr-rowWho
-		{
-			color: inherit;
-		}
-	}
-
-	&.is-unread .ussAccMsgr-rowTitle
-	{
-		font-weight: @xf-fontWeightHeavy;
-	}
-
-	&:not(.is-unread) .ussAccMsgr-rowBadge
-	{
-		display: none;
-	}
-}
-
-.ussAccMsgr-rowLink
-{
-	display: flex;
-	align-items: center;
-	gap: @xf-paddingMedium;
-	padding: @xf-paddingMedium @xf-paddingLarge;
-	color: @xf-textColor;
-	text-decoration: none;
-
-	&:hover,
-	&:focus-visible
-	{
-		background: @xf-contentHighlightBg;
-		color: @xf-textColor;
-		text-decoration: none;
-	}
-}
-
-.ussAccMsgr-rowAvatars
-{
-	position: relative;
-	flex: none;
-	display: inline-flex;
-
-	// two participants: the second avatar overlaps the first, like a small stack
-	&.ussAccMsgr-rowAvatars--group .avatar + .avatar
-	{
-		margin-inline-start: -(@xf-paddingLarge * 2);
-		margin-top: @xf-paddingLarge;
-		box-shadow: 0 0 0 @xf-borderSizeFeature @xf-contentBg;
-	}
-}
-
-.ussAccMsgr-rowMain
-{
-	display: flex;
-	flex-direction: column;
-	gap: @xf-paddingSmall;
-	flex: 1 1 auto;
-	min-width: 0;
-}
-
-.ussAccMsgr-rowTop,
-.ussAccMsgr-rowBottom
-{
-	display: flex;
-	align-items: baseline;
-	gap: @xf-paddingMedium;
-	min-width: 0;
-}
-
-.ussAccMsgr-rowTitle
-{
-	flex: 1 1 auto;
-	min-width: 0;
-	.m-overflowEllipsis();
-}
-
-.ussAccMsgr-rowTime
-{
-	flex: none;
-	color: @xf-textColorMuted;
-	font-size: @xf-fontSizeSmaller;
-}
-
-.ussAccMsgr-rowSnippet,
-.ussAccMsgr-rowTyping
-{
-	flex: 1 1 auto;
-	min-width: 0;
-	.m-overflowEllipsis();
-	color: @xf-textColorDimmed;
-	font-size: @xf-fontSizeSmaller;
-}
-
-.ussAccMsgr-rowWho
-{
-	color: @xf-textColorMuted;
-}
-
-.ussAccMsgr-rowTyping
-{
-	color: @xf-textColorFeature;
-	font-style: italic;
-}
-
-.ussAccMsgr-rowBadge
-{
-	flex: none;
-	font-size: @xf-fontSizeSmallest;
-}
-
-.ussAccMsgr-emptyList,
-.ussAccMsgr-noRows
-{
-	margin: @xf-paddingLarge;
-}
-
-// ------------------------------------------------ chat pane
-
-.ussAccMsgr-chat
-{
-	display: flex;
-	flex-direction: column;
-	flex: 1 1 auto;
-	min-width: 0;
-	min-height: 0;
-	position: relative;
-
-	&.is-loading > *
-	{
-		opacity: .5;
-		.m-transition(opacity);
-	}
-}
-
-.ussAccMsgr-empty
-{
-	display: flex;
-	flex: 1 1 auto;
-	align-items: center;
-	justify-content: center;
-	padding: @xf-paddingLarge;
-	color: @xf-textColorMuted;
-	text-align: center;
-}
-
-.ussAccMsgr-emptyIcon
-{
-	font-size: @xf-fontSizeLargest;
-}
-
-.ussAccMsgr-chatInner
-{
-	display: flex;
-	flex-direction: column;
-	flex: 1 1 auto;
-	min-height: 0;
-}
-
-.ussAccMsgr-chatHeader
-{
-	display: flex;
-	align-items: center;
-	gap: @xf-paddingMedium;
-	padding: @xf-paddingMedium @xf-paddingLarge;
-	border-bottom: @xf-borderSize solid @xf-borderColorLight;
-	.xf-contentBase();
-}
-
-.ussAccMsgr-back
-{
-	display: none;
-	flex: none;
-}
-
-.ussAccMsgr-backIcon
-{
-	// the chevron points to the inline start
-	& when(@rtl)
-	{
-		transform: scaleX(-1);
-	}
-}
-
-.ussAccMsgr-peers
-{
-	display: inline-flex;
-	flex: none;
-	gap: @xf-paddingSmall;
-}
-
-.ussAccMsgr-peer
-{
-	position: relative;
-	display: inline-flex;
-
-	.ussAccMsgr-onlineDot
-	{
-		display: none;
-		position: absolute;
-		inset-block-end: 0;
-		inset-inline-end: 0;
-		width: @xf-paddingLarge;
-		height: @xf-paddingLarge;
-		border-radius: 50%;
-		background: @xf-successFeatureColor;
-		box-shadow: 0 0 0 @xf-borderSizeFeature @xf-contentBg;
-	}
-
-	&.is-online .ussAccMsgr-onlineDot
-	{
-		display: block;
-	}
-}
-
-.ussAccMsgr-chatTitle
-{
-	flex: 1 1 auto;
-	min-width: 0;
-}
-
-.ussAccMsgr-chatTitleText
-{
-	margin: 0;
-	font-size: @xf-fontSizeLarge;
-	font-weight: @xf-fontWeightHeavy;
-	.m-overflowEllipsis();
-}
-
-.ussAccMsgr-chatSub
-{
-	color: @xf-textColorMuted;
-	font-size: @xf-fontSizeSmaller;
-	.m-overflowEllipsis();
-}
-
-.ussAccMsgr-typing
-{
-	color: @xf-textColorFeature;
-	font-style: italic;
-}
-
-.ussAccMsgr-chatMenu
-{
-	flex: none;
-}
-
-.ussAccMsgr-scrollWrap
-{
-	position: relative;
-	display: flex;
-	flex: 1 1 auto;
-	min-height: 0;
-}
-
-.ussAccMsgr-scroll
-{
-	flex: 1 1 auto;
-	min-height: 0;
-	overflow-y: auto;
-	overscroll-behavior: contain;
-	// the client keeps the reading position itself when older messages are prepended
-	overflow-anchor: none;
-	padding: @xf-paddingLarge;
-
-	&:focus
-	{
-		outline: none;
-	}
-}
-
-.ussAccMsgr-older
-{
-	padding-bottom: @xf-paddingMedium;
-	text-align: center;
-	color: @xf-textColorMuted;
-	font-size: @xf-fontSizeSmaller;
-
-	.ussAccMsgr-startText
-	{
-		display: none;
-	}
-
-	&.is-start
-	{
-		.ussAccMsgr-olderButton { display: none; }
-		.ussAccMsgr-startText { display: inline; }
-	}
-
-	&.is-loading .ussAccMsgr-olderButton
-	{
-		opacity: .5;
-		pointer-events: none;
-	}
-}
-
-.ussAccMsgr-msgs
-{
-	display: flex;
-	flex-direction: column;
-	gap: @xf-paddingSmall;
-}
-
-.ussAccMsgr-day,
-.ussAccMsgr-unread
-{
-	display: flex;
-	justify-content: center;
-	margin: @xf-paddingLarge 0 @xf-paddingMedium;
-}
-
-.ussAccMsgr-dayText,
-.ussAccMsgr-unreadText
-{
-	padding: @xf-paddingSmall @xf-paddingLarge;
-	border-radius: @xf-borderRadiusLarge;
-	font-size: @xf-fontSizeSmaller;
-}
-
-.ussAccMsgr-dayText
-{
-	.xf-minorBlockContent();
-	border-style: solid;
-	color: @xf-textColorMuted;
-}
-
-.ussAccMsgr-unreadText
-{
-	.xf-contentHighlightBase();
-}
-
-// ------------------------------------------------ bubbles
-
-.ussAccMsgr-msg
-{
-	display: flex;
-	align-items: flex-end;
-	gap: @xf-paddingMedium;
-	max-width: 85%;
-	align-self: flex-start;
-
-	&.is-own
-	{
-		align-self: flex-end;
-	}
-
-	&.is-groupStart:not(:first-child)
-	{
-		margin-top: @xf-paddingMedium;
-	}
-
-	&.is-other:not(.is-groupEnd) .ussAccMsgr-msgAvatar
-	{
-		visibility: hidden;
-	}
-
-	&.is-other:not(.is-groupStart) .ussAccMsgr-msgName
-	{
-		display: none;
-	}
-
-	&.is-pending
-	{
-		opacity: .7;
-	}
-}
-
-.ussAccMsgr-msgAvatar
-{
-	flex: none;
-}
-
-.ussAccMsgr-msgMain
-{
-	display: flex;
-	flex-direction: column;
-	min-width: 0;
-
-	.is-own > &
-	{
-		align-items: flex-end;
-	}
-}
-
-.ussAccMsgr-bubble
-{
-	min-width: 0;
-	max-width: 100%;
-	padding: @xf-paddingMedium @xf-paddingLarge @xf-paddingSmall;
-	border: @xf-borderSize solid @xf-borderColorLight;
-	border-radius: @xf-borderRadiusLarge;
-	overflow-wrap: anywhere;
-	.xf-contentAltBase();
-
-	.is-own &
-	{
-		.xf-contentAccentBase();
-		border-color: @xf-borderColorAccentContent;
-
-		a:not(.button):not(.u-concealed)
-		{
-			.xf-contentAccentLink();
-		}
-	}
-
-	// grouped bubbles: the corner towards the neighbour from the same sender is small
-	.is-other:not(.is-groupStart) &
-	{
-		border-start-start-radius: @xf-borderRadiusSmall;
-	}
-
-	.is-other:not(.is-groupEnd) &
-	{
-		border-end-start-radius: @xf-borderRadiusSmall;
-	}
-
-	.is-own:not(.is-groupStart) &
-	{
-		border-start-end-radius: @xf-borderRadiusSmall;
-	}
-
-	.is-own:not(.is-groupEnd) &
-	{
-		border-end-end-radius: @xf-borderRadiusSmall;
-	}
-
-	.message-userContent,
-	.message-body
-	{
-		margin: 0;
-		padding: 0;
-	}
-
-	// the bubble is the box: no extra block spacing around a short message
-	.bbWrapper
-	{
-		> :first-child { margin-top: 0; }
-		> :last-child { margin-bottom: 0; }
-	}
-
-	.message-attachments
-	{
-		margin-top: @xf-paddingMedium;
-	}
-
-	.messageNotice
-	{
-		margin: 0 0 @xf-paddingSmall;
-	}
-}
-
-.ussAccMsgr-msgName
-{
-	font-size: @xf-fontSizeSmaller;
-	font-weight: @xf-fontWeightHeavy;
-	margin-bottom: @xf-paddingSmall;
-}
-
-.ussAccMsgr-pendingText
-{
-	white-space: pre-wrap;
-}
-
-.ussAccMsgr-msgMeta
-{
-	display: flex;
-	justify-content: flex-end;
-	align-items: center;
-	gap: @xf-paddingSmall;
-	margin-top: @xf-paddingSmall;
-	font-size: @xf-fontSizeSmallest;
-	color: @xf-textColorMuted;
-
-	.is-own &
-	{
-		color: @xf-textColorAccentContent;
-	}
-
-	.ussAccMsgr-msgTime
-	{
-		color: inherit;
-	}
-}
-
-.ussAccMsgr-ticks
-{
-	display: inline-flex;
-
-	.ussAccMsgr-tickSeen
-	{
-		display: none;
-	}
-
-	.is-seen &
-	{
-		color: @xf-textColorFeature;
-
-		.ussAccMsgr-tickSent { display: none; }
-		.ussAccMsgr-tickSeen { display: inline-block; }
-	}
-}
-
-.ussAccMsgr-msgActions
-{
-	display: flex;
-	flex-wrap: wrap;
-	gap: @xf-paddingMedium;
-	padding: @xf-paddingSmall @xf-paddingSmall 0;
-	font-size: @xf-fontSizeSmaller;
-
-	&:empty
-	{
-		display: none;
-	}
-
-	a
-	{
-		color: @xf-textColorMuted;
-	}
-
-	// pointer devices: the actions appear with the bubble's hover / focus; touch keeps them visible
-	@media (hover: hover)
-	{
-		visibility: hidden;
-
-		.ussAccMsgr-msg:hover &,
-		.ussAccMsgr-msg:focus-within &
-		{
-			visibility: visible;
-		}
-	}
-}
-
-.ussAccMsgr-msg .reactionsBar
-{
-	margin: @xf-paddingSmall 0 0;
-	padding: 0;
-	border: 0;
-	font-size: @xf-fontSizeSmaller;
-}
-
-.ussAccMsgr-jump
-{
-	position: absolute;
-	inset-block-end: @xf-paddingLarge;
-	inset-inline-end: @xf-paddingLarge;
-	z-index: 1;
-	border-radius: 50%;
-
-	.ussAccMsgr-jumpCount
-	{
-		position: absolute;
-		inset-block-start: -(@xf-paddingMedium);
-		inset-inline-end: -(@xf-paddingSmall);
-	}
-}
-
-// ------------------------------------------------ composer
-
-.ussAccMsgr-composer
-{
-	flex: none;
-	max-height: 50%;
-	overflow-y: auto;
-	padding: @xf-paddingMedium @xf-paddingLarge;
-	border-top: @xf-borderSize solid @xf-borderColorLight;
-	.xf-contentBase();
-}
-
-.ussAccMsgr-composerBar
-{
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	justify-content: space-between;
-	gap: @xf-paddingMedium;
-	margin-top: @xf-paddingSmall;
-}
-
-.ussAccMsgr-composerTools
-{
-	display: inline-flex;
-	align-items: center;
-	gap: @xf-paddingMedium;
-	margin-inline-start: auto;
-}
-
-.ussAccMsgr-enterSend
-{
-	font-size: @xf-fontSizeSmaller;
-	color: @xf-textColorMuted;
-}
-
-.ussAccMsgr-closed
-{
-	flex: none;
-	margin: 0;
-	padding: @xf-paddingMedium @xf-paddingLarge;
-	border-top: @xf-borderSize solid @xf-borderColorLight;
-}
-
-// ------------------------------------------------ one pane at a time (phones, narrow windows)
-
-@media (max-width: @xf-responsiveWide)
-{
-	.ussAccMsgr-list
-	{
-		flex: 1 1 auto;
-		border-inline-end: 0;
-	}
-
-	.ussAccMsgr-chat
-	{
-		display: none;
-	}
-
-	.ussAccMsgr.is-chatOpen
-	{
-		.ussAccMsgr-list
-		{
-			display: none;
-		}
-
-		.ussAccMsgr-chat
-		{
-			display: flex;
-		}
-	}
-
-	.ussAccMsgr-back
-	{
-		display: inline-flex;
-	}
-
-	.ussAccMsgr-msg
-	{
-		max-width: 92%;
-	}
-}
-
-@media (max-width: @xf-responsiveWide) and (prefers-reduced-motion: no-preference)
-{
-	.ussAccMsgr.is-chatOpen .ussAccMsgr-chat
-	{
-		animation: ussAccMsgr-slideIn @xf-animationSpeed ease-out;
-
-		& when(@rtl)
-		{
-			animation-name: ussAccMsgr-slideInRtl;
-		}
-	}
-}
-
-@keyframes ussAccMsgr-slideIn
-{
-	from { transform: translateX(15%); opacity: 0; }
-	to { transform: none; opacity: 1; }
-}
-
-@keyframes ussAccMsgr-slideInRtl
-{
-	from { transform: translateX(-15%); opacity: 0; }
-	to { transform: none; opacity: 1; }
-}]]></template>
-  <template type="public" title="uss_acc_messenger_message" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:comment>USS Accelerator Messenger bubbles (DESIGN.md C2).  As a template: the bubbles of a messenger/<id>/messages
-reply (history, new messages, refreshed bubbles); the bubble macro is also used by uss_acc_messenger.  The body
-is XF's own renderer (bb_code context conversation_message, message_macros::attachments, xf:react, xf:reactions);
-the bubble is a thin layer around message-userContent / message-body / bbWrapper.  Date separators and sender
-grouping are added by messenger.js across pages.</xf:comment>
-<xf:css src="uss_acc_messenger.less" />
-<xf:foreach loop="$messages" value="$message">
-	<xf:macro id="bubble" arg-message="{$message}" arg-conversation="{$conversation}" arg-seenDate="{$seenDate}" />
-</xf:foreach>
-
-<xf:macro id="bubble" arg-message="!" arg-conversation="!" arg-seenDate="0">
-	<xf:css src="message.less" />
-	<xf:set var="$isOwn" value="{{ $message.user_id == $xf.visitor.user_id }}" />
-	<xf:set var="$isSeen" value="{{ $isOwn AND $seenDate AND $message.message_date <= $seenDate }}" />
-	<article class="ussAccMsgr-msg js-ussMsgrMsg js-message{{ $isOwn ? ' is-own' : ' is-other' }}{{ $isSeen ? ' is-seen' : '' }}{{ $message.isIgnored() ? ' is-ignored' : '' }}"
-		id="ussAccMsgr-{$message.message_id}"
-		data-message-id="{$message.message_id}"
-		data-user-id="{$message.user_id}"
-		data-date="{$message.message_date}"
-		data-day="{{ date($message.message_date) }}"
-		data-author="{{ $message.User ? $message.User.username : $message.username }}">
-		<xf:if is="!$isOwn">
-			<div class="ussAccMsgr-msgAvatar">
-				<xf:avatar user="{$message.User}" size="xs" defaultname="{$message.username}" />
-			</div>
-		</xf:if>
-		<div class="ussAccMsgr-msgMain">
-			<div class="ussAccMsgr-bubble">
-				<xf:if is="!$isOwn">
-					<div class="ussAccMsgr-msgName"><xf:username user="{$message.User}" defaultname="{$message.username}" /></div>
-				</xf:if>
-
-				<xf:if is="$message.isIgnored()">
-					<div class="messageNotice messageNotice--ignored">{{ phrase('you_are_ignoring_content_by_this_member') }}</div>
-				</xf:if>
-
-				<div class="message-userContent lbContainer js-lbContainer"
-					data-lb-id="message-{$message.message_id}"
-					data-lb-caption-title="{{ $message.User ? $message.User.username : $message.username }}"
-					data-lb-caption-desc="{{ date_time($message.message_date) }}">
-					<div class="message-body ussAccMsgr-msgBody">
-						{{ bb_code($message.message, 'conversation_message', $message) }}
-					</div>
-					<xf:if is="$message.attach_count">
-						<xf:macro id="message_macros::attachments"
-							arg-attachments="{$message.Attachments}"
-							arg-message="{$message}"
-							arg-canView="{{ true }}" />
-					</xf:if>
-				</div>
-
-				<div class="ussAccMsgr-msgMeta">
-					<a href="{{ link('direct-messages/replies', $message) }}" class="ussAccMsgr-msgTime u-concealed" rel="nofollow"
-						title="{{ date_time($message.message_date)|for_attr }}">{{ time($message.message_date) }}</a>
-					<xf:if is="$isOwn">
-						<span class="ussAccMsgr-ticks js-ussMsgrTicks"
-							title="{{ $isSeen ? phrase('uss_acc_messenger_seen') : phrase('uss_acc_messenger_sent') }}">
-							<xf:fa icon="fa-check" class="ussAccMsgr-tickSent" />
-							<xf:fa icon="fa-check-double" class="ussAccMsgr-tickSeen" />
-						</span>
-					</xf:if>
-				</div>
-			</div>
-
-			<div class="ussAccMsgr-msgActions">
-				<xf:react content="{$message}" link="direct-messages/replies/react" list="< .js-message | .js-reactionsList" />
-				<xf:if is="$message.canEdit()">
-					<a href="{{ link('direct-messages/replies/edit', $message) }}" class="ussAccMsgr-msgAction js-ussMsgrOverlay"
-						data-xf-click="overlay" data-cache="false"
-						data-msgr-action="edit-message" data-message-id="{$message.message_id}">{{ phrase('edit') }}</a>
-				</xf:if>
-				<xf:if is="$message.canReport()">
-					<a href="{{ link('direct-messages/replies/report', $message) }}" class="ussAccMsgr-msgAction"
-						data-xf-click="overlay" data-cache="false">{{ phrase('report_verb') }}</a>
-				</xf:if>
-			</div>
-
-			<div class="reactionsBar js-reactionsList{{ $message.reactions ? ' is-active' : '' }}">
-				<xf:reactions content="{$message}" link="direct-messages/replies/reactions" />
-			</div>
-		</div>
-	</article>
-</xf:macro>]]></template>
-  <template type="public" title="uss_acc_messenger_row" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:comment>USS Accelerator Messenger list rows (DESIGN.md C2).  As a template: the rows of a messenger/list reply
-(more rows, search results, live row refresh); the row macro is also used by uss_acc_messenger.</xf:comment>
-<xf:css src="uss_acc_messenger.less" />
-<xf:foreach loop="$list.rows" value="$row">
-	<xf:macro id="row" arg-row="{$row}" arg-activeId="{$activeId}" />
-</xf:foreach>
-
-<xf:macro id="row" arg-row="!" arg-activeId="0">
-	<xf:set var="$userConv" value="{$row.userConv}" />
-	<xf:set var="$conversation" value="{$userConv.Master}" />
-	<xf:set var="$rt" value="{{ uss_acc_rt_dm_token($userConv) }}" />
-	<xf:set var="$isActive" value="{{ $activeId AND $activeId == $userConv.conversation_id }}" />
-	<li class="ussAccMsgr-row js-ussMsgrRow{{ $userConv.is_unread ? ' is-unread' : '' }}{{ $isActive ? ' is-active' : '' }}"
-		data-conversation-id="{$userConv.conversation_id}"
-		data-date="{$userConv.last_message_date}"
-		data-last-id="{$userConv.last_message_id}"
-		data-search="{$conversation.title} {$row.names}"
-		data-rt-channel="{$rt.channel}"
-		data-rt-token="{$rt.token}">
-		<a href="{{ link('messenger', $conversation) }}" class="ussAccMsgr-rowLink js-ussMsgrRowLink" data-uss-spa="false"{{ $isActive ? ' aria-current="page"' : '' }}>
-			<span class="ussAccMsgr-rowAvatars{{ count($row.users) > 1 ? ' ussAccMsgr-rowAvatars--group' : '' }}">
-				<xf:if is="$row.users is not empty">
-					<xf:foreach loop="$row.users" value="$user">
-						<xf:avatar user="{$user}" size="s" href="" />
-					</xf:foreach>
-				<xf:else />
-					<xf:avatar user="{{ null }}" size="s" defaultname="{$conversation.title}" href="" />
-				</xf:if>
-			</span>
-			<span class="ussAccMsgr-rowMain">
-				<span class="ussAccMsgr-rowTop">
-					<span class="ussAccMsgr-rowTitle" dir="auto">{$conversation.title}</span>
-					<xf:date time="{$userConv.last_message_date}" class="ussAccMsgr-rowTime" />
-				</span>
-				<span class="ussAccMsgr-rowBottom">
-					<span class="ussAccMsgr-rowSnippet js-ussMsgrRowSnippet" dir="auto">
-						<span class="ussAccMsgr-rowWho js-ussMsgrRowWho">{{ $userConv.last_message_user_id == $xf.visitor.user_id ? phrase('uss_acc_messenger_you_prefix') : phrase('uss_acc_messenger_x_prefix', {'name': $userConv.last_message_username}) }}</span>
-						<span class="js-ussMsgrRowSnippetText">{{ snippet($conversation.LastMessage.message, 100, {'stripQuote': true}) }}</span>
-					</span>
-					<span class="ussAccMsgr-rowTyping js-ussMsgrRowTyping" hidden></span>
-					<span class="badge badge--highlighted ussAccMsgr-rowBadge">{{ phrase('new') }}</span>
-				</span>
-			</span>
-		</a>
-	</li>
 </xf:macro>]]></template>
 </templates>

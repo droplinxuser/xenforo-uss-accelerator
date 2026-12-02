@@ -4,6 +4,7 @@ namespace USS\Accelerator\Pub\Controller;
 
 use USS\Accelerator\Realtime\Config;
 use XF\ControllerPlugin\ThreadPlugin;
+use XF\Entity\ConversationMaster;
 use XF\Entity\ConversationMessage;
 use XF\Entity\Post;
 use XF\Mvc\ParameterBag;
@@ -12,13 +13,16 @@ use XF\Pub\Controller\AbstractController;
 use XF\Repository\AttachmentRepository;
 use XF\Repository\ConversationRepository;
 use XF\Repository\EmbedResolverRepository;
+use XF\Repository\ThreadRepository;
 use XF\Repository\UnfurlRepository;
 use XF\Repository\UserAlertRepository;
 
 /**
  * C2 live HTML, rendered per viewer.  Route: prefix uss-acc, sub_name live, format "live/", so
- *   POST uss-acc/live/post        (post_id, or post_ids "1,2,3": up to 20 posts of one thread) -> actionPost
- *   POST uss-acc/live/dm-message  (message_id[, mark_read])  -> actionDmMessage
+ *   POST uss-acc/live/post        (post_id, or post_ids "1,2,3" [+ thread_id, mark_read]: up to 20 posts
+ *                                 of one thread) -> actionPost
+ *   POST uss-acc/live/dm-message  (message_id[, mark_read], or conversation_id + after_date
+ *                                 [+ after_id]: catch-up ids) -> actionDmMessage
  *   POST uss-acc/live/alert                                  -> actionAlert (toast; marks nothing viewed)
  *
  * Members only.  POST only, and CSRF-checked by Mvc\Controller::checkCsrfIfNeeded() (every non-GET and
@@ -37,8 +41,12 @@ use XF\Repository\UserAlertRepository;
  *
  * Rate limit: ussAccLiveFetchPerMinute fetches per member per minute (both actions together), counted
  * in the XF cache (Valkey) in a fixed one-minute window: one GET and one SET per call, no DB write.
- * Without an XF cache there is no cap (fails open; clients still jitter and coalesce).  The counter is
- * not atomic, so concurrent calls can exceed the cap by a few; it is a cost guard, not a security check.
+ * Without an XF cache there is no cap (fails open; clients still jitter and coalesce).  The counter is a
+ * non-atomic read then write: parallel requests can each read the same count and pass, so the overshoot
+ * can reach the server's request concurrency (PHP-FPM workers), and the fixed window allows up to twice
+ * the cap across a minute boundary.  It bounds normal client polling, not an abusive client: each call
+ * costs no more than a thread page view, and the real guard is an nginx limit_req zone on
+ * location /uss-acc/live/.
  */
 class LiveController extends AbstractController
 {
@@ -46,6 +54,9 @@ class LiveController extends AbstractController
 
 	/** posts per batched uss-acc/live/post request (realtime.js LIVE_POSTS_MAX) */
 	private const int POSTS_MAX = 20;
+
+	/** message ids per dm-message catch-up reply */
+	private const int DM_AFTER_MAX = 20;
 
 	public function actionPost(ParameterBag $params)
 	{
@@ -116,6 +127,15 @@ class LiveController extends AbstractController
 	 * same macros as post_edit_new_post (template uss_acc_live_posts).  JSON params: post_ids (rendered)
 	 * and gone (requested ids this viewer cannot see, or that are missing or in another thread; never
 	 * says which).
+	 *
+	 * thread_id (the thread the page shows) pins the batch to that thread, so a post moved elsewhere is
+	 * reported gone and never displaces the page's own posts.  Without it (older clients) the thread of
+	 * the first visible post by position wins.
+	 *
+	 * mark_read=1 (the client shows these posts as new in a visible thread view, what core's
+	 * threads/new-posts did): the thread is marked read up to the newest rendered post's date, never
+	 * backwards, and alerts about the rendered posts are marked read (ThreadController::
+	 * getNewPostsReplyInternal()).  JSON param mark_read:true when the read date moved.
 	 */
 	protected function ussAccPostBatch(string $raw): AbstractReply
 	{
@@ -138,19 +158,36 @@ class LiveController extends AbstractController
 		}
 
 		$visitor = \XF::visitor();
+		$userId = (int) $visitor->user_id;
+		$markRead = $this->filter('mark_read', 'bool');
+
+		$with = [
+			'full',
+			'Thread',
+			'Thread.Forum',
+			'Thread.Forum.Node',
+			'Thread.Forum.Node.Permissions|' . $visitor->permission_combination_id,
+		];
+		if ($markRead)
+		{
+			// Thread::getUserReadDate() reads both; joined here instead of two lazy queries
+			$with[] = 'Thread.Read|' . $userId;
+			$with[] = 'Thread.Forum.Read|' . $userId;
+		}
+
+		$finder = $this->finder(Post::class)
+			->whereIds(array_values($ids))
+			->with($with)
+			->order('position');
+
+		$threadId = $this->filter('thread_id', 'uint');
+		if ($threadId)
+		{
+			$finder->where('thread_id', $threadId);
+		}
 
 		/** @var \XF\Mvc\Entity\AbstractCollection<Post> $found */
-		$found = $this->finder(Post::class)
-			->whereIds(array_values($ids))
-			->with([
-				'full',
-				'Thread',
-				'Thread.Forum',
-				'Thread.Forum.Node',
-				'Thread.Forum.Node.Permissions|' . $visitor->permission_combination_id,
-			])
-			->order('position')
-			->fetch();
+		$found = $finder->fetch();
 
 		$thread = null;
 		$posts = [];
@@ -176,6 +213,27 @@ class LiveController extends AbstractController
 
 		$this->plugin(ThreadPlugin::class)->fetchExtraContentForPostsFullView($posts, $thread);
 
+		$marked = false;
+		if ($markRead)
+		{
+			$newest = 0;
+			foreach ($posts as $post)
+			{
+				$newest = max($newest, (int) $post->post_date);
+			}
+
+			$this->repository(UserAlertRepository::class)->markUserAlertsReadForContent('post', array_keys($posts));
+
+			// markThreadReadByVisitor() itself skips a date at or below the current read date; checked
+			// here too so the reply only says mark_read when the stored date actually moved
+			$readDate = (int) $thread->getVisitorReadDate();
+			if ($newest >= $readDate)
+			{
+				$this->repository(ThreadRepository::class)->markThreadReadByVisitor($thread, $newest);
+				$marked = $newest > $readDate;
+			}
+		}
+
 		$typeHandler = $thread->TypeHandler;
 		$viewParams = [
 			'posts' => $posts,
@@ -189,6 +247,10 @@ class LiveController extends AbstractController
 			'post_ids' => array_map('intval', array_keys($posts)),
 			'gone' => $gone,
 		]);
+		if ($marked)
+		{
+			$reply->setJsonParam('mark_read', true);
+		}
 
 		return $this->ussAccPrivate($reply);
 	}
@@ -206,31 +268,27 @@ class LiveController extends AbstractController
 		$messageId = $this->filter('message_id', 'uint');
 		if (!$messageId)
 		{
-			return $this->ussAccGone();
+			$conversationId = $this->filter('conversation_id', 'uint');
+
+			return $conversationId ? $this->ussAccDmAfter($conversationId) : $this->ussAccGone();
 		}
 
 		$userId = (int) \XF::visitor()->user_id;
 
-		// The same relations as ConversationController::assertViewableMessage() (ConversationController.php:
-		// 1192-1219) plus 'full' for the message macro.
+		// The relations ConversationMessage::canView() reads, plus 'full' for the message macro.
 		/** @var ConversationMessage|null $message */
 		$message = $this->em()->find(ConversationMessage::class, $messageId, [
 			'full',
 			'Conversation',
-			'Conversation.Recipients|' . $userId,
 			'Conversation.Users|' . $userId,
 		]);
 
 		// ConversationMessage::canView() = member + ConversationMaster::canView() = the visitor has a
-		// ConversationUser row, which exists exactly while they are an active recipient.
+		// ConversationUser row, which exists exactly while they are an active recipient (core creates it
+		// on 'enter' and deletes it on 'leave', ConversationRecipient.php:22-58), as in core's
+		// assertViewableMessage().
 		$conversation = $message ? $message->Conversation : null;
 		if (!$message || !$conversation || !$message->canView())
-		{
-			return $this->ussAccGone();
-		}
-
-		$recipient = $conversation->Recipients[$userId] ?? null;
-		if ($recipient && $recipient->recipient_state !== 'active')
 		{
 			return $this->ussAccGone();
 		}
@@ -244,13 +302,22 @@ class LiveController extends AbstractController
 		// mark_read=1: the client shows this new message in a visible conversation view (what
 		// ConversationController::actionView() does on load, ConversationController.php:226-237).  Moves
 		// the visitor's read state forward only; it publishes counts and dm_read ("Seen") after commit.
+		$marked = false;
 		if ($this->filter('mark_read', 'bool'))
 		{
 			$userConv = $conversation->Users[$userId] ?? null;
 			if ($userConv)
 			{
+				$newRead = (int) $message->message_date;
+
+				// the conditions under which markUserConversationRead() writes (it returns nothing)
+				$marked = $userConv->Master && (
+					($userConv->Recipient && $newRead > $userConv->Recipient->last_read_date)
+					|| ($userConv->is_unread && $newRead >= $userConv->Master->last_message_date)
+				);
+
 				$this->repository(UserAlertRepository::class)->markUserAlertsReadForContent('conversation_message', [$message->message_id]);
-				$this->repository(ConversationRepository::class)->markUserConversationRead($userConv, $message->message_date);
+				$this->repository(ConversationRepository::class)->markUserConversationRead($userConv, $newRead);
 			}
 		}
 
@@ -265,6 +332,46 @@ class LiveController extends AbstractController
 			'conversation_id' => (int) $message->conversation_id,
 			'message_date' => (int) $message->message_date,
 		]);
+		if ($marked)
+		{
+			$reply->setJsonParam('mark_read', true);
+		}
+
+		return $this->ussAccPrivate($reply);
+	}
+
+	/**
+	 * Catch-up after a lost connection: the ids of up to 20 messages of one conversation after
+	 * (after_date, after_id), oldest first, so the client renders them through the message_id path.
+	 * No HTML.  {gone:true} when the visitor is not an active recipient (no ConversationUser row, the
+	 * same check as ConversationMaster::canView()).  Counted by the rate limit in ussAccPrecheck().
+	 */
+	protected function ussAccDmAfter(int $conversationId): AbstractReply
+	{
+		$userId = (int) \XF::visitor()->user_id;
+
+		/** @var ConversationMaster|null $conversation */
+		$conversation = $this->em()->find(ConversationMaster::class, $conversationId, ['Users|' . $userId]);
+		if (!$conversation || !$conversation->canView())
+		{
+			return $this->ussAccGone();
+		}
+
+		$afterDate = $this->filter('after_date', 'uint');
+		$afterId = $this->filter('after_id', 'uint');
+
+		$db = \XF::db();
+		$ids = $db->fetchAllColumn($db->limit(
+			'SELECT message_id
+				FROM xf_conversation_message
+				WHERE conversation_id = ?
+					AND (message_date > ? OR (message_date = ? AND message_id > ?))
+				ORDER BY message_date, message_id',
+			self::DM_AFTER_MAX
+		), [$conversationId, $afterDate, $afterDate, $afterId]);
+
+		$reply = $this->message('');
+		$reply->setJsonParam('message_ids', array_map('intval', $ids));
 
 		return $this->ussAccPrivate($reply);
 	}
@@ -387,7 +494,9 @@ class LiveController extends AbstractController
 	}
 
 	/**
-	 * A live fetch is not a page view: never touch xf_session_activity.
+	 * A live fetch is not a page view: never touch xf_session_activity.  A deliberate full override of a
+	 * boolean policy hook (an exception to "always call parent::"): no parent result could change the
+	 * answer, and core already skips XHR requests.
 	 */
 	#[\Override]
 	protected function canUpdateSessionActivity($action, ParameterBag $params, AbstractReply &$reply, &$viewState)

@@ -69,8 +69,9 @@ class ConversationUser extends XFCP_ConversationUser
 		}
 
 		// The row exists exactly while the member is an active recipient (ConversationRecipient::
-		// _postSave 'leave' deletes it; a deleted conversation deletes every row): end their open dm
-		// channel subscriptions now instead of when the subscription token expires.
+		// _postSave 'leave' deletes it through the entity): end their open dm channel subscriptions now
+		// instead of when the subscription token expires.  A deleted conversation removes its rows with
+		// raw SQL instead; the ConversationMaster extension covers that path.
 		try
 		{
 			$config = Config::get();
@@ -79,6 +80,10 @@ class ConversationUser extends XFCP_ConversationUser
 			if ($config->liveDm && $config->canPublish() && $userId && $conversationId)
 			{
 				Publisher::queueUnsubscribe($userId, $config->dmChannel($conversationId));
+				if ($config->typing)
+				{
+					Publisher::queueUnsubscribe($userId, $config->typingChannel($config->dmChannel($conversationId)));
+				}
 			}
 		}
 		catch (\Throwable $e)

@@ -19,7 +19,8 @@
  *
  * History: opening a chat pushes messenger/<id>/ with XF.History ({ussMsgr: 1}, no ussSpa flag, so the
  * SPA leaves those entries to this handler); back / forward between Messenger entries switch panes in
- * place.  On phones (one pane at a time) the back gesture therefore returns to the list.
+ * place.  On phones (one pane at a time) the back gesture therefore returns to the list.  Leaving by
+ * an SPA link marks the current entry ussSpa, so Back to it is an SPA swap, not a document reload.
  */
 ((window, document) =>
 {
@@ -39,7 +40,6 @@
 
 	const JITTER_MS = 1500
 	const COALESCE_MS = 1000
-	const TYPING_SEND_MS = 4000
 	const TYPING_SHOW_MS = 6000
 	const BOTTOM_SLACK = 64 // px from the bottom that still counts as "at the bottom"
 	const READER_INPUT_MS = 400 // a scroll this soon after reader input (or a reader scroll) is the reader's
@@ -49,6 +49,8 @@
 	const SEARCH_LOCAL_MS = 120
 	const SEARCH_SERVER_MS = 400
 	const ACTION_TTL_MS = 10 * 60 * 1000
+	const SEND_WAIT_MS = 3000 // Enter before XF.AjaxSubmit (lazy xf/form.js) has bound: wait this long at most
+	const FADE_MS = 150
 
 	const rtApi = () =>
 	{
@@ -95,6 +97,20 @@
 		{
 			return
 		}
+		// the SPA's shared helper when it is loaded; this copy otherwise
+		const shared = XF.UssAcc.destroyEditors
+		if (typeof shared === 'function')
+		{
+			try
+			{
+				shared(container)
+				return
+			}
+			catch (e)
+			{
+				// fall back to the local loop
+			}
+		}
 		container.querySelectorAll('[data-xf-init~="editor"]').forEach(el =>
 		{
 			try
@@ -118,6 +134,84 @@
 				// a half-initialised editor: nothing to release
 			}
 		})
+	}
+
+	/**
+	 * Detached nodes stay reachable through XF.eventHandlers and tooltip triggers (core.js keeps a
+	 * strong reference to every element): the SPA's shared helper drops them.  Without it (SPA off)
+	 * nothing is released, as before.
+	 */
+	const releaseRemoved = nodes =>
+	{
+		const shared = XF.UssAcc.releaseRemoved
+		if (typeof shared !== 'function' || !nodes || !nodes.length)
+		{
+			return
+		}
+		try
+		{
+			shared(nodes)
+		}
+		catch (e)
+		{
+			// a leak is better than a broken pane
+		}
+	}
+
+	/**
+	 * An in-place XF.History push or replace changed the address: the SPA (when it offers the hook)
+	 * learns it, so a later link back to the previous URL is not taken for the page on screen.
+	 */
+	const syncSpaUrl = url =>
+	{
+		const spa = XF.UssAcc.Spa
+		if (!spa || typeof spa.setCurrentUrl !== 'function')
+		{
+			return
+		}
+		try
+		{
+			spa.setCurrentUrl(url)
+		}
+		catch (e)
+		{
+			// the SPA keeps its old idea of the URL, as before
+		}
+	}
+
+	/** Empties a container, releasing what it held. */
+	const clearNode = el =>
+	{
+		const old = Array.from(el.children)
+		el.textContent = ''
+		releaseRemoved(old)
+	}
+
+	/** A short opacity fade for a newly arrived bubble or row; none with reduced motion. */
+	const fadeIn = el =>
+	{
+		try
+		{
+			if (!el || typeof el.animate !== 'function'
+				|| (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches))
+			{
+				return
+			}
+			// to the element's own opacity (a pending bubble is dimmed): no snap when the fade ends
+			el.animate({ opacity: [0, getComputedStyle(el).opacity || 1] }, { duration: FADE_MS, easing: 'ease-out' })
+		}
+		catch (e)
+		{
+			// cosmetic only
+		}
+	}
+
+	/** Phrases are exported as rendered HTML (entities) but shown through textContent: decode once. */
+	const decodeHtml = s =>
+	{
+		const ta = document.createElement('textarea')
+		ta.innerHTML = s
+		return ta.value
 	}
 
 	/**
@@ -227,15 +321,23 @@
 
 	XF.on(document, 'click', e =>
 	{
-		const link = e.target && e.target.closest ? e.target.closest('.js-ussMsgrOverlay') : null
-		if (link && current)
+		const trigger = e.target && e.target.closest ? e.target.closest('.js-ussMsgrOverlay, [data-xf-click~="overlay"]') : null
+		if (!trigger)
 		{
-			pendingAction = {
-				type: link.getAttribute('data-msgr-action') || '',
-				conversationId: toInt(link.getAttribute('data-conversation-id')),
-				messageId: toInt(link.getAttribute('data-message-id')),
-				at: Date.now(),
-			}
+			return
+		}
+		if (!current || !trigger.classList.contains('js-ussMsgrOverlay'))
+		{
+			// another overlay (report, ...): an action from a cancelled Messenger overlay must not apply to it
+			pendingAction = null
+			return
+		}
+		pendingAction = {
+			type: trigger.getAttribute('data-msgr-action') || '',
+			conversationId: toInt(trigger.getAttribute('data-conversation-id')),
+			messageId: toInt(trigger.getAttribute('data-message-id')),
+			href: trigger.getAttribute('href') || '',
+			at: Date.now(),
 		}
 	}, { capture: true })
 
@@ -249,6 +351,11 @@
 		const overlay = form && form.closest ? form.closest('.overlay') : null
 		const data = e.data
 		if (!overlay || !data || data.errors || data.exception || data.errorHtml || data.status !== 'ok')
+		{
+			return
+		}
+		// XF's add / edit / invite / leave / replies/edit overlays post back to the link's own route
+		if (!samePath(absUrl(form.getAttribute('action') || ''), absUrl(pendingAction.href)))
 		{
 			return
 		}
@@ -282,7 +389,15 @@
 			}
 			if (this.cfg.phrases && typeof this.cfg.phrases === 'object')
 			{
-				XF.extendObject(XF.phrases, this.cfg.phrases)
+				const phrases = {}
+				for (const [k, v] of Object.entries(this.cfg.phrases))
+				{
+					if (typeof v === 'string')
+					{
+						phrases[k] = decodeHtml(v)
+					}
+				}
+				XF.extendObject(XF.phrases, phrases)
 			}
 
 			this.me = visitorId()
@@ -308,6 +423,8 @@
 			this.typingTimer = null
 			this.loadingMore = false
 			this.searchSeq = 0
+			this.searchBusy = false
+			this.fitFrame = 0
 			this.chat = null
 			this.chatAbort = null
 			this.destroyed = false
@@ -321,7 +438,12 @@
 			current = this
 			hookHistory()
 
-			this.listen(window, 'resize', () => this.fitHeight(), { passive: true })
+			this.listen(window, 'resize', () => this.scheduleFit(), { passive: true })
+			if (window.visualViewport)
+			{
+				// the on-screen keyboard (iOS) shrinks only the visual viewport
+				this.listen(window.visualViewport, 'resize', () => this.scheduleFit(), { passive: true })
+			}
 			this.listen(document, 'xf:layout', () => this.fitHeight())
 			this.listen(document, 'visibilitychange', () => this.onVisibility())
 			this.listen(document, 'uss-acc:cleanup', e => this.onSpaCleanup(e))
@@ -401,6 +523,12 @@
 				return
 			}
 			this.destroyed = true
+			if (this.chatAbort)
+			{
+				// a chat still loading would show XF's error overlay over the next page
+				this.chatAbort.abort()
+				this.chatAbort = null
+			}
 			this.unmountChat()
 
 			const rt = rtApi()
@@ -433,6 +561,7 @@
 			this.timers.clear()
 			clearTimeout(this.rowTimer)
 			clearTimeout(this.typingTimer)
+			cancelAnimationFrame(this.fitFrame)
 			if (this.moreObserver)
 			{
 				this.moreObserver.disconnect()
@@ -440,6 +569,7 @@
 			if (current === this)
 			{
 				current = null
+				pendingAction = null
 			}
 		}
 
@@ -465,10 +595,35 @@
 
 		onSpaCleanup (e)
 		{
-			const nodes = (e.detail && e.detail.nodes) || []
+			const detail = e.detail || {}
+			const nodes = detail.nodes || []
 			if (nodes.some(n => n && n.contains && n.contains(this.root)) || !this.root.isConnected)
 			{
+				this.claimEntryForSpa(detail.url)
 				this.destroy()
+			}
+		}
+
+		/**
+		 * Leaving by an SPA link (the address bar still shows this page): an in-place Messenger entry
+		 * has no ussSpa flag, so Back to it would find no handler and XF.History would reload the
+		 * document.  Flag it so the SPA swaps it in.  On back / forward the address bar already shows
+		 * the destination, whose entry is not touched.
+		 */
+		claimEntryForSpa (url)
+		{
+			const state = window.history.state
+			if (!state || !state.ussMsgr || state.ussSpa || samePath(absUrl(url), absUrl(window.location.href)))
+			{
+				return
+			}
+			try
+			{
+				XF.History.replace(XF.extendObject({}, state, { ussSpa: 1, scrollY: window.scrollY }), '', window.location.href)
+			}
+			catch (e)
+			{
+				// replaceState rate limits: Back reloads the document, as before
 			}
 		}
 
@@ -496,13 +651,34 @@
 				return
 			}
 			const container = this.root.querySelector('.js-ussMsgrContainer') || this.root
-			const viewport = window.innerHeight || document.documentElement.clientHeight
+			// the visual viewport excludes an on-screen keyboard; not while pinch-zoomed (the box would
+			// shrink and grow with the zoom)
+			const vv = window.visualViewport
+			const useVv = vv && Math.abs(vv.scale - 1) < 0.01
+			const viewport = useVv ? vv.height : (window.innerHeight || document.documentElement.clientHeight)
 			// a sticky header (any theme's .p-navSticky) covers the top of the viewport once scrolled
 			const sticky = document.querySelector('.p-navSticky')
 			const stickyH = sticky && getComputedStyle(sticky).position === 'sticky' ? sticky.getBoundingClientRect().height : 0
-			const top = Math.max(container.getBoundingClientRect().top, stickyH)
+			const top = Math.max(container.getBoundingClientRect().top - (useVv ? vv.offsetTop : 0), stickyH)
 			const h = Math.floor(viewport - top - 16)
-			this.root.style.setProperty('--ussAccMsgr-h', Math.max(320, h) + 'px')
+			// short screens (a phone in landscape) get a lower floor, so the composer stays on screen
+			const min = viewport < 600 ? 200 : 320
+			this.root.style.setProperty('--ussAccMsgr-h', Math.max(min, h) + 'px')
+		}
+
+		scheduleFit ()
+		{
+			if (!this.fitFrame)
+			{
+				this.fitFrame = requestAnimationFrame(() =>
+				{
+					this.fitFrame = 0
+					if (!this.destroyed)
+					{
+						this.fitHeight()
+					}
+				})
+			}
 		}
 
 		onVisibility ()
@@ -527,8 +703,7 @@
 		onRtState (data)
 		{
 			// realtime.js: {connected: bool, mode}
-			const connected = (data && typeof data === 'object') ? !!data.connected : data === 'connected'
-			if (connected)
+			if (data && data.connected)
 			{
 				if (this.wasDisconnected)
 				{
@@ -614,6 +789,8 @@
 			{
 				this.closeChat({ push: false })
 			}
+			// Back/Forward moved the address between panes in place: the SPA learns it too
+			syncSpaUrl(window.location.href)
 			return true
 		}
 
@@ -808,6 +985,7 @@
 			}
 			const meta = json.ussMsgr || {}
 			const found = new Set((meta.ids || []).map(toInt))
+			const removed = []
 			const nodes = await insertHtml(json.html, nodes =>
 			{
 				nodes.forEach(n =>
@@ -817,8 +995,13 @@
 					if (old)
 					{
 						old.replaceWith(n)
+						removed.push(old)
 					}
 					this.placeRow(n)
+					if (!old && n.isConnected)
+					{
+						fadeIn(n)
+					}
 				})
 			})
 			// rows the visitor no longer has (left the conversation): drop them
@@ -830,9 +1013,11 @@
 					if (row)
 					{
 						row.remove()
+						removed.push(row)
 					}
 				}
 			})
+			releaseRemoved(removed)
 			this.subscribeRows(nodes)
 			this.markActiveRow()
 			this.applyLocalFilter()
@@ -865,6 +1050,11 @@
 			{
 				// older than every loaded row while more exist: paging will bring it back in order
 				row.remove()
+			}
+			if (row.isConnected)
+			{
+				// the server's "no conversations" note, rendered for an empty list
+				this.root.querySelector('.ussAccMsgr-emptyList')?.remove()
 			}
 		}
 
@@ -972,6 +1162,8 @@
 			const rt = rtApi()
 			const ch = el.getAttribute('data-rt-channel')
 			const token = el.getAttribute('data-rt-token')
+			// the channel's typing twin (<prefix>_typing namespace); absent when typing is off
+			const typingToken = el.getAttribute('data-rt-typing-token') || ''
 			if (!rt || !ch || !token || !id)
 			{
 				return Promise.resolve(false)
@@ -987,7 +1179,7 @@
 			let ready
 			try
 			{
-				ready = Promise.resolve(rt.subscribe(ch, token)).then(ok =>
+				ready = Promise.resolve(rt.subscribe(ch, token, typingToken)).then(ok =>
 				{
 					if (ok === false)
 					{
@@ -1022,10 +1214,10 @@
 			return fromChannel || fromData
 		}
 
-		/** Server events never carry Centrifugo client info; a publication with info came from a client. */
-		isServerEvent (meta)
+		/** The open chat's dm channel is subscribed (or subscribing): its dm events reach this page. */
+		isSubscribed (chat)
 		{
-			return !(meta && meta.info)
+			return !!(chat && chat.channel && this.subscribed.has(chat.channel))
 		}
 
 		// ############################## search ##############################
@@ -1038,7 +1230,9 @@
 
 			const q = (this.searchInput.value || '').trim()
 			const seq = ++this.searchSeq
-			if (q.length < 2)
+			// a server search follows: it decides whether "no results" shows (no flash in between)
+			this.searchBusy = q.length >= 2 && !!this.searchRows
+			if (!this.searchBusy)
 			{
 				this.showSearchResults(false)
 				return
@@ -1064,11 +1258,10 @@
 					shown++
 				}
 			})
-			this.root.classList.toggle('is-filtered', !!q)
 			const none = this.root.querySelector('.js-ussMsgrNoRows')
 			if (none)
 			{
-				none.hidden = shown > 0 || !q || this.root.classList.contains('is-searching')
+				none.hidden = shown > 0 || !q || this.searchBusy
 			}
 		}
 
@@ -1085,13 +1278,15 @@
 				return
 			}
 			this.root.classList.remove('is-searchLoading')
+			this.searchBusy = false
 			if (!json)
 			{
+				this.applyLocalFilter()
 				return
 			}
 			const local = new Set(Array.from(this.listEl.querySelectorAll('.js-ussMsgrRow:not([hidden])'))
 				.map(r => toInt(r.getAttribute('data-conversation-id'))))
-			this.searchRows.textContent = ''
+			clearNode(this.searchRows)
 			const nodes = await insertHtml(json.html, nodes =>
 			{
 				// rows already shown by the local filter stay where they are
@@ -1120,7 +1315,7 @@
 			}
 			if (!show)
 			{
-				this.searchRows.textContent = ''
+				clearNode(this.searchRows)
 				this.root.classList.remove('is-searchLoading')
 			}
 			this.searchRows.hidden = !show
@@ -1145,6 +1340,7 @@
 			if (options.push && this.idFromUrl(window.location.href) !== id)
 			{
 				XF.History.push({ ussMsgr: 1, id, fromList: !!options.fromList }, '', this.urlFor(this.cfg.pageUrl, id))
+				syncSpaUrl(window.location.href)
 			}
 
 			this.root.classList.add('is-chatOpen')
@@ -1163,7 +1359,7 @@
 			this.chatAbort = abort
 
 			this.unmountChat()
-			this.chat = { id, loading: true }
+			this.chat = { id }
 			this.markActiveRow()
 			this.chatEl.classList.add('is-loading')
 			this.chatEl.setAttribute('aria-busy', 'true')
@@ -1194,6 +1390,7 @@
 				if (this.idFromUrl(window.location.href) === id)
 				{
 					XF.History.replace({ ussMsgr: 1, id: 0 }, '', this.cfg.baseUrl)
+					syncSpaUrl(window.location.href)
 				}
 				return
 			}
@@ -1201,7 +1398,7 @@
 			const nodes = await insertHtml(json.html, nodes =>
 			{
 				destroyEditors(this.chatEl)
-				this.chatEl.textContent = ''
+				clearNode(this.chatEl)
 				nodes.forEach(n => this.chatEl.append(n))
 			})
 			const inner = nodes.find(n => n.matches && n.matches('.js-ussMsgrChatInner'))
@@ -1227,7 +1424,7 @@
 			this.chatEl.removeAttribute('aria-busy')
 			const tpl = this.root.querySelector('.js-ussMsgrEmptyTpl')
 			destroyEditors(this.chatEl)
-			this.chatEl.textContent = ''
+			clearNode(this.chatEl)
 			if (tpl && tpl.content)
 			{
 				this.chatEl.append(tpl.content.cloneNode(true))
@@ -1236,6 +1433,7 @@
 			if (options.push)
 			{
 				XF.History.push({ ussMsgr: 1, id: 0 }, '', this.cfg.baseUrl)
+				syncSpaUrl(window.location.href)
 			}
 		}
 
@@ -1276,7 +1474,10 @@
 				fetchTimer: null,
 				idsTimer: null,
 				idsWanted: new Set(),
-				typingSentAt: 0,
+				// peers whose dot presence (or a live event) has confirmed: presence may turn these off
+				presenceKnown: new Set(),
+				sendQueued: false,
+				sendNative: false,
 				offs: [],
 				sending: null,
 			}
@@ -1419,27 +1620,33 @@
 			const form = chat.form
 			if (form)
 			{
-				// save the draft now (XF.Draft skips unchanged content), then stop the detached form's
-				// XF.Draft interval from saving again
+				// no sends from the old composer while the next pane loads (a reply already in flight is
+				// answered by setupComposer's per-form response handler)
+				form.inert = true
 				try
 				{
 					const draft = XF.Element.getHandler(form, 'draft')
 					if (draft && typeof draft.triggerSave === 'function')
 					{
-						draft.triggerSave()
+						// save the draft now (XF.Draft skips unchanged content); not while a reply is in
+						// flight: that text is being sent, it must not come back as a draft
+						if (!chat.sending)
+						{
+							draft.triggerSave()
+						}
+						// XF.Draft's interval can never be cleared (action.js): point it at an empty stub
+						// form so it neither saves again nor keeps this form, its editor and attachments alive
+						const stub = document.createElement('form')
+						const stop = e => e.preventDefault()
+						stub.addEventListener('draft:beforesave', stop)
+						stub.addEventListener('draft:complete', stop) // the save just started finishes quietly
+						draft.target = stub
 					}
 				}
 				catch (e)
 				{
 					// ignore
 				}
-				form.addEventListener('draft:beforesave', e =>
-				{
-					if (!form.isConnected)
-					{
-						e.preventDefault()
-					}
-				})
 			}
 			this.chat = null
 		}
@@ -1562,10 +1769,6 @@
 			chat.atBottom = this.isAtBottom()
 			chat.pinned = chat.atBottom
 			chat.anchorEl = null
-			if (!chat.atBottom)
-			{
-				chat.userScrolled = true
-			}
 			if (chat.atBottom && !was && chat.newCount)
 			{
 				chat.newCount = 0
@@ -1646,7 +1849,9 @@
 
 		/**
 		 * Date separators and sender grouping, recomputed over the whole list after any insert (the
-		 * server renders bubbles one by one, so a page boundary never breaks a group).
+		 * server renders bubbles one by one, so a page boundary never breaks a group).  Separators that
+		 * are still right are kept as they are: the list is a role="log" live region, and a re-inserted
+		 * separator would be announced again.
 		 */
 		regroup ()
 		{
@@ -1655,8 +1860,8 @@
 			{
 				return
 			}
-			chat.msgsEl.querySelectorAll('.js-ussMsgrDay').forEach(d => d.remove())
 
+			const keep = new Set()
 			const all = Array.from(chat.msgsEl.querySelectorAll('.js-ussMsgrMsg'))
 			const dayTpl = this.root.querySelector('.js-ussMsgrDayTpl')
 			const time = XF.config.time || {}
@@ -1671,7 +1876,23 @@
 				const day = m.getAttribute('data-day') || ''
 				if (day !== prevDay && dayTpl && dayTpl.content)
 				{
-					const sep = dayTpl.content.firstElementChild.cloneNode(true)
+					// this day's separator already sits before the bubble (the unread marker may be between)
+					let sep = null
+					for (let p = m.previousElementSibling; p && !p.matches('.js-ussMsgrMsg'); p = p.previousElementSibling)
+					{
+						if (p.matches('.js-ussMsgrDay'))
+						{
+							sep = p.getAttribute('data-day') === day && !keep.has(p) ? p : null
+							break
+						}
+					}
+					if (!sep)
+					{
+						sep = dayTpl.content.firstElementChild.cloneNode(true)
+						sep.setAttribute('data-day', day)
+						m.before(sep)
+					}
+					keep.add(sep)
 					let label = day
 					if (today && date >= today)
 					{
@@ -1682,8 +1903,10 @@
 						label = XF.phrase('uss_acc_messenger_yesterday', null, day)
 					}
 					const text = sep.querySelector('.js-ussMsgrDayText') || sep
-					text.textContent = label
-					m.before(sep)
+					if (text.textContent !== label)
+					{
+						text.textContent = label
+					}
 					prev = null
 				}
 				prevDay = day
@@ -1699,6 +1922,14 @@
 				m.classList.toggle('is-groupStart', !sameAsPrev)
 				m.classList.toggle('is-groupEnd', !sameAsNext)
 				prev = m
+			})
+
+			chat.msgsEl.querySelectorAll('.js-ussMsgrDay').forEach(d =>
+			{
+				if (!keep.has(d))
+				{
+					d.remove()
+				}
 			})
 		}
 
@@ -1736,13 +1967,31 @@
 			const fromBottom = s ? s.scrollHeight - s.scrollTop : 0
 			const wasAtBottom = chat.pinned || this.isAtBottom()
 
+			// scrolled up (and not held on the unread marker): the first bubble in view stays where it
+			// is when bubbles above it change height (edits, reactions) or arrive out of order
+			let anchorId = 0
+			let anchorTop = 0
+			if (s && !wasAtBottom && mode !== 'before' && !(chat.anchorEl && chat.anchorEl.isConnected))
+			{
+				const boxTop = s.getBoundingClientRect().top
+				const anchor = this.bubbles().find(b => b.getBoundingClientRect().bottom > boxTop)
+				if (anchor)
+				{
+					anchorId = toInt(anchor.getAttribute('data-message-id'))
+					anchorTop = anchor.getBoundingClientRect().top
+				}
+			}
+
+			const replaced = []
 			const nodes = await insertHtml(json.html, nodes =>
 			{
 				if (this.chat !== chat)
 				{
 					return
 				}
-				const first = chat.msgsEl.querySelector('.js-ussMsgrMsg')
+				// older history goes above everything shown (the first day separator included, so it
+				// stays in place for regroup())
+				const top = chat.msgsEl.firstElementChild
 				nodes.forEach(n =>
 				{
 					if (!n.matches || !n.matches('.js-ussMsgrMsg'))
@@ -1754,13 +2003,14 @@
 					if (old)
 					{
 						old.replaceWith(n)
+						replaced.push(old)
 						return
 					}
 					if (mode === 'before')
 					{
-						if (first)
+						if (top)
 						{
-							first.before(n)
+							top.before(n)
 						}
 						else
 						{
@@ -1775,12 +2025,15 @@
 					const pending = chat.msgsEl.querySelector('.js-ussMsgrMsg.is-pending')
 					if (pending && toInt(n.getAttribute('data-user-id')) === this.me)
 					{
+						// pending -> sent in place, no fade: the bubble is already on screen
 						pending.replaceWith(n)
 						return
 					}
 					this.appendInOrder(n)
+					fadeIn(n)
 				})
 			})
+			releaseRemoved(replaced)
 
 			if (this.chat !== chat)
 			{
@@ -1810,6 +2063,17 @@
 				else if (wasAtBottom)
 				{
 					this.scrollToBottom()
+				}
+				else if (anchorId)
+				{
+					// a browser with scroll anchoring has already compensated: the delta is then 0
+					const now = this.bubbleOf(anchorId)
+					const delta = now ? now.getBoundingClientRect().top - anchorTop : 0
+					if (Math.abs(delta) >= 1)
+					{
+						this.setScrollTop(chat, s.scrollTop + delta)
+					}
+					this.rememberLayout(chat)
 				}
 			}
 			return nodes
@@ -2066,14 +2330,83 @@
 				}
 				e.preventDefault()
 				e.stopPropagation()
-				// what XF.Editor does for Ctrl+Enter: XF.AjaxSubmit handles the event
+				// what XF.Editor does for Ctrl+Enter: XF.AjaxSubmit handles the event (the submit
+				// listener below holds it until XF.AjaxSubmit exists)
 				XF.trigger(form, 'submit')
+			}, true)
+
+			// XF.AjaxSubmit comes with the lazily loaded xf/form.js: a submit before it has bound (Enter or
+			// the Send button right after the pane opened) would do nothing, or post the whole page and
+			// leave the Messenger.  Hold it until the handler exists.
+			on('submit', e =>
+			{
+				if (!chat.sendNative && !XF.Element.getHandler(form, 'ajax-submit'))
+				{
+					e.preventDefault()
+					e.stopImmediatePropagation()
+					this.queueSend(chat)
+				}
 			}, true)
 
 			on('input', () => this.sendTyping())
 			on('ajax-submit:before', e => this.onSendBefore(e))
-			on('ajax-submit:response', e => this.onSendResponse(e))
 			on('ajax-submit:always', () => this.onSendAlways())
+			// not in chat.offs: a reply still in flight when this pane is replaced must be answered here
+			// too, or XF follows its redirect to the classic conversation page
+			form.addEventListener('ajax-submit:response', e => this.onSendResponse(e, chat))
+		}
+
+		/**
+		 * Submits the composer once XF.AjaxSubmit has bound.  If it never does (xf/form.js failed to
+		 * load), the form is posted normally after SEND_WAIT_MS: leaving the Messenger beats a reply
+		 * that can never be sent.
+		 */
+		queueSend (chat)
+		{
+			if (chat.sendQueued)
+			{
+				return
+			}
+			chat.sendQueued = true
+			const started = Date.now()
+			const tick = () =>
+			{
+				if (this.chat !== chat || !chat.form.isConnected)
+				{
+					chat.sendQueued = false
+					return
+				}
+				if (XF.Element.getHandler(chat.form, 'ajax-submit'))
+				{
+					chat.sendQueued = false
+					XF.trigger(chat.form, 'submit')
+					return
+				}
+				if (Date.now() - started > SEND_WAIT_MS)
+				{
+					chat.sendQueued = false
+					// fail open: the guard in setupComposer lets this one through to the browser
+					chat.sendNative = true
+					try
+					{
+						if (typeof chat.form.requestSubmit === 'function')
+						{
+							chat.form.requestSubmit()
+						}
+						else
+						{
+							chat.form.submit()
+						}
+					}
+					catch (e)
+					{
+						chat.sendNative = false
+					}
+					return
+				}
+				this.later(tick, 50)
+			}
+			this.later(tick, 50)
 		}
 
 		composerText (form)
@@ -2141,6 +2474,7 @@
 			this.regroup()
 			this.scrollToBottom()
 			this.updateJump()
+			fadeIn(pending)
 		}
 
 		/** Day key for a pending bubble: today's label as the server would print it. */
@@ -2154,15 +2488,34 @@
 			return XF.phrase('uss_acc_messenger_today')
 		}
 
-		onSendResponse (e)
+		onSendResponse (e, chat)
 		{
-			const chat = this.chat
 			const data = e.data
-			if (!chat)
+			const ok = data && !data.errors && !data.exception && !data.errorHtml && data.status === 'ok'
+			if (this.chat !== chat)
 			{
+				// the pane this reply was sent from has been replaced (another chat, a reload, another
+				// page): the reply is saved, so stay where the member is
+				if (ok)
+				{
+					e.preventDefault()
+					if (this.destroyed)
+					{
+						return // the Messenger has gone (SPA navigation): nothing to refresh
+					}
+					const open = this.chat
+					if (open && open.inner && open.id === chat.id)
+					{
+						this.fetchNew(false)
+					}
+					else
+					{
+						this.queueRowRefresh(chat.id)
+					}
+				}
 				return
 			}
-			if (!data || data.errors || data.exception || data.errorHtml || data.status !== 'ok')
+			if (!ok)
 			{
 				this.dropPending(chat)
 				return // XF shows the error and keeps the editor content
@@ -2209,27 +2562,14 @@
 		{
 			const chat = this.chat
 			const rt = rtApi()
-			if (!chat || !rt || !chat.channel || rtLive().typing === false || typeof rt.publishTyping !== 'function')
-			{
-				return
-			}
-			const now = Date.now()
-			if (now - chat.typingSentAt < TYPING_SEND_MS)
+			if (!chat || !rt || !chat.channel || rtLive().typing === false)
 			{
 				return
 			}
 			try
 			{
-				if (typeof rt.isConnected === 'function' && !rt.isConnected())
-				{
-					return
-				}
-				chat.typingSentAt = now
-				const p = rt.publishTyping(chat.channel)
-				if (p && typeof p.catch === 'function')
-				{
-					p.catch(() => {})
-				}
+				// realtime.js throttles per channel and drops it for a channel it has not subscribed
+				rt.publishTyping(chat.channel)
 			}
 			catch (e)
 			{
@@ -2241,7 +2581,7 @@
 
 		onDm (data, meta)
 		{
-			if (!data || !this.isServerEvent(meta))
+			if (!data)
 			{
 				return
 			}
@@ -2281,32 +2621,39 @@
 			}
 			if (!chat.atBottom)
 			{
+				// the reader keeps their place: the jump button counts, and the row is refreshed from
+				// the server because no fetch (touchRow) follows until they come back down
 				if (author !== this.me)
 				{
 					chat.newCount++
 					this.updateJump()
 				}
+				this.queueRowRefresh(id)
 				return
 			}
 			this.scheduleFetchNew()
 		}
 
-		onDmNew (data, meta)
+		onDmNew (data)
 		{
-			if (!data || !this.isServerEvent(meta))
+			const id = data ? toInt(data.conversation_id) : 0
+			if (!id)
 			{
 				return
 			}
-			const id = toInt(data.conversation_id)
-			if (id)
+			// the open chat's row follows its bubbles locally (touchRow), and onDm refreshes it when no
+			// fetch follows; only without its dm events (no subscription) does dm_new refresh it
+			const chat = this.chat
+			if (chat && chat.inner && chat.id === id && this.rowOf(id) && this.isSubscribed(chat))
 			{
-				this.queueRowRefresh(id)
+				return
 			}
+			this.queueRowRefresh(id)
 		}
 
 		onDmEdit (data, meta)
 		{
-			if (!data || !this.isServerEvent(meta))
+			if (!data)
 			{
 				return
 			}
@@ -2325,7 +2672,7 @@
 
 		onReact (data, meta)
 		{
-			if (!data || !this.isServerEvent(meta) || data.content_type !== 'conversation_message')
+			if (!data || data.content_type !== 'conversation_message')
 			{
 				return
 			}
@@ -2339,7 +2686,7 @@
 
 		onDmRead (data, meta)
 		{
-			if (!data || !this.isServerEvent(meta))
+			if (!data)
 			{
 				return
 			}
@@ -2501,14 +2848,13 @@
 		{
 			const chat = this.chat
 			const rt = rtApi()
-			if (!chat || !rt || !chat.channel || typeof rt.presence !== 'function' || rtLive().presence === false
-				|| document.visibilityState !== 'visible')
+			if (!chat || !rt || !chat.channel || rtLive().presence === false || document.visibilityState !== 'visible')
 			{
 				return
 			}
 			try
 			{
-				if (typeof rt.isConnected === 'function' && !rt.isConnected())
+				if (!rt.isConnected())
 				{
 					return
 				}
@@ -2519,6 +2865,16 @@
 				}
 				// h: the member hides their online status (connection info)
 				const here = new Set(list.filter(p => p && !p.h).map(p => toInt(p.u)).filter(u => u && u !== this.me))
+				// a peer seen live (here, or by a message / read / typing event) who has left is offline
+				// now; peers only the server's render marked online keep that (they may be on the forum
+				// without this conversation open)
+				for (const u of chat.presenceKnown)
+				{
+					if (!here.has(u))
+					{
+						this.markOnline(u, false)
+					}
+				}
 				here.forEach(u => this.markOnline(u, true))
 			}
 			catch (e)
@@ -2530,13 +2886,22 @@
 		markOnline (userId, online)
 		{
 			const chat = this.chat
-			if (!chat || !chat.inner)
+			userId = toInt(userId)
+			if (!chat || !chat.inner || !userId)
 			{
 				return
 			}
-			chat.inner.querySelectorAll(`.js-ussMsgrPeer[data-user-id="${ toInt(userId) }"]`).forEach(el =>
+			if (online)
 			{
-				el.classList.toggle('is-online', !!online)
+				chat.presenceKnown.add(userId)
+			}
+			else
+			{
+				chat.presenceKnown.delete(userId)
+			}
+			chat.inner.querySelectorAll(`.js-ussMsgrPeer[data-user-id="${ userId }"]`).forEach(el =>
+			{
+				el.classList.toggle('is-online', online)
 			})
 		}
 
@@ -2577,6 +2942,7 @@
 					if (row)
 					{
 						row.remove()
+						releaseRemoved([row])
 					}
 					if (this.chat && this.chat.id === id)
 					{
@@ -2640,27 +3006,6 @@
 			}
 		},
 	})
-
-	// read-only scroll state of the open chat, for debugging and end-to-end checks
-	XF.UssAcc.Messenger.chatState = () =>
-	{
-		const chat = current && current.chat
-		const s = chat && chat.scrollEl
-		return chat ? {
-			id: chat.id,
-			pinned: chat.pinned,
-			anchored: !!(chat.anchorEl && chat.anchorEl.isConnected),
-			atBottom: chat.atBottom,
-			userScrolled: !!chat.userScrolled,
-			newCount: chat.newCount,
-			lastCH: chat.lastCH,
-			lastSH: chat.lastSH,
-			progTop: chat.progTop,
-			userInputAt: chat.userInputAt,
-			layoutAt: chat.layoutAt,
-			gap: s ? s.scrollHeight - s.scrollTop - s.clientHeight : null,
-		} : null
-	}
 
 	XF.Element.register('uss-acc-messenger', 'XF.UssAcc.Messenger')
 })(window, document)

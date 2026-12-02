@@ -1,5 +1,113 @@
 # Changelog
 
+## 1.1.1 (2026-12-03)
+
+Fixes from a full audit of 1.1.0 and from a 12-member live load test on one thread (replies, edits,
+reactions, unreactions, deletes and direct messages at the same time, with browser observers).
+Option ids, defaults and routes are unchanged.
+
+**Upgrade step (Centrifugo):** typing indicators now use their own namespace. Add
+`<prefix>_typing` (`xf_typing` by default) with `allow_publish_for_subscriber: true` and
+`publication_data_format: "json_object"`, and set `allow_publish_for_subscriber: false` on the main
+`<prefix>` namespace (see `centrifugo/config.json.example`). Until the new namespace exists, typing
+is off and everything else keeps working.
+
+Realtime security:
+- Browsers publish only to the typing namespace. The thread, direct-message and personal channels
+  carry the board's events only; Centrifugo refuses any client publish there, so a member can no
+  longer send anything to the other viewers of a thread except "is typing". Each thread and
+  conversation token now comes with a token for its typing channel.
+
+Build:
+- Releases are built with XenForo's own `php cmd.php xf-addon:build-release`.
+  `tools/build-xf-addon.sh` runs the pre-flight checks, then drives the builder on a
+  development-mode install (`XF_DEV_ROOT`). The archive is now `USS-Accelerator-<version>.zip`,
+  XenForo's name for it. `_data` is in the order XenForo exports it. `--check` runs the pre-flight
+  checks only.
+- `.min.js` files name the pinned terser version (5.51.2) and the sha256 of both the source and the
+  minified body. The build refuses a stale or hand-edited file.
+- The build script no longer waits on standard input when it runs over ssh.
+
+Motion and layout stability:
+- Live posts, messages, the Activity block and the Messenger fade with opacity and a 4 px rise over
+  200 ms, instead of XF's 400 ms height animation. With `prefers-reduced-motion` there is no motion.
+- The reader's position is kept when posts, edits or reactions arrive above them, in threads and in
+  the Messenger. Rows for viewers and typing keep their space, so the quick reply no longer jumps.
+- SPA navigation places the scroll position as soon as the page is swapped in. Back over a `#hash`
+  link restores the right position.
+- A reader at the end of a thread or conversation keeps the quick reply where it is: new posts,
+  reactions, edits and removals change the page above it and earlier posts move up, as in a chat. Readers further up keep the post they read in
+  place, measured below the style's sticky header, so a reactions bar appearing on the post above
+  no longer pushes the page down.
+- The Activity block keeps its place once it has shown on a page and fades out when empty.
+- Alert toasts move clear of a sticky header with a transform, so they slide instead of jumping.
+  Toasts that close or are pushed out of the stack slide the others into place. A toast moves out of
+  the way when a live change moves the quick reply's buttons under it.
+- A toast shows only the alert it was raised for, never an older unread one.
+- The first toast no longer slides up from the bottom of the window across the quick reply's
+  buttons. An empty stack takes its place at once and only the toast's own small rise animates.
+- The header and navigation are left out of the view transition between pages.
+
+Live threads and direct messages:
+- New posts are rendered through `uss-acc/live/post` with the page's `thread_id`. The thread is
+  marked read up to the newest rendered post, as core's new-posts did.
+- Live posts are added only on the last page of a thread or conversation. Earlier pages show the
+  "new messages" notice. Before, any page that showed the newest post counted as the last one.
+- A member's own edit made in another tab or on another device now shows live. Only the tab that
+  saved it skips the update.
+- The alert toast fetch shares the per-minute budget with the live thread and DM fetches, as the
+  server already counts them together. When the budget is used up or the server answers 429, the
+  toast waits instead of being dropped. Live fetches are spaced slightly wider than the limit, and
+  the client stops two requests short of the server's cap.
+- A quick reply sent while more than three posts were waiting (for example during a 429 pause) no
+  longer leaves XenForo's "There are more posts to display" notice between posts. The live queue
+  brings the skipped posts instead, or the notice goes at the end.
+- A post that arrives late goes before any newer post already on the page, so posts stay in order.
+- Read marking (A2) is synchronous again; only the view counter is deferred.
+- A 429 reply is honoured: the tab waits for `retry_after` instead of retrying straight away.
+- Typing events from one member are merged within 2 s.
+- Presence polls the viewer count each round and asks for the full list only for small audiences.
+- Members who hide their online status are now left out of presence by Centrifugo itself, not only
+  by the browser, so they cannot be read from the raw presence list. With `ussAccLivePresence` off,
+  nobody is added to presence.
+- A channel that the server unsubscribes is not re-joined with the old token after a reconnect.
+- Post state and reaction events are sent only for visible posts.
+- Deleting a whole conversation (including by the spam cleaner) updates the participants' counts
+  (new `XF\Entity\ConversationMaster` extension).
+- Opening a direct message that was read elsewhere catches up correctly (`mark_read` replies).
+
+SPA:
+- The add-on's own background POSTs (token refresh, live renders) no longer clear the SPA page cache.
+- The planned full load after `ussAccSpaReloadAfter` navigations no longer happens on Back or
+  Forward, which lost the saved scroll position; the next link click does it.
+- Checking for a changed visitor after a restore uses XF's keep-alive instead of a full page request.
+- Removed elements release their editors and handlers, so long SPA sessions do not grow.
+- Form submits keep the clicked button's name and value. Form actions are read from the attribute,
+  so a field named `action` no longer breaks the submit.
+- New `XF.UssAcc.Spa.replaceUrl()` and `setCurrentUrl()`. Removed `isEnabled`, `canHandle` and
+  `clearCache`; `go` now checks the URL first.
+
+Messenger:
+- Enter-to-send works while XF's form script is still loading.
+- Back after leaving the Messenger by an SPA link no longer reloads the page.
+- Online dots turn off when a member leaves, and day separators are not announced again.
+- Phrases with HTML entities show correctly. The height follows the on-screen keyboard.
+- Message actions (Like, Edit, Report) line up on one baseline, avatars align with the bottom of
+  their bubble, and the compose button matches the search field's height.
+- Group conversations show two overlapping avatars in a fixed box, in the list and in the chat
+  header. Participant names use the language's list separator.
+- List rows show the short date ("14m") that XF keeps current.
+
+Render cache:
+- Only the board URL's host is cached. A request with any other Host header (an alias, an IP, a
+  random value) renders normally without the cache, so it cannot fill the store shared with
+  sessions with entries nobody reads again.
+- One key path for posts and direct messages; route and route-filter changes bump the epoch.
+- A lookup slower than 250 ms turns the cache off for the rest of the request.
+- Two epoch bumps in the same second no longer collide.
+
+Removed 1.0.x compatibility code in the JavaScript and PHP.
+
 ## 1.1.0 (2026-12-02)
 
 Live threads, live direct messages, live notifications and a Messenger (DESIGN.md C2). Everything is

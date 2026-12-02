@@ -12,7 +12,9 @@ use XF\Mvc\Entity\Finder;
  *
  * The badge shows alerts_unviewed (Mvc\Renderer\Json::addDefaultJsonParams, core.js updateVisitorCounts),
  * so only paths that change it are hooked:
- *  - insertAlert()                      (UserAlert::_postSave bumps the counters with raw SQL)
+ *  - a new unviewed alert: Listener\Realtime::alertPostSave (entity_post_save, hint XF\Entity\UserAlert;
+ *    UserAlert::_postSave bumps the counters with raw SQL), which also covers alerts not created
+ *    through insertAlert()
  *  - markAllUserAlertsViewedOrRead()    (alerts popup / alerts page / mark all read)
  *  - markUserAlertsViewedOrRead()       (single alert, alerts for content, specific alerts)
  *  - deleteAlertsInternal()             (unreact / unlike / unfollow / prune remove unviewed alerts)
@@ -23,37 +25,6 @@ use XF\Mvc\Entity\Finder;
  */
 class UserAlertRepository extends XFCP_UserAlertRepository
 {
-	#[\Override]
-	public function insertAlert(
-		$receiverId,
-		$senderId,
-		$senderName,
-		$contentType,
-		$contentId,
-		$action,
-		array $extra = [],
-		array $options = []
-	)
-	{
-		$result = parent::insertAlert(
-			$receiverId,
-			$senderId,
-			$senderName,
-			$contentType,
-			$contentId,
-			$action,
-			$extra,
-			$options
-		);
-
-		if ($result)
-		{
-			Publisher::queueCounts((int) $receiverId);
-		}
-
-		return $result;
-	}
-
 	#[\Override]
 	protected function markAllUserAlertsViewedOrRead(
 		User $user,

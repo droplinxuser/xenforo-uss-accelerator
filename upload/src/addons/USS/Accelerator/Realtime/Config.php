@@ -83,14 +83,6 @@ final class Config
 		return self::$instance;
 	}
 
-	/**
-	 * For tests and for the options cache being rebuilt mid-request (ACP save).
-	 */
-	public static function reset(): void
-	{
-		self::$instance = null;
-	}
-
 	private static function build(): self
 	{
 		$c = new self();
@@ -238,5 +230,30 @@ final class Config
 	public function dmChannel(int $conversationId): string
 	{
 		return $this->prefix . ':dm_' . $conversationId;
+	}
+
+	/**
+	 * Typing namespace: '<prefix>_typing'.  The only namespace browsers may publish to (allow_publish_
+	 * for_subscriber), so a member can only ever send small typing frames there; the thread, dm and
+	 * personal channels of '<prefix>' carry server publications only.
+	 */
+	public function typingNamespace(): string
+	{
+		return $this->prefix . '_typing';
+	}
+
+	/**
+	 * The typing channel paired with a thread or dm channel: '<prefix>:thread_5' -> '<prefix>_typing:thread_5'.
+	 * Needs its own subscription token (Tokens::thread / Tokens::dm issue it with the main one).
+	 */
+	public function typingChannel(string $channel): string
+	{
+		$head = $this->prefix . ':';
+		if (strpos($channel, $head) !== 0)
+		{
+			return '';
+		}
+
+		return $this->typingNamespace() . ':' . substr($channel, strlen($head));
 	}
 }

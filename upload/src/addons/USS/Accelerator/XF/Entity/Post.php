@@ -13,15 +13,18 @@ use USS\Accelerator\Realtime\Publisher;
  * Post::_postSave (Post.php:550-600):
  *  - postInsertedVisible(): a new visible reply                    -> post
  *  - postMadeVisible():     approved or undeleted                  -> post (+ post_state visible)
- *  - message_state changed on update                               -> post_state {state}
+ *  - message_state entered or left 'visible' on update             -> post_state {state}
  *  - message / attach_count / last_edit_date changed while visible -> post_edit
- *  - reaction_score / reactions / reaction_users changed           -> react
+ *  - reaction_score / reactions / reaction_users changed, visible  -> react
  *    (ReactionRepository::rebuildContentReactionCache -> Reaction\AbstractHandler::updateContentReactions
  *    saves the post, AbstractHandler.php:135-178)
- * Post::_postDelete (hard delete)                                   -> post_state {state: 'deleted'}
+ * Post::_postDelete (hard delete of a visible post)                 -> post_state {state: 'deleted'}
+ *
+ * Posts that were never visible (moderated -> deleted, a rejected or hard-deleted moderated post) send
+ * nothing: every subscriber would otherwise learn of a post id they never saw and fetch it for nothing.
  *
  * `user_id` is the post author on `post` (DESIGN.md B3.17) and the acting visitor on post_edit, so the
- * actor's own tabs can skip what they already show.
+ * tab that saved the edit can skip what quick edit already shows (the actor's other tabs still apply it).
  */
 class Post extends XFCP_Post
 {
@@ -64,7 +67,7 @@ class Post extends XFCP_Post
 			$postId = (int) $this->post_id;
 			$channel = $config->threadChannel($threadId);
 
-			if ($this->isChanged('message_state'))
+			if ($this->isStateChanged('message_state', 'visible'))
 			{
 				Publisher::queue('post_state:' . $postId, $channel, [
 					't' => 'post_state',
@@ -87,7 +90,10 @@ class Post extends XFCP_Post
 				]);
 			}
 
-			if ($this->isChanged(['reaction_score', 'reactions', 'reaction_users']))
+			if (
+				$this->message_state === 'visible'
+				&& $this->isChanged(['reaction_score', 'reactions', 'reaction_users'])
+			)
 			{
 				Publisher::queue('react:post:' . $postId, $channel, [
 					't' => 'react',
@@ -111,7 +117,13 @@ class Post extends XFCP_Post
 		try
 		{
 			$config = Config::get();
-			if (!$config->liveThreads || !$config->canPublish() || !$this->thread_id || !$this->post_id)
+			if (
+				!$config->liveThreads
+				|| !$config->canPublish()
+				|| !$this->thread_id
+				|| !$this->post_id
+				|| $this->getExistingValue('message_state') !== 'visible'
+			)
 			{
 				return;
 			}

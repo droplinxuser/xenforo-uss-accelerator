@@ -92,7 +92,8 @@ class Perf
 	/**
 	 * entity_post_save, hinted once per entity class whose changes can alter rendered post HTML
 	 * (BbCode, BbCodeMediaSite, Smilie, Option, Phrase, Style, StyleProperty, Template,
-	 * TemplateModification, Language, AddOn). Fires inside the save transaction
+	 * TemplateModification, Language, AddOn, RouteFilter, Route: bodies hold router output such as
+	 * attachment, member and quote links, Mvc/Router.php routeFiltersOut). Fires inside the save transaction
 	 * (Mvc/Entity/Entity.php:1336, commit at 1348-1351), so the bump is queued with \XF::runOnce()
 	 * under one key: a style import that saves thousands of templates bumps the epoch once.
 	 */

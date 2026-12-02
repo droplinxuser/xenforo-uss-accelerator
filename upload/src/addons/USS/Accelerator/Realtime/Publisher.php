@@ -12,8 +12,15 @@ use function count;
  *
  * Entity _postSave and repository hooks run inside the save transaction (Entity.php:1336 fires before
  * the commit at :1350, services wrap saves in an outer transaction), so nothing is sent from there:
- * the hooks only record user / post ids.  The flush runs after commit and re-reads the counters from
- * xf_user, so a rolled-back write publishes the correct (unchanged) numbers at worst.
+ * the hooks only record user / post ids.  The flush runs after the request, whether the transaction
+ * committed or rolled back.  Counts are safe either way: the flush re-reads them from xf_user, so a
+ * rolled-back write publishes the correct (unchanged) numbers.  The other events are not re-checked: after
+ * a rollback a `post`, `dm` or `alert_id` signal names a row that does not exist (clients fetch it with
+ * their own permissions and get nothing back), and an unsubscribe ends a subscription whose recipient row
+ * still exists (live updates for that direct message stop in the member's open tabs until a reload).
+ *
+ * Unsubscribes are revocations: they are exempt from MAX_EVENTS, sent first in the batch, and still
+ * attempted while the breaker is open (they are rare; everything else is dropped then).
  *
  * Never throws into the request; failures are logged at most once per minute.
  */
@@ -170,8 +177,9 @@ final class Publisher
 		{
 			unset(self::$events[$key]);
 		}
-		else if (count(self::$events) >= self::MAX_EVENTS)
+		else if (!$unsubscribeUser && count(self::$events) >= self::MAX_EVENTS)
 		{
+			// a revocation is never dropped by the cap
 			return;
 		}
 
@@ -203,16 +211,7 @@ final class Publisher
 
 		self::$queued = true;
 
-		$fn = self::flush(...);
-
-		if (class_exists(Defer::class))
-		{
-			Defer::push($fn, self::DEFER_KEY);
-		}
-		else
-		{
-			\XF::runOnce(self::DEFER_KEY, $fn);
-		}
+		Defer::push(self::flush(...), self::DEFER_KEY);
 	}
 
 	/**
@@ -236,14 +235,45 @@ final class Publisher
 		try
 		{
 			$config = Config::get();
-			if (!$config->canPublish() || self::breakerOpen())
+			if (!$config->canPublish())
 			{
-				// Centrifugo failed within the last BREAKER_SECONDS: drop these events instead of
-				// paying the timeout again (counts are re-sent on the next change and on page loads)
 				return;
 			}
 
+			// Unsubscribes first: they are the only revocation, so a failing later chunk must not
+			// take them with it.
 			$commands = [];
+			$publishes = [];
+			foreach ($events AS $event)
+			{
+				if (!empty($event['unsubscribe']))
+				{
+					$commands[] = ['unsubscribe' => [
+						'user' => (string) $event['unsubscribe'],
+						'channel' => $event['channel'],
+					]];
+				}
+				else
+				{
+					$publishes[] = ['publish' => [
+						'channel' => $event['channel'],
+						'data' => $event['data'],
+					]];
+				}
+			}
+
+			if (self::breakerOpen())
+			{
+				// Centrifugo failed within the last BREAKER_SECONDS: drop the signals instead of
+				// paying the timeout again (counts are re-sent on the next change and on page loads).
+				// Revocations have no second chance, and are rare: still try those.
+				if (!$commands)
+				{
+					return;
+				}
+				$userIds = [];
+				$publishes = [];
+			}
 
 			if ($userIds)
 			{
@@ -284,21 +314,9 @@ final class Publisher
 				}
 			}
 
-			foreach ($events AS $event)
+			foreach ($publishes AS $publish)
 			{
-				if (!empty($event['unsubscribe']))
-				{
-					$commands[] = ['unsubscribe' => [
-						'user' => (string) $event['unsubscribe'],
-						'channel' => $event['channel'],
-					]];
-					continue;
-				}
-
-				$commands[] = ['publish' => [
-					'channel' => $event['channel'],
-					'data' => $event['data'],
-				]];
+				$commands[] = $publish;
 			}
 
 			try
@@ -470,18 +488,25 @@ final class Publisher
 	}
 
 	/**
-	 * Fallback without ext/curl: XF's Guzzle client (stream handler), a new connection per call.
+	 * Fallback without ext/curl: a Guzzle client (stream handler) with XF's default options (TLS
+	 * verification, User-Agent), a new connection per call.  Built directly rather than through XF's
+	 * createClient(), whose http_client_config event hands the client to other add-ons, and with the
+	 * 'proxy' option set last: an add-on's http_client_options proxy and Guzzle's HTTPS_PROXY (and
+	 * HTTP_PROXY under CLI) environment defaults are replaced by a proxy setting without http/https
+	 * entries, which selects no proxy.  The API key only ever goes straight to Centrifugo, as on the curl
+	 * path (CURLOPT_NOPROXY '*').
 	 *
 	 * @return array{0: int, 1: string} [HTTP status, body]
 	 */
 	private static function postGuzzle(Config $config, string $body, int $timeoutMs, int $connectMs): array
 	{
-		$client = \XF::app()->http()->createClient([
+		$client = new \GuzzleHttp\Client(array_replace(\XF::app()->http()->getDefaultClientOptions(), [
 			'timeout' => $timeoutMs / 1000,
 			'connect_timeout' => $connectMs / 1000,
 			'http_errors' => false,
 			'allow_redirects' => false,
-		]);
+			'proxy' => ['no' => ['*']],
+		]));
 
 		$response = $client->post($config->apiUrl . '/batch', [
 			'headers' => [

@@ -112,6 +112,46 @@ final class Tokens
 	}
 
 	/**
+	 * Subscription token for the typing channel paired with $channel (same member, same lifetime), or
+	 * null when typing is off.  Presence stays off on that namespace.
+	 *
+	 * @param array<string, mixed> $claims the main channel's claims
+	 * @return array{channel: string, token: string}|null
+	 */
+	private static function typingToken(string $channel, array $claims, Config $config): ?array
+	{
+		$typingChannel = $config->typing ? $config->typingChannel($channel) : '';
+		if ($typingChannel === '')
+		{
+			return null;
+		}
+		$claims['channel'] = $typingChannel;
+		unset($claims['override']);
+
+		return [
+			'channel' => $typingChannel,
+			'token' => Jwt::hs256($claims, $config->secret),
+		];
+	}
+
+	/**
+	 * Members who hide their online status, and every member while presence is off, are left out of
+	 * the channel's presence by Centrifugo itself (subscription token `override.presence`), so no
+	 * subscriber can read them from the raw presence list either.  Typing and every event still work.
+	 *
+	 * @return array<string, mixed>
+	 */
+	private static function presenceOverride(User $user, Config $config): array
+	{
+		if ($config->presence && $user->visible)
+		{
+			return [];
+		}
+
+		return ['override' => ['presence' => ['value' => false]]];
+	}
+
+	/**
 	 * Subscription token for the thread channel, only when the current visitor (a member) can view the
 	 * thread.  Thread::canView() reads \XF::visitor(), so this is always issued for the visitor.
 	 */
@@ -138,6 +178,7 @@ final class Tokens
 			'iat' => $now,
 			'exp' => $exp,
 		];
+		$claims += self::presenceOverride($user, $config);
 		if ($config->audience !== '')
 		{
 			$claims['aud'] = $config->audience;
@@ -147,6 +188,7 @@ final class Tokens
 			'channel' => $channel,
 			'token' => Jwt::hs256($claims, $config->secret),
 			'exp' => $exp,
+			'typing' => self::typingToken($channel, $claims, $config),
 		];
 	}
 
@@ -210,6 +252,7 @@ final class Tokens
 			'iat' => $now,
 			'exp' => $exp,
 		];
+		$claims += self::presenceOverride($user, $config);
 		if ($config->audience !== '')
 		{
 			$claims['aud'] = $config->audience;
@@ -219,6 +262,7 @@ final class Tokens
 			'channel' => $channel,
 			'token' => Jwt::hs256($claims, $config->secret),
 			'exp' => $exp,
+			'typing' => self::typingToken($channel, $claims, $config),
 		];
 	}
 }

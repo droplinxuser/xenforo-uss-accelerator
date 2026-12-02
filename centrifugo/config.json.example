@@ -22,6 +22,15 @@
         "name": "xf",
         "presence": true,
         "allow_presence_for_subscriber": true,
+        "allow_publish_for_subscriber": false,
+        "publication_data_format": "json_object",
+        "join_leave": false,
+        "force_push_join_leave": false
+      },
+      {
+        "name": "xf_typing",
+        "presence": false,
+        "allow_presence_for_subscriber": false,
         "allow_publish_for_subscriber": true,
         "publication_data_format": "json_object",
         "join_leave": false,

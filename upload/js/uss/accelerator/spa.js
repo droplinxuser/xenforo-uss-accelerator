@@ -33,19 +33,218 @@
  *                       for the first (cold) page load with cold: true
  * XF.UssAcc.Spa.onPage(target, type, fn) adds a listener for the current page only: it still gets
  * the next uss-acc:cleanup and is removed right after it.
+ * XF.UssAcc.Spa.replaceUrl(url) changes the address bar of the page on screen (realtime URL follow)
+ * and keeps the SPA's own idea of the current URL, scroll position and anchor in step.
+ * XF.UssAcc.Spa.setCurrentUrl(url) is called after the page pushes its own XF.History entry (the
+ * Messenger's messenger/<id>/).  XF.UssAcc.Spa.go(url) navigates as a click would.
+ * XF.UssAcc.destroyEditors(root) and XF.UssAcc.releaseRemoved(nodes) are shared with the Messenger.
  */
 ((window, document) =>
 {
 	'use strict'
 
-	if (!window.XF || typeof XF.on !== 'function' || typeof XF.setupHtmlInsert !== 'function'
-		|| !XF.History || !window.fetch || !window.AbortController || !window.DOMParser
-		|| !window.URL || !window.Map || !window.history || typeof window.history.pushState !== 'function')
+	if (!window.XF || !XF.History)
 	{
 		return
 	}
 
 	XF.UssAcc = XF.UssAcc || {}
+
+	// ################################ shared teardown helpers ################################
+
+	const selfAndDescendants = (node, selector) =>
+	{
+		if (!node || node.nodeType !== 1)
+		{
+			return []
+		}
+
+		const found = Array.from(node.querySelectorAll(selector))
+		if (node.matches(selector))
+		{
+			found.unshift(node)
+		}
+
+		return found
+	}
+
+	/** An element's XF handler without XF.Element.getHandler(), which initialises missing ones. */
+	const handlerOf = (el, id) =>
+	{
+		const handlers = XF.DataStore.get(el, 'xf-element-handlers')
+		return handlers ? handlers[id] || null : null
+	}
+
+	/**
+	 * Disarms the XF handlers of a page being removed that stay reachable after it is gone:
+	 * - XF.Draft autosaves on an interval that is never cleared (action.js:656): its target becomes
+	 *   a stub form that refuses saves and save completions, so it neither posts the old content nor
+	 *   keeps the old form (and through it the old page) alive;
+	 * - XF.MultiQuote binds a delegated click on document per instance (message.js:627): a removed
+	 *   instance would still toggle each "+ Quote" click, cancelling the live instance's toggle;
+	 * - XF.SelectToQuote listens to selectionchange on document (message.js:852).
+	 */
+	const retireHandlers = roots =>
+	{
+		roots.forEach(root =>
+		{
+			selfAndDescendants(root, '[data-xf-init~="draft"]').forEach(form =>
+			{
+				const draft = handlerOf(form, 'draft')
+				if (draft && draft.target === form)
+				{
+					const stub = document.createElement('form')
+					stub.addEventListener('draft:beforesave', e => e.preventDefault())
+					stub.addEventListener('draft:complete', e => e.preventDefault())
+					draft.target = stub
+				}
+			})
+
+			selfAndDescendants(root, '[data-xf-init~="multi-quote"]').forEach(el =>
+			{
+				const handler = handlerOf(el, 'multi-quote')
+				if (handler)
+				{
+					handler.addToMultiQuote = () => {}
+					handler.removeFromMultiQuote = () => {}
+				}
+			})
+
+			selfAndDescendants(root, '[data-xf-init~="select-to-quote"]').forEach(el =>
+			{
+				const handler = handlerOf(el, 'select-to-quote')
+				if (handler)
+				{
+					handler.trigger = () => {}
+				}
+			})
+		})
+	}
+
+	/**
+	 * XF.Editor (Froala) binds about twenty window / document listeners per instance (events.$on)
+	 * and removes them only in destroy() (XF's own reInit() calls it too): every editor in `root`
+	 * that is going away is destroyed, or it leaks them and keeps its page alive.
+	 */
+	const destroyEditors = root =>
+	{
+		selfAndDescendants(root, '[data-xf-init~="editor"]').forEach(el =>
+		{
+			try
+			{
+				const handler = handlerOf(el, 'editor')
+				const ed = handler ? handler.ed : null
+				if (!ed || typeof ed.destroy !== 'function' || ed.destrying)
+				{
+					return
+				}
+				const active = document.activeElement
+				if (active && ed.$box && ed.$box[0] && ed.$box[0].contains(active))
+				{
+					// the editor's blur handlers run first (XF's selection watcher stops tracking)
+					active.blur()
+				}
+				ed.destroy()
+			}
+			catch (e)
+			{
+				// a half-initialised editor: nothing to release
+			}
+		})
+	}
+
+	/**
+	 * For nodes already removed from the document (and never reused): disarms their handlers, drops
+	 * XF.eventHandlers entries (core.js:405-444 keeps a strong reference to every element) and
+	 * tooltip triggers inside them, then, when the browser is idle, detaches every descendant from
+	 * its parent, so a handler that is still referenced elsewhere keeps only its own empty element
+	 * instead of the whole old page.
+	 */
+	const releaseRemoved = nodes =>
+	{
+		const roots = Array.from(nodes || []).filter(node => node && node.nodeType === 1 && !node.isConnected)
+		if (!roots.length)
+		{
+			return
+		}
+
+		retireHandlers(roots)
+
+		const isRemoved = element => element instanceof Element && !element.isConnected
+			&& roots.some(root => root === element || root.contains(element))
+
+		const all = XF.eventHandlers
+		if (all)
+		{
+			Object.keys(all).forEach(namespace =>
+			{
+				const events = all[namespace]
+				Object.keys(events).forEach(eventName =>
+				{
+					const list = events[eventName]
+					if (Array.isArray(list))
+					{
+						events[eventName] = list.filter(entry => !(entry && isRemoved(entry.element)))
+					}
+				})
+			})
+		}
+
+		const triggers = XF.TooltipTrigger ? XF.TooltipTrigger.cache : null
+		if (triggers)
+		{
+			Object.keys(triggers).forEach(id =>
+			{
+				const trigger = triggers[id]
+				if (trigger && trigger.target && isRemoved(trigger.target))
+				{
+					try
+					{
+						if (trigger.tooltip && typeof trigger.tooltip.destroy === 'function')
+						{
+							trigger.tooltip.destroy()
+						}
+					}
+					catch (e)
+					{
+						// ignore
+					}
+					delete triggers[id]
+				}
+			})
+		}
+
+		const cut = () =>
+		{
+			roots.forEach(root =>
+			{
+				if (root.isConnected)
+				{
+					return // put back by someone: not ours to empty
+				}
+
+				const descendants = root.querySelectorAll('*')
+				for (let i = descendants.length - 1; i >= 0; i--)
+				{
+					descendants[i].replaceChildren()
+				}
+				root.replaceChildren()
+			})
+		}
+
+		if (typeof window.requestIdleCallback === 'function')
+		{
+			window.requestIdleCallback(cut, { timeout: 3000 })
+		}
+		else
+		{
+			setTimeout(cut, 300)
+		}
+	}
+
+	XF.UssAcc.destroyEditors = XF.UssAcc.destroyEditors || destroyEditors
+	XF.UssAcc.releaseRemoved = XF.UssAcc.releaseRemoved || releaseRemoved
+
 	if (XF.UssAcc.Spa)
 	{
 		return
@@ -132,6 +331,7 @@
 		let pageSeq = 0
 		let activeRequest = null
 		let currentUrl = ''
+		let pageUrls = new Set() // the other URLs the page on screen took in place (setCurrentUrl)
 		let currentSection = ''
 		let originalRedirect = null
 		let pageChangeFn // undefined: not compiled yet, null: none
@@ -143,6 +343,7 @@
 		let touchTimer = null
 		let anchorTimer = null
 		let activeTransition = null
+		let stopProgress = null
 		let pageListeners = []
 		const cache = new Map()
 		const warms = new Map()
@@ -180,22 +381,6 @@
 			(match, lead, tail) => (tail === '&' ? lead : '')
 		)
 
-		const selfAndDescendants = (node, selector) =>
-		{
-			if (!node || node.nodeType !== 1)
-			{
-				return []
-			}
-
-			const found = Array.from(node.querySelectorAll(selector))
-			if (node.matches(selector))
-			{
-				found.unshift(node)
-			}
-
-			return found
-		}
-
 		/** querySelector that answers null for an invalid (admin-written) selector. */
 		const safeQuery = (root, selector) =>
 		{
@@ -221,9 +406,10 @@
 
 		const isThemeFrame = json => !!(json && json.uss && json.uss.mode === 'theme')
 
+		/** ussAccSpaExclude, plus the built-in ALWAYS_EXCLUDED prefixes (excludePrefixes holds both). */
 		const parseExcludes = text =>
 		{
-			excludePrefixes = []
+			excludePrefixes = ALWAYS_EXCLUDED.slice()
 			excludeRegexes = []
 
 			String(text || '').split(/\r?\n/).forEach(line =>
@@ -278,8 +464,7 @@
 
 		const isExcluded = (route, url) =>
 		{
-			const prefixes = ALWAYS_EXCLUDED.concat(excludePrefixes)
-			for (const prefix of prefixes)
+			for (const prefix of excludePrefixes)
 			{
 				if (prefix && route.indexOf(prefix) === 0)
 				{
@@ -390,8 +575,7 @@
 		{
 			try
 			{
-				const handlers = XF.DataStore ? XF.DataStore.get(form, 'xf-element-handlers') : null
-				const draft = handlers && handlers.draft
+				const draft = handlerOf(form, 'draft')
 				if (!draft || typeof draft.getSaveData !== 'function' || typeof draft.lastActionContent !== 'string')
 				{
 					return null
@@ -475,7 +659,7 @@
 		const saveDrafts = () =>
 		{
 			const scope = pageBody() || document.body
-			if (!scope || !XF.DataStore)
+			if (!scope)
 			{
 				return
 			}
@@ -484,8 +668,7 @@
 			{
 				try
 				{
-					const handlers = XF.DataStore.get(form, 'xf-element-handlers')
-					const draft = handlers && handlers.draft
+					const draft = handlerOf(form, 'draft')
 					if (draft && typeof draft.triggerSave === 'function')
 					{
 						draft.triggerSave()
@@ -618,11 +801,18 @@
 			warms.clear()
 		}
 
+		// the add-on's own POSTs that change no page: the realtime token refresh and the live alert
+		// render; the live post / direct-message renders change a page only when the server answers
+		// mark_read (it marked the thread or conversation read)
+		const READ_ONLY_POST = /uss-acc\/(?:realtime-token|live\/alert)(?:[/?&]|$)/
+		const LIVE_RENDER_POST = /uss-acc\/live\/(?:post|dm-message)(?:[/?&]|$)/
+
 		/**
 		 * A successful XF.ajax POST (quick reply, conversation reply, edit, reaction, draft save...)
 		 * can change any page: frames fetched before it must not be shown again by back / forward or
-		 * a quick re-click.  XF.ajax fires 'ajax:before-success' with the Request (core.js:1834).
-		 * The add-on's own realtime token refresh changes no page.
+		 * a quick re-click.  XF.ajax fires 'ajax:before-success' with the Request (core.js:1834), also
+		 * for a non-2xx JSON reply (a failed validation), which changed nothing.  A live post or direct-
+		 * message fetch only changes a page when the server says it marked something read (mark_read).
 		 */
 		const onAjaxSuccess = e =>
 		{
@@ -632,7 +822,14 @@
 			{
 				return
 			}
-			if (typeof request.url === 'string' && request.url.indexOf('uss-acc/realtime-token') !== -1)
+			// a failed validation: XF answers it with status "error", mostly as HTTP 200
+			if ((e.response && !e.response.ok) || (e.data && e.data.status === 'error'))
+			{
+				return
+			}
+
+			const url = typeof request.url === 'string' ? request.url : ''
+			if (READ_ONLY_POST.test(url) || (LIVE_RENDER_POST.test(url) && !(e.data && e.data.mark_read)))
 			{
 				return
 			}
@@ -660,6 +857,16 @@
 			const href = parsed.href
 			if (stripHash(href) === stripHash(window.location.href) && href.indexOf('#') !== -1)
 			{
+				// assigning a URL that differs only in its hash would not load anything: reload at the
+				// new hash, without the saved position (restoreOnLoad) that would override it
+				try
+				{
+					window.history.replaceState(null, '', href)
+				}
+				catch (e)
+				{
+					// ignore
+				}
 				window.location.reload()
 			}
 			else if (mode === 'pop' || mode === 'replace')
@@ -1083,8 +1290,10 @@
 				return Promise.resolve(false)
 			}
 
+			// the planned full load waits for the next link: back / forward stay SPA, so the entry's saved
+			// scroll position is restored exactly (a full load of a popped entry starts without it)
 			const reloadAfter = Number(config.reloadAfter || 0)
-			if (reloadAfter > 0 && navCount >= reloadAfter)
+			if (reloadAfter > 0 && navCount >= reloadAfter && mode !== 'pop')
 			{
 				fail(href)
 				return Promise.resolve(false)
@@ -1130,13 +1339,34 @@
 			activeRequest = abortController
 			const token = ++seq
 
-			// DESIGN.md B3 item 10: progress only when the navigation takes a while; one show / hide pair
+			// DESIGN.md B3 item 10: progress only when the navigation takes a while; one show / hide
+			// pair, ended at once when a newer navigation or a back / forward supersedes this one (a
+			// superseded navigation may settle only after its CSS loads, which would keep XF's
+			// counted indicator on over the newer page)
+			if (stopProgress)
+			{
+				stopProgress()
+			}
 			let progressShown = false
 			const progressTimer = setTimeout(() =>
 			{
 				progressShown = true
 				XF.trigger(document, 'xf:action-start')
 			}, PROGRESS_DELAY)
+			const endProgress = () =>
+			{
+				clearTimeout(progressTimer)
+				if (progressShown)
+				{
+					progressShown = false
+					XF.trigger(document, 'xf:action-stop')
+				}
+				if (stopProgress === endProgress)
+				{
+					stopProgress = null
+				}
+			}
+			stopProgress = endProgress
 			document.documentElement.setAttribute('aria-busy', 'true')
 
 			return navigate(href, mode, abortController, token, options)
@@ -1169,11 +1399,7 @@
 				})
 				.finally(() =>
 				{
-					clearTimeout(progressTimer)
-					if (progressShown)
-					{
-						XF.trigger(document, 'xf:action-stop')
-					}
+					endProgress()
 					if (token === seq)
 					{
 						document.documentElement.removeAttribute('aria-busy')
@@ -1183,6 +1409,27 @@
 						activeRequest = null
 					}
 				})
+		}
+
+		/**
+		 * Back / forward to an entry of the page on screen while a navigation is still loading: that
+		 * navigation is dropped (it would otherwise swap in and push its entry over the forward one).
+		 */
+		const cancelPending = () =>
+		{
+			if (!activeRequest)
+			{
+				return
+			}
+
+			activeRequest.abort()
+			activeRequest = null
+			seq++
+			if (stopProgress)
+			{
+				stopProgress()
+			}
+			document.documentElement.removeAttribute('aria-busy')
 		}
 
 		// ################################ rendering ################################
@@ -1284,7 +1531,7 @@
 		const watchHeadStyles = () =>
 		{
 			const head = document.head
-			if (!head || !window.MutationObserver)
+			if (!head)
 			{
 				return () => {}
 			}
@@ -1733,7 +1980,7 @@
 			{
 				selfAndDescendants(node, '[data-xf-click~="menu"]').forEach(trigger =>
 				{
-					const handlers = XF.DataStore ? XF.DataStore.get(trigger, 'xf-click-handlers') : null
+					const handlers = XF.DataStore.get(trigger, 'xf-click-handlers')
 					const menu = handlers && handlers.menu ? handlers.menu.menu : null
 					if (menu && menu.parentNode === document.body)
 					{
@@ -1753,10 +2000,7 @@
 			{
 				XF.hideOverlays()
 				XF.hideTooltips()
-				if (XF.MenuWatcher && typeof XF.MenuWatcher.closeAll === 'function')
-				{
-					XF.MenuWatcher.closeAll()
-				}
+				XF.MenuWatcher.closeAll()
 			}
 			catch (e)
 			{
@@ -1791,119 +2035,12 @@
 				}
 			})
 
-			oldNodes.forEach(node =>
-			{
-				// XF.Draft autosaves on a timer that is never cleared (action.js:656); a detached
-				// form must not save a draft of content that was just posted or left
-				selfAndDescendants(node, 'form[data-xf-init*="draft"]').forEach(form =>
-				{
-					form.addEventListener('draft:beforesave', e => e.preventDefault())
-				})
-
-				// XF.MultiQuote binds a delegated click on document for every instance (message.js:627)
-				// that is never removed: a removed page's instance would still toggle each "+ Quote"
-				// click, cancelling the live instance's toggle on every odd navigation.  Its add / remove
-				// are made no-ops (its flash message is the same text at the same place as the live
-				// one's); the live instance keeps the shared LocalStorage and the buttons.
-				selfAndDescendants(node, '[data-xf-init~="multi-quote"]').forEach(el =>
-				{
-					const handlers = XF.DataStore.get(el, 'xf-element-handlers')
-					const handler = handlers && handlers['multi-quote']
-					if (handler)
-					{
-						handler.addToMultiQuote = () => {}
-						handler.removeFromMultiQuote = () => {}
-					}
-				})
-
-				// XF.Editor (Froala) binds about twenty window / document listeners per instance
-				// (events.$on) and removes them only in destroy() (XF's own reInit() calls it too):
-				// without this every visit to a page with an editor (quick reply, direct message,
-				// Messenger composer) leaks them and keeps the old editor and its page alive.  Drafts
-				// are blocked above; uss-acc:cleanup listeners (the Messenger) have saved theirs.
-				selfAndDescendants(node, '[data-xf-init~="editor"]').forEach(el =>
-				{
-					try
-					{
-						const handler = XF.Element.getHandler(el, 'editor')
-						const ed = handler ? handler.ed : null
-						if (!ed || typeof ed.destroy !== 'function' || ed.destrying)
-						{
-							return
-						}
-						const active = document.activeElement
-						if (active && ed.$box && ed.$box[0] && ed.$box[0].contains(active))
-						{
-							// the editor's blur handlers run first (XF's selection watcher stops tracking)
-							active.blur()
-						}
-						ed.destroy()
-					}
-					catch (e)
-					{
-						// a half-initialised editor: nothing to release
-					}
-				})
-			})
+			// drafts are disarmed before the editors go (the uss-acc:cleanup listeners, the Messenger,
+			// have saved theirs): a detached form must not save content that was just posted or left
+			retireHandlers(oldNodes)
+			oldNodes.forEach(destroyEditors)
 
 			return collectOrphanMenus(oldNodes)
-		}
-
-		/**
-		 * Drops XF.eventHandlers entries (core.js:405-444 keeps a strong reference to every element)
-		 * and tooltip triggers whose element was inside the removed nodes, so they can be collected.
-		 */
-		const releaseRemoved = removed =>
-		{
-			const roots = removed.filter(node => node && node.nodeType === 1)
-			if (!roots.length)
-			{
-				return
-			}
-
-			const isRemoved = element => element instanceof Element && !element.isConnected
-				&& roots.some(root => root === element || root.contains(element))
-
-			const all = XF.eventHandlers
-			if (all)
-			{
-				Object.keys(all).forEach(namespace =>
-				{
-					const events = all[namespace]
-					Object.keys(events).forEach(eventName =>
-					{
-						const list = events[eventName]
-						if (Array.isArray(list))
-						{
-							events[eventName] = list.filter(entry => !(entry && isRemoved(entry.element)))
-						}
-					})
-				})
-			}
-
-			const triggers = XF.TooltipTrigger ? XF.TooltipTrigger.cache : null
-			if (triggers)
-			{
-				Object.keys(triggers).forEach(id =>
-				{
-					const trigger = triggers[id]
-					if (trigger && trigger.target && isRemoved(trigger.target))
-					{
-						try
-						{
-							if (trigger.tooltip && typeof trigger.tooltip.destroy === 'function')
-							{
-								trigger.tooltip.destroy()
-							}
-						}
-						catch (e)
-						{
-							// ignore
-						}
-						delete triggers[id]
-					}
-				})
-			}
 		}
 
 		const refreshTokens = nodes =>
@@ -2110,7 +2247,7 @@
 			removed.push(row)
 			XF.activate(fresh)
 
-			if (newSelect && XF.Element && typeof XF.Element.getHandler === 'function')
+			if (newSelect)
 			{
 				const handler = XF.Element.getHandler(form, 'quick-search')
 				if (handler && typeof handler.updateSelectWidth === 'function')
@@ -2209,7 +2346,7 @@
 
 		const findMessage = id =>
 		{
-			if (!id || !window.CSS || typeof CSS.escape !== 'function')
+			if (!id)
 			{
 				return null
 			}
@@ -2332,6 +2469,86 @@
 			}
 		}
 
+		/**
+		 * The page on screen gets another address (realtime.js follows the newest live post): the
+		 * entry keeps its SPA state with this page's current position and anchor, XF.History learns
+		 * the URL (its popstate check compares against it) and currentUrl follows, so scroll saving,
+		 * same-page post jumps and back / forward keep treating the entry as this page's.  Same
+		 * origin only; returns false when nothing was changed.
+		 */
+		const replaceUrl = url =>
+		{
+			const target = toUrl(url)
+			if (!target || target.origin !== window.location.origin)
+			{
+				return false
+			}
+
+			try
+			{
+				const state = enabled
+					? XF.extendObject(currentState(), { ussSpa: 1, scrollY: window.scrollY, anchor: computeAnchor() })
+					: window.history.state
+				XF.History.replace(state, '', target.href)
+			}
+			catch (e)
+			{
+				return false
+			}
+
+			if (enabled)
+			{
+				currentUrl = stripHash(target.href)
+			}
+			return true
+		}
+
+		/**
+		 * The page on screen pushed its own XF.History entry for another URL (messenger/<id>/): the
+		 * SPA takes that as this page's URL, so a link back to the old one is a navigation and not a
+		 * same-URL refresh, and back / forward between the two stays a same-page change.  Call it
+		 * after the push; same origin only, returns false when nothing was changed.
+		 */
+		const setCurrentUrl = url =>
+		{
+			const target = toUrl(url)
+			if (!enabled || !target || target.origin !== window.location.origin)
+			{
+				return false
+			}
+
+			pageUrls.add(currentUrl)
+			currentUrl = stripHash(target.href)
+			pageUrls.add(currentUrl)
+			return true
+		}
+
+		/** Jumps without animating, also under a style's `scroll-behavior: smooth`. */
+		const scrollToY = y =>
+		{
+			try
+			{
+				window.scrollTo({ top: y, left: 0, behavior: 'instant' })
+			}
+			catch (e)
+			{
+				window.scrollTo(0, y)
+			}
+		}
+
+		/** scrollIntoView() without animating, also under a style's `scroll-behavior: smooth`. */
+		const jumpToElement = el =>
+		{
+			try
+			{
+				el.scrollIntoView({ block: 'start', behavior: 'instant' })
+			}
+			catch (e)
+			{
+				el.scrollIntoView()
+			}
+		}
+
 		/** Back / forward: restore the message anchor, else the scroll position; then the clicked row. */
 		const restoreScroll = options =>
 		{
@@ -2339,11 +2556,11 @@
 			const message = anchor ? findMessage(anchor.id) : null
 			if (message)
 			{
-				window.scrollTo(0, window.scrollY + message.getBoundingClientRect().top - Number(anchor.dy || 0))
+				scrollToY(window.scrollY + message.getBoundingClientRect().top - Number(anchor.dy || 0))
 			}
 			else
 			{
-				window.scrollTo(0, Number(options.scrollY || 0))
+				scrollToY(Number(options.scrollY || 0))
 			}
 
 			if (typeof options.lastRow === 'string' && /^js-[A-Za-z]+ListItem-\d+$/.test(options.lastRow))
@@ -2387,35 +2604,60 @@
 		 * A document restored from the back / forward cache may belong to a visitor who has since
 		 * logged out or in (XF pages are "private, no-cache", not no-store, so Chromium keeps them):
 		 * nothing kept in memory may be shown again, and the page itself is reloaded when the
-		 * server's visitor for it differs from XF.config.userId.
+		 * server's visitor differs from XF.config.userId.  Asked through XF's own keep-alive
+		 * (LoginPlugin::actionKeepAlive(): user_id and a fresh CSRF token, no page render, so
+		 * nothing is marked read or counted as a view), sent the way XF.KeepAlive sends it.
 		 */
 		const checkRestoredVisitor = async () =>
 		{
-			let target = toUrl(stripHash(window.location.href))
-			if (!target || !canHandle(target))
+			const keepAlive = XF.config.url && XF.config.url.keepAlive
+			if (!keepAlive)
 			{
-				target = toUrl(window.location.origin + basePath)
-				if (!target || !canHandle(target))
-				{
-					return
-				}
+				return
 			}
 
+			let data = null
 			try
 			{
-				const result = await request(stripHash(target.href), new AbortController())
-				const uss = result && result.json && result.json.uss
-				if (uss && !uss.forceFull && uss.userId !== undefined
-					&& Number(uss.userId || 0) !== Number(XF.config.userId || 0))
+				const response = await fetch(XF.canonicalizeUrl(keepAlive), {
+					method: 'POST',
+					credentials: 'same-origin',
+					headers: {
+						Accept: 'application/json',
+						'Content-Type': 'application/json',
+						'X-Requested-With': 'XMLHttpRequest',
+					},
+					body: JSON.stringify({ _xfResponseType: 'json', _xfToken: XF.config.csrf }),
+					cache: 'no-store',
+				})
+				if ((response.headers.get('Content-Type') || '').indexOf('application/json') === -1)
 				{
-					clearCache()
-					window.location.reload()
+					return // a proxy or maintenance page: the next navigation checks again (isRenderable)
 				}
+				data = await response.json()
 			}
 			catch (err)
 			{
-				// offline or aborted: the next navigation checks the visitor again (isRenderable)
+				return // offline: the next navigation checks the visitor again (isRenderable)
 			}
+
+			if (data && data.status === 'ok' && data.user_id !== undefined
+				&& Number(data.user_id || 0) === Number(XF.config.userId || 0))
+			{
+				if (typeof data.csrf === 'string' && data.csrf)
+				{
+					XF.config.csrf = data.csrf
+					document.querySelectorAll('input[name="_xfToken"]').forEach(input =>
+					{
+						input.value = data.csrf
+					})
+				}
+				return
+			}
+
+			// another visitor, or an error reply (a CSRF failure after a login change elsewhere)
+			clearCache()
+			window.location.reload()
 		}
 
 		const onPageShow = e =>
@@ -2549,7 +2791,7 @@
 		{
 			if (target.isConnected)
 			{
-				target.scrollIntoView()
+				jumpToElement(target)
 			}
 		})
 
@@ -2619,7 +2861,36 @@
 			}
 		}
 
-		const afterSwap = (json, url, mode, options, fromCache, newNodes, previousCounter, previousUrl) =>
+		/**
+		 * Puts the new page at its position in the same task as the swap, so the browser never paints
+		 * it at the old page's offset: the saved position on back / forward, else the #hash target,
+		 * else the top.  Returns {target, y} for afterSwap().
+		 */
+		const placeScroll = (url, mode, options) =>
+		{
+			let target = null
+			if (mode === 'pop')
+			{
+				restoreScroll(options)
+			}
+			else
+			{
+				const parsed = toUrl(url)
+				target = parsed && parsed.hash ? findAnchor(parsed.hash) : null
+				if (target)
+				{
+					jumpToElement(target)
+				}
+				else
+				{
+					scrollToY(0)
+				}
+			}
+
+			return { target, y: window.scrollY }
+		}
+
+		const afterSwap = (json, url, mode, options, fromCache, newNodes, previousCounter, previousUrl, placed) =>
 		{
 			const visitorCounts = XF.config.visitorCounts || {}
 
@@ -2627,12 +2898,12 @@
 			{
 				XF.updateVisitorCounts(json.visitor, true)
 			}
-			else if (previousCounter && visitorCounts.title_count && typeof XF.pageTitleCounterUpdate === 'function')
+			else if (previousCounter && visitorCounts.title_count)
 			{
 				XF.pageTitleCounterUpdate(previousCounter)
 			}
 
-			if (json.job && !fromCache && XF.JobRunner)
+			if (json.job && !fromCache)
 			{
 				const job = json.job
 				if (job.manual)
@@ -2654,45 +2925,53 @@
 			// document.querySelectorAll: scope that walk to the new nodes, or every link outside the
 			// frame would get one more click handler per navigation
 			const has = selector => newNodes.some(node => selfAndDescendants(node, selector).length > 0)
-			if (XF.LinkWatcher)
+			if (has('a[data-proxy-href]'))
 			{
-				if (has('a[data-proxy-href]'))
-				{
-					withScopedDocumentQuery(newNodes, XF.LinkWatcher.initLinkProxy)
-				}
-				if (has('a[target=_blank]'))
-				{
-					withScopedDocumentQuery(newNodes, XF.LinkWatcher.initExternalWatcher)
-				}
+				withScopedDocumentQuery(newNodes, XF.LinkWatcher.initLinkProxy)
+			}
+			if (has('a[target=_blank]'))
+			{
+				withScopedDocumentQuery(newNodes, XF.LinkWatcher.initExternalWatcher)
 			}
 
 			XF.layoutChange()
 
-			let anchor = null
-			const parsed = toUrl(url)
+			// activation may have changed the layout above the position placed at the swap: place it
+			// again unless the visitor scrolled meanwhile (page scripts can delay activation)
+			const untouched = Math.abs(window.scrollY - placed.y) < 2
+			let anchor = placed.target && placed.target.isConnected ? placed.target : null
+			if (!anchor && mode !== 'pop' && untouched)
+			{
+				// a #hash target that the page's own scripts created
+				const parsed = toUrl(url)
+				anchor = parsed && parsed.hash ? findAnchor(parsed.hash) : null
+			}
 			if (mode === 'pop')
 			{
-				restoreScroll(options)
+				if (untouched)
+				{
+					restoreScroll(options)
+				}
 				// the page may still grow (editor, lazy handlers): a target near the end was clamped
 				rescrollAfterLayout(() => restoreScroll(options))
 			}
-			else
+			else if (anchor)
 			{
-				anchor = parsed && parsed.hash ? findAnchor(parsed.hash) : null
-				if (anchor)
+				if (untouched)
 				{
-					anchor.scrollIntoView()
-					rescrollToHash(anchor)
+					jumpToElement(anchor)
 				}
-				else
-				{
-					window.scrollTo(0, 0)
-				}
+				rescrollToHash(anchor)
+			}
 
-				// move focus to the new page heading for keyboard and screen reader users
+			// move focus to the new page heading for keyboard and screen reader users (on back /
+			// forward only when focus was lost with the old page)
+			const active = document.activeElement
+			if (!anchor && (mode !== 'pop' || !active || active === document.body || !active.isConnected))
+			{
 				const heading = document.querySelector('.p-body-header .p-title-value')
 					|| (pageBody() ? pageBody().querySelector('h1') : null)
-				if (heading && !anchor)
+				if (heading)
 				{
 					if (!heading.hasAttribute('tabindex'))
 					{
@@ -2941,6 +3220,8 @@
 
 						updateHistory(url, mode)
 						currentUrl = stripHash(url)
+						pageUrls = new Set()
+						const placed = placeScroll(url, mode, options)
 
 						// inserted scripts run in a later task, so the patch below is active by then
 						const scripts = insertExternalScripts(newNodes, external.scripts)
@@ -2970,7 +3251,7 @@
 									})
 
 									fire('uss-acc:loaded', { url: window.location.href, nodes: newNodes.slice() })
-									afterSwap(json, url, mode, options, fromCache, newNodes, previousCounter, previousUrl)
+									afterSwap(json, url, mode, options, fromCache, newNodes, previousCounter, previousUrl, placed)
 								}
 
 								finish(null)
@@ -3072,7 +3353,7 @@
 			try
 			{
 				XF.History.replace(
-					XF.extendObject({}, window.history.state || {}, { ussSpa: 1, ussJump: 1, scrollY: window.scrollY }),
+					XF.extendObject(currentState(), { ussSpa: 1, scrollY: window.scrollY, anchor: computeAnchor() }),
 					'',
 					window.location.href
 				)
@@ -3239,8 +3520,20 @@
 				return
 			}
 
-			const action = toUrl((submitter && submitter.hasAttribute('formaction')) ? submitter.formAction : form.action)
-			if (!action || !canHandle(action))
+			// the attributes, not form.action: a control named "action" shadows that property; an
+			// empty or missing action submits to the document's own URL
+			const actionAttr = (((submitter && submitter.hasAttribute('formaction'))
+				? submitter.getAttribute('formaction') : form.getAttribute('action')) || '').trim()
+			let action = null
+			try
+			{
+				action = new URL(actionAttr || window.location.href, document.baseURI)
+			}
+			catch (error)
+			{
+				return
+			}
+			if (!canHandle(action))
 			{
 				return
 			}
@@ -3253,10 +3546,11 @@
 			catch (error)
 			{
 				data = new FormData(form)
-				if (submitter && submitter.name)
-				{
-					data.append(submitter.name, submitter.value || '')
-				}
+			}
+			// browsers without FormData's submitter argument ignore it without throwing
+			if (submitter && submitter.name && submitter.type !== 'image' && !data.has(submitter.name))
+			{
+				data.append(submitter.name, submitter.value || '')
 			}
 
 			const params = new URLSearchParams()
@@ -3278,25 +3572,38 @@
 
 		const onPopState = state =>
 		{
-			if (!enabled || !state || !state.ussSpa)
+			if (!enabled)
 			{
 				return false
 			}
 
 			const href = window.location.href
-			if (stripHash(href) === currentUrl)
+			const isOwn = !!(state && state.ussSpa)
+			if (stripHash(href) === currentUrl || pageUrls.has(stripHash(href)))
 			{
-				// same document: only the hash changed (back / forward over a same-page post jump)
+				currentUrl = stripHash(href) // an in-place entry (Messenger chat) of this same page
+				// same document, only the hash changed: back / forward over a same-page post jump or
+				// a native #hash link (whose entry has no state).  scrollRestoration is "manual", so
+				// the browser restores nothing: the #target, else the entry's saved position.
+				cancelPending()
 				const anchor = window.location.hash ? findAnchor(window.location.hash) : null
 				if (anchor)
 				{
 					anchor.scrollIntoView()
 				}
-				else if (state.ussJump && typeof state.scrollY === 'number')
+				else if (isOwn && (typeof state.scrollY === 'number' || state.anchor))
 				{
-					window.scrollTo(0, state.scrollY)
+					restoreScroll({
+						scrollY: state.scrollY || 0,
+						anchor: (state.anchor && typeof state.anchor === 'object') ? state.anchor : null,
+					})
 				}
-				return true
+				return isOwn
+			}
+
+			if (!isOwn)
+			{
+				return false
 			}
 
 			// back / forward cannot be refused like a click on a dirty page (the URL has already
@@ -3330,8 +3637,7 @@
 			{
 				try
 				{
-					const blocking = XF.JobRunner && typeof XF.JobRunner.isBlockingJobRunning === 'function'
-						&& XF.JobRunner.isBlockingJobRunning()
+					const blocking = XF.JobRunner.isBlockingJobRunning()
 					const reloadAfter = Number(config.reloadAfter || 0)
 
 					if (enabled && typeof url === 'string' && !blocking && !XF.isRedirecting
@@ -3454,11 +3760,25 @@
 
 		return {
 			init,
-			go: (url, options) => go(String(url), options),
-			canHandle: url => canHandle(toUrl(url)),
-			isEnabled: () => enabled,
 			onPage,
-			clearCache,
+			replaceUrl,
+			setCurrentUrl,
+			// public (test harnesses, other add-ons): the same gate as a link click or XF.redirect, so an
+			// excluded route, a token URL or another origin is a normal page load, never an SPA fetch
+			go: (url, options) =>
+			{
+				const target = toUrl(XF.canonicalizeUrl(String(url)))
+				if (!target || !canHandle(target) || isHashOnlyChange(target))
+				{
+					if (target)
+					{
+						fullLoad(target.href, 'push')
+					}
+					return Promise.resolve(false)
+				}
+				return go(target.href, XF.extendObject(
+					{ mode: stripHash(target.href) === currentUrl ? 'replace' : 'push' }, options || {}))
+			},
 		}
 	})()
 

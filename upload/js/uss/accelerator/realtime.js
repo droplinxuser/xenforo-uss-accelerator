@@ -24,17 +24,20 @@
  *     catches up the badges missed while disconnected.
  *   - identity: every connection token's `sub` must equal XF.config.userId, otherwise the client stops
  *     and shows XF's "active user changed" message.
- *   - pages: at most one thread channel and one dm channel per page (markers); `uss-acc:cleanup` (SPA)
- *     drops them before the next page's `uss-acc:navigated` subscribes again.  Channels taken through
+ *   - pages: at most one thread channel and one dm channel per page (markers); `uss-acc:navigated`
+ *     (SPA) rescans them, so a channel the next page keeps stays subscribed.  Channels taken through
  *     XF.UssAcc.Realtime.subscribe() (the Messenger) stay until .unsubscribe().
  *   - tokens: a connect renews every stale thread / dm token in the same token request; an expired
  *     subscription (109 / 2501) is renewed once at once, then with the token backoff.  A channel the
  *     token endpoint no longer returns is revoked in every tab: older page tokens for it are ignored.
  *
- * Trust: publications WITH Centrifugo client info come from browsers (allow_publish_for_subscriber);
- * only {t:'typing'} is honoured from them and the sender identity is taken from that signed info
- * (connection token claim `info` = {u, n, a}), never from the data.  Every other event type is honoured
- * only from publications WITHOUT client info (the server API).
+ * Trust: browsers publish only to the typing namespace '<prefix>_typing' (allow_publish_for_subscriber
+ * there and nowhere else; each thread / dm channel has a typing twin with its own subscription token).
+ * Publications WITH Centrifugo client info are honoured only on those typing channels and only as
+ * {t:'typing'}; the sender identity is taken from that signed info (connection token claim `info` =
+ * {u, n, a}), never from the data.  Every other event type is honoured only from publications WITHOUT
+ * client info (the server API) on the thread / dm / personal channels.  No typing namespace in the
+ * config (cfg.live.tns) = typing is off.
  *
  * Live UI (C2): events are signals; HTML is always fetched from XenForo with the viewer's own session,
  * from visible tabs only, coalesced per key, 50 ms after the event (jitter only for audiences over 25),
@@ -60,7 +63,6 @@
 	const MARKER = '[data-uss-rt-channel][data-uss-rt-token]'
 	const EV_WANT = 'ussAccRtWant'
 	const EV_HELLO = 'ussAccRtHello'
-	const EV_POST = 'ussAccRtPost' // 1.0.x leaders relayed 'post' events only; still accepted
 	const EV_PUB = 'ussAccRtPub'
 	const EV_REVOKE = 'ussAccRtRevoke'
 	const EV_RPC = 'ussAccRtRpc'
@@ -81,14 +83,22 @@
 	const RPC_TIMEOUT_MS = 5000
 	const TYPING_SEND_MS = 4000 // at most one typing publish per channel per 4 s
 	const TYPING_SHOW_MS = 6000 // a typing indicator expires 6 s after the last event
+	// typing received from one member on one channel more often than this is dropped before it is
+	// delivered or relayed to the other tabs (the sender throttle is 4 s, the display lasts 6 s)
+	const TYPING_RECV_MS = 2000
 	const PRESENCE_POLL_MS = 20000
+	// presence: counts (presence_stats) every round; the full list only for an audience up to this size
+	const PRESENCE_LIST_MAX = 50
+	const PRESENCE_POLL_MAX_MS = 300000 // big audiences poll less often, up to this
 	// Live fetch scheduling: a short window merges one write's burst of events (post + counts, an edit and
 	// its reaction); jitter only spreads a crowd, so it scales with the audience seen in presence.
 	const LIVE_COALESCE_MS = 50
 	const LIVE_JITTER_MS = 1500 // ceiling, reached at LIVE_JITTER_FREE + 75 viewers
 	const LIVE_JITTER_FREE = 25 // viewers who may fetch at once with no spreading
-	const LIVE_JITTER_UNKNOWN_MS = 300 // presence off: audience size unknown
+	const LIVE_JITTER_UNKNOWN_MS = 300 // audience size unknown (presence off, or no answer yet)
 	const LIVE_POSTS_MAX = 20 // posts re-rendered per uss-acc/live/post request (server cap too)
+	const DM_AFTER_MAX = 20 // message ids per DM catch-up reply (LiveController::DM_AFTER_MAX)
+	const LIVE_FADE_MS = 200 // live insert / removal fades: opacity only
 	const URL_FOLLOW_MS = 250
 	// own replies go through XF's quick reply, which asks for posts after its last_date (1 s precision):
 	// a reply saved in the same second as a post just inserted live is left out, so check after this
@@ -96,12 +106,37 @@
 	const TOAST_MIN_GAP_MS = 10000 // alerts popup fetched at most once per 10 s (shared by every tab)
 	const ALERT_PENDING_MAX_MS = 10 * 60 * 1000
 	const VIEWERS_MAX = 10
+	// a post this tab just saved through an edit form (quick edit shows the result itself): its
+	// post_edit signal is skipped here only, so the member's other tabs and devices still update
+	const OWN_EDIT_MS = 10000
+	const ownEdits = new Map() // post id -> Date.now() of the edit form submit
+	document.addEventListener('submit', e =>
+	{
+		const form = e.target
+		const m = form instanceof HTMLFormElement
+			? /posts\/(\d+)\/edit(?:[/?&#]|$)/.exec(form.getAttribute('action') || '')
+			: null
+		if (m)
+		{
+			ownEdits.set(parseInt(m[1], 10), Date.now())
+		}
+	}, true)
+	const isOwnRecentEdit = postId =>
+	{
+		const at = ownEdits.get(postId)
+		if (!at)
+		{
+			return false
+		}
+		ownEdits.delete(postId)
+		return Date.now() - at < OWN_EDIT_MS
+	}
 
 	const tabId = Math.random().toString(36).slice(2) + Date.now().toString(36)
 
 	let cfg = null
 	let booted = false // init() has run (realtime on or not)
-	const preInitSubs = [] // subscribe() calls that arrived before init(): { ch, tok, resolve }
+	const preInitSubs = [] // subscribe() calls that arrived before init(): { ch, tok, typingTok, resolve }
 	let myUid = 0 // XF.config.userId (the page's member)
 	let mode = 'off' // off | follower | leader | solo
 	let timeOffset = 0 // server seconds - local seconds
@@ -116,8 +151,11 @@
 	let idleTimer = null
 	let catchUp = false // next openSocket fetches a fresh token first (badge catch-up + sub check)
 	let chanPrefix = '' // '<prefix>:' of every channel of this board (from cfg.ch)
+	// '<prefix>_typing:' (cfg.live.tns): the typing namespace, the only one browsers publish to; ''
+	// = typing off.  Each thread / dm channel has its typing twin there, with its own token.
+	let typingPrefix = ''
 
-	// channels this tab needs: channel -> { kind, id, tid, tok, exp }
+	// channels this tab needs: channel -> { kind, id, tok, exp }
 	// = page markers (markerWants) + XF.UssAcc.Realtime.subscribe() (apiWants)
 	let markerWants = new Map()
 	const apiWants = new Map()
@@ -146,10 +184,22 @@
 	// "1,234" / 1234 -> 1234
 	const parseCount = v => parseInt(String(v === undefined || v === null ? '' : v).replace(/[^\d]/g, ''), 10) || 0
 
-	// { kind: 'thread' | 'dm', id } of '<prefix>:thread_<id>' / '<prefix>:dm_<id>' on this board, or null
+	const isTypingChannel = ch => !!typingPrefix && typeof ch === 'string' && ch.indexOf(typingPrefix) === 0
+
+	// '<prefix>:thread_5' -> '<prefix>_typing:thread_5'; '' when typing is off
+	const typingOf = ch => typingPrefix && chanPrefix && typeof ch === 'string' && ch.indexOf(chanPrefix) === 0
+		? typingPrefix + ch.slice(chanPrefix.length)
+		: ''
+
+	// '<prefix>_typing:thread_5' -> '<prefix>:thread_5'
+	const mainOf = ch => isTypingChannel(ch) ? chanPrefix + ch.slice(typingPrefix.length) : ch
+
+	// { kind: 'thread' | 'dm', id, typing } of '<prefix>:thread_<id>' / '<prefix>:dm_<id>' (or their
+	// typing twins) on this board, or null
 	const parseChannel = ch =>
 	{
-		if (typeof ch !== 'string' || (chanPrefix && ch.indexOf(chanPrefix) !== 0))
+		const typing = isTypingChannel(ch)
+		if (typeof ch !== 'string' || (!typing && chanPrefix && ch.indexOf(chanPrefix) !== 0))
 		{
 			return null
 		}
@@ -159,7 +209,7 @@
 			return null
 		}
 		const id = toInt(m[2])
-		return id > 0 ? { kind: m[1], id } : null
+		return id > 0 ? { kind: m[1], id, typing } : null
 	}
 
 	// ------------------------------------------------------------------ page side: channel markers
@@ -181,10 +231,16 @@
 			const id = toInt(el.getAttribute(kind === 'thread' ? 'data-uss-rt-thread' : 'data-uss-rt-dm'))
 			const exp = toInt(el.getAttribute('data-uss-rt-exp'))
 			const parsed = parseChannel(ch)
-			if (tok && id > 0 && parsed && parsed.kind === kind && parsed.id === id && !isRevoked(ch, exp))
+			if (tok && id > 0 && parsed && !parsed.typing && parsed.kind === kind && parsed.id === id && !isRevoked(ch, exp))
 			{
-				wants.set(ch, { kind, id, tid: kind === 'thread' ? id : 0, tok, exp })
+				wants.set(ch, { kind, id, tok, exp })
 				kinds.add(kind)
+				const tch = typingOf(ch)
+				const ttok = el.getAttribute('data-uss-rt-typing-token')
+				if (tch && ttok && !isRevoked(tch, exp))
+				{
+					wants.set(tch, { kind, id, tok: ttok, exp, typing: true })
+				}
 			}
 		}
 
@@ -257,7 +313,7 @@
 	const userChanged = () =>
 	{
 		stop('token sub does not match XF.config.userId')
-		if (typeof XF.addFixedMessage === 'function' && !document.querySelector('.js-activeUserChangeMessage'))
+		if (!document.querySelector('.js-activeUserChangeMessage'))
 		{
 			XF.addFixedMessage(XF.phrase('active_user_changed_reload_page'), {
 				class: 'js-activeUserChangeMessage',
@@ -267,11 +323,6 @@
 
 	const applyCounts = data =>
 	{
-		if (typeof XF.updateVisitorCounts !== 'function')
-		{
-			return
-		}
-
 		XF.updateVisitorCounts({
 			conversations_unread: formatCount(data.conversations_unread),
 			alerts_unviewed: formatCount(data.alerts_unviewed),
@@ -315,9 +366,11 @@
 	// posts in place and QuickReply removes the indicator after a reply.  Used when live threads are off,
 	// and on a page that is no longer the thread's last one (navigate: the link goes to the new posts
 	// instead of loading them under this page's posts; threads/new-posts redirects to the first new one).
-	const showNewPostsIndicator = (marker, data, navigate) =>
+	// data null: posts may have been missed (a gap a live fetch could not fill), no event to check.
+	// after: the date the link continues from (default: the page's last date)
+	const showNewPostsIndicator = (marker, data, navigate, after) =>
 	{
-		if (byId('js-post-' + data.post_id))
+		if (data && byId('js-post-' + data.post_id))
 		{
 			return
 		}
@@ -328,8 +381,8 @@
 			return
 		}
 
-		const lastDate = getLastDate(marker)
-		if (!(parseInt(data.post_date, 10) > lastDate))
+		const lastDate = toInt(after) || getLastDate(marker)
+		if (data && !(parseInt(data.post_date, 10) > lastDate))
 		{
 			return
 		}
@@ -359,20 +412,9 @@
 		inner.appendChild(cell)
 		indicator.appendChild(inner)
 
-		if (XF.Message && typeof XF.Message.insertMessage === 'function')
-		{
-			XF.Message.insertMessage(indicator, container, true)
-		}
-		else
-		{
-			// no quick reply on this page (message.js not loaded): the link falls back to a normal
-			// navigation, and threads/new-posts redirects to the first new post
-			container.appendChild(indicator)
-			if (typeof XF.activate === 'function')
-			{
-				XF.activate(indicator)
-			}
-		}
+		// without message.js (no quick reply on this page) the link is a normal navigation, and
+		// threads/new-posts redirects to the first new post
+		appendLive(container, [indicator])
 	}
 
 	// posts this page is inserting live (post_id -> ms): an alert about one of them (watched thread,
@@ -413,7 +455,7 @@
 
 	const bumpTitleCount = key =>
 	{
-		if (typeof document.hasFocus === 'function' && document.hasFocus())
+		if (document.hasFocus())
 		{
 			return
 		}
@@ -569,16 +611,17 @@
 			{
 				dmIds.push(info.id)
 			}
-			else if (info && (info.id || info.tid))
+			else if (info && info.id)
 			{
-				threadIds.push(info.id || info.tid)
+				threadIds.push(info.id)
 			}
 		}
 
-		const params = { thread_ids: threadIds }
+		// a channel and its typing twin share one entry
+		const params = { thread_ids: Array.from(new Set(threadIds)) }
 		if (dmIds.length)
 		{
-			params.dm_ids = dmIds
+			params.dm_ids = Array.from(new Set(dmIds))
 		}
 
 		const res = await XF.ajax('POST', cfg.tokenUrl, params, null, {
@@ -628,7 +671,7 @@
 
 	// ------------------------------------------------------------------ leader side: socket
 
-	// channel -> { kind, id, tid, tok, exp, owners: Map(tabId -> lastSeen ms) }  (thread / dm channels)
+	// channel -> { kind, id, tok, exp, owners: Map(tabId -> lastSeen ms) }  (thread / dm channels)
 	const desired = new Map()
 	// channel -> 'pending' | 'ok' | 'failed'
 	const subscribed = new Map()
@@ -658,7 +701,9 @@
 
 	const emitState = () =>
 	{
-		emit('state', { connected: isConnected(), mode }, { channel: null })
+		const up = isConnected()
+		emit('state', { connected: up, mode }, { channel: null })
+		Live.onState(up)
 	}
 
 	// leader: tell the followers (on change, and now and then so a new tab learns it)
@@ -870,7 +915,10 @@
 		stopped = true
 		clearTimeout(idleTimer)
 		idleTimer = null
-		closeSocket()
+		closeSocket() // its final {connected:false} still goes to the followers while mode is 'leader'
+		// a stopped ex-leader must not answer follower heartbeats with a stale state after another tab
+		// took over: every leader-only handler and broadcastState go quiet
+		mode = 'off'
 		for (const ch of Array.from(subWaiters.keys()))
 		{
 			settleWaiters(ch, false)
@@ -1027,15 +1075,15 @@
 	// conversation is no longer viewable; { token, exp }
 	const channelToken = (fresh, ch, info) =>
 	{
-		const kind = info.kind || 'thread'
-		const id = info.id || info.tid
-		const map = fresh ? (kind === 'dm' ? (fresh.dms || fresh.conversations) : fresh.threads) : null
-		const t = map ? map[String(id)] : null
-		if (!t || t.channel !== ch || !t.token)
+		const map = fresh ? (info.kind === 'dm' ? fresh.dms : fresh.threads) : null
+		const main = map ? map[String(info.id)] : null
+		// a typing channel's token comes with its main channel's (same lifetime)
+		const t = main && info.typing ? main.typing : main
+		if (!t || typeof t !== 'object' || t.channel !== ch || !t.token)
 		{
 			return null
 		}
-		return { token: t.token, exp: parseInt(t.exp, 10) || cfg.exp }
+		return { token: t.token, exp: parseInt(main.exp, 10) || cfg.exp }
 	}
 
 	// leader / solo: the token endpoint refused this channel (permission check failed).  Drop it,
@@ -1050,6 +1098,12 @@
 		if (mode === 'leader' && XF.CrossTab)
 		{
 			XF.CrossTab.trigger(EV_REVOKE, { uid: cfg.uid, ch, exp })
+		}
+		// no typing without the channel itself (a recipient removed, a thread no longer viewable)
+		const tch = typingOf(ch)
+		if (tch && (desired.has(tch) || markerWants.has(tch) || apiWants.has(tch)))
+		{
+			revokeChannel(tch, desired.get(tch) || markerWants.get(tch) || apiWants.get(tch))
 		}
 	}
 
@@ -1259,6 +1313,8 @@
 		sendCommands(cmds)
 	}
 
+	const typingSeenAt = new Map() // '<channel>:<user id>' -> ms of the last typing event delivered
+
 	const onPublication = (ch, pub) =>
 	{
 		const ev = normalizePub(pub)
@@ -1278,6 +1334,30 @@
 		else if (!desired.has(ch))
 		{
 			return // a late publication of a channel just dropped
+		}
+
+		// client publications are honoured on typing channels only, and only typing is read from them; the
+		// thread / dm channels carry the server's events (Centrifugo refuses client publishes there)
+		if (isTypingChannel(ch) !== !!ev.info)
+		{
+			return
+		}
+		if (ev.info)
+		{
+			ch = mainOf(ch) // handlers know the thread / dm channel
+			// typing (the only client publication honoured): a member publishing faster than any stock
+			// client would costs one render and one cross-tab relay per 2 s, not one per frame
+			const key = ch + ':' + ev.info.u
+			const t = Date.now()
+			if (t - (typingSeenAt.get(key) || 0) < TYPING_RECV_MS)
+			{
+				return
+			}
+			if (typingSeenAt.size > 500)
+			{
+				typingSeenAt.clear()
+			}
+			typingSeenAt.set(key, t)
 		}
 
 		deliver(ch, ev.data, ev.info)
@@ -1323,7 +1403,13 @@
 					reconcile()
 				}
 			}
-			else if (ch !== cfg.ch)
+			else if (desired.has(ch))
+			{
+				// final (2000: the server dropped this member, e.g. no longer a recipient): a reconnect
+				// must not resubscribe with the token still held, in this tab or any other
+				revokeChannel(ch, desired.get(ch))
+			}
+			else
 			{
 				subscribed.set(ch, 'failed')
 			}
@@ -1611,7 +1697,7 @@
 				info = {
 					kind: parsed.kind,
 					id: parsed.id,
-					tid: parsed.kind === 'thread' ? parsed.id : 0,
+					typing: parsed.typing,
 					tok: s.tok,
 					exp: s.exp || 0,
 					owners: new Map(),
@@ -1667,8 +1753,7 @@
 		}
 	}
 
-	// `tid` stays for 1.0.x leaders (thread channels only)
-	const wantsToList = () => Array.from(localWants, ([ch, w]) => ({ ch, tid: w.tid || 0, tok: w.tok, exp: w.exp }))
+	const wantsToList = () => Array.from(localWants, ([ch, w]) => ({ ch, tok: w.tok, exp: w.exp }))
 
 	// ------------------------------------------------------------------ presence and typing (leader side)
 
@@ -1690,7 +1775,8 @@
 		return list
 	}
 
-	const doPresence = ch => new Promise((resolve, reject) =>
+	// stats: the number of members on the channel (presence_stats, no list) instead of the list
+	const doPresence = (ch, stats) => new Promise((resolve, reject) =>
 	{
 		if (!connected || subscribed.get(ch) !== 'ok')
 		{
@@ -1698,7 +1784,7 @@
 			return
 		}
 		const timer = setTimeout(() => reject(new Error('presence timeout')), RPC_TIMEOUT_MS)
-		const sent = sendCommands([command('presence', { channel: ch }, reply =>
+		const sent = sendCommands([command(stats ? 'presence_stats' : 'presence', { channel: ch }, reply =>
 		{
 			clearTimeout(timer)
 			if (reply.error)
@@ -1706,7 +1792,7 @@
 				reject(new Error('presence error ' + reply.error.code))
 				return
 			}
-			resolve(presenceList(reply.presence))
+			resolve(stats ? toInt((reply.presence_stats || {}).num_users) : presenceList(reply.presence))
 		})])
 		if (!sent)
 		{
@@ -1715,17 +1801,19 @@
 		}
 	})
 
+	// ch: the thread / dm channel; the frame goes to its typing twin
 	const doPublishTyping = ch =>
 	{
-		if (!connected || subscribed.get(ch) !== 'ok')
+		const tch = typingOf(ch)
+		if (!connected || !tch || subscribed.get(tch) !== 'ok')
 		{
 			return
 		}
-		sendCommands([command('publish', { channel: ch, data: { t: 'typing' } }, reply =>
+		sendCommands([command('publish', { channel: tch, data: { t: 'typing' } }, reply =>
 		{
 			if (reply.error)
 			{
-				log('typing publish refused', ch, reply.error)
+				log('typing publish refused', tch, reply.error)
 			}
 		})])
 	}
@@ -1775,6 +1863,12 @@
 			case 'presence':
 				doPresence(msg.ch)
 					.then(list => rpcReply(msg, { ok: true, list }))
+					.catch(() => rpcReply(msg, { ok: false }))
+				break
+
+			case 'presence_stats':
+				doPresence(msg.ch, true)
+					.then(users => rpcReply(msg, { ok: true, users }))
 					.catch(() => rpcReply(msg, { ok: false }))
 				break
 
@@ -1877,9 +1971,9 @@
 	const requestLeadership = () =>
 	{
 		mode = 'follower'
-		lockAbort = typeof AbortController === 'function' ? new AbortController() : null
+		lockAbort = new AbortController()
 		const controller = lockAbort
-		const options = controller ? { signal: controller.signal } : {}
+		const options = { signal: controller.signal }
 
 		// granted to one tab at a time; held until this tab goes away, enters the bfcache or stops
 		navigator.locks.request('uss-acc-rt-' + cfg.uid, options, () =>
@@ -1915,9 +2009,23 @@
 
 	// ------------------------------------------------------------------ page changes (SPA)
 
+	// a channel kept across an SPA hop (the next page of the same thread) with a newer page token
+	const newerToken = (prev, next) =>
+	{
+		for (const [ch, w] of next)
+		{
+			const old = prev.get(ch)
+			if (old && (w.exp || 0) > (old.exp || 0))
+			{
+				return true
+			}
+		}
+		return false
+	}
+
 	const setLocalWants = next =>
 	{
-		const changed = !sameKeys(localWants, next)
+		const changed = !sameKeys(localWants, next) || newerToken(localWants, next)
 		localWants = next
 
 		if (!changed || frozen)
@@ -1953,17 +2061,14 @@
 		}
 	}
 
-	// uss-acc:cleanup: the old page is about to go; drop its channels before the next page's
-	// uss-acc:navigated subscribes again (one thread / dm subscription per page)
+	// uss-acc:cleanup: the old page is about to go.  Its channels stay wanted until the next page's
+	// uss-acc:navigated rescans the markers: paging through one thread keeps its subscription (no
+	// unsubscribe + subscribe per hop), any other page drops it there (one thread / dm channel per page).
+	// Events meanwhile find no live page and are ignored.
 	const onCleanup = () =>
 	{
 		resetTitleCount()
 		Live.cleanup()
-		if (cfg && !stopped)
-		{
-			markerWants = new Map()
-			setLocalWants(computeWants())
-		}
 	}
 
 	// ------------------------------------------------------------------ visibility and bfcache
@@ -2042,6 +2147,7 @@
 			mode = 'follower'
 		}
 		leaderConnected = false
+		Live.onState(false) // a follower emits nothing here: the page catches up after the restore
 		giveUpLock()
 	}
 
@@ -2123,7 +2229,9 @@
 		return el
 	}
 
-	// XF.ajax with no global loading indicator and no error overlay; resolves to the reply data or null
+	// XF.ajax with no global loading indicator and no error overlay; resolves to the reply data, null
+	// (network error, other failures), or { rateLimited: true, retryAfter: seconds } for LiveController's
+	// HTTP 429: the caller keeps its work queued and retries after that
 	const liveAjax = async (method, url, data) =>
 	{
 		try
@@ -2133,7 +2241,15 @@
 				skipError: true,
 				global: false,
 			})
-			return res && res.data && typeof res.data === 'object' ? res.data : null
+			if (res && res.response && res.response.status === 429)
+			{
+				return { rateLimited: true, retryAfter: Math.max(1, toInt(res.data && res.data.retry_after) || 60) }
+			}
+			if (!res || !res.data || typeof res.data !== 'object' || res.data.status === 'error')
+			{
+				return null
+			}
+			return res.data
 		}
 		catch (e)
 		{
@@ -2181,21 +2297,131 @@
 
 	const isFaded = node => !!node && node.nodeType === Node.COMMENT_NODE
 
+	// posts carry their id on the .message itself (js-post-<id>); core conversation messages carry it on
+	// an inner anchor span (convMessage-<id>, conversation_message_macros), so map both ways
+	const MSG_SEL = '.message[id^="js-post-"], .message--conversationMessage'
+	const msgId = m =>
+	{
+		if (m.id)
+		{
+			return m.id
+		}
+		const a = m.querySelector('[id^="convMessage-"]')
+		return a ? a.id : ''
+	}
+	const msgById = id =>
+	{
+		const n = id ? document.getElementById(id) : null
+		return n ? (n.matches('.message') ? n : n.closest('.message')) : null
+	}
+
+	const reducedMotion = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+
+	// opacity only, over LIVE_FADE_MS: no height or position animation, so nothing around the element
+	// moves while it runs; none at all with prefers-reduced-motion
+	const fade = (el, show, done) =>
+	{
+		const finish = () =>
+		{
+			if (done)
+			{
+				const fn = done
+				done = null
+				fn()
+			}
+		}
+		if (reducedMotion() || typeof el.animate !== 'function')
+		{
+			finish()
+			return
+		}
+		try
+		{
+			const a = el.animate(show
+				? [{ opacity: 0 }, { opacity: 1 }]
+				: [{ opacity: 1 }, { opacity: 0 }], { duration: LIVE_FADE_MS, easing: 'ease-out', fill: show ? 'none' : 'forwards' })
+			a.onfinish = finish
+			a.oncancel = finish
+		}
+		catch (e)
+		{
+			finish()
+		}
+	}
+
+	const inView = el =>
+	{
+		const r = el.getBoundingClientRect()
+		return r.bottom > 0 && r.top < window.innerHeight
+	}
+
 	// Live changes above the reader (a post re-rendered, a reactions bar appearing, a post removed) must
 	// not move what they are reading. Browser scroll anchoring cannot help when its anchor is inside the
 	// replaced element, so keep the first message in view at the same place by hand.
-	const keepReadingPosition = fn =>
+	// skip: an element about to go (never the anchor); pin: keep this element in place instead
+	// the bottom edge of a header stuck at the top of the window (the style's sticky navigation), or 0:
+	// what sits under it is not being read
+	const stuckTop = () =>
 	{
-		let anchor = null
 		let top = 0
-		for (const m of document.querySelectorAll('.message[id^="js-post-"], .message[id^="convMessage-"]'))
+		for (const el of document.querySelectorAll('.p-navSticky, [data-xf-init~="sticky-header"], .p-staffBar'))
 		{
-			const r = m.getBoundingClientRect()
-			if (r.bottom > 0)
+			const r = el.getBoundingClientRect()
+			if (!r.height || r.top > 1 || r.bottom <= top || r.bottom >= window.innerHeight / 2)
 			{
-				anchor = m
-				top = r.top
-				break
+				continue
+			}
+			const pos = window.getComputedStyle(el).position
+			if (pos === 'sticky' || pos === 'fixed')
+			{
+				top = r.bottom
+			}
+		}
+		return top
+	}
+
+	const keepReadingPosition = (fn, skip, pin) =>
+	{
+		let anchor = pin || null
+		let top = pin ? pin.getBoundingClientRect().top : 0
+		if (!anchor)
+		{
+			// the first message whose top is in view below a stuck header: a change to the message
+			// above it (mostly scrolled away, e.g. its reactions bar appearing) then stays above the
+			// reading point and is compensated; one tall message filling the screen anchors itself
+			const visibleTop = stuckTop()
+			let partial = null
+			let partialTop = 0
+			for (const m of document.querySelectorAll(MSG_SEL))
+			{
+				if (m === skip)
+				{
+					continue
+				}
+				const r = m.getBoundingClientRect()
+				if (r.bottom <= visibleTop)
+				{
+					continue
+				}
+				if (r.top >= visibleTop)
+				{
+					if (r.top < window.innerHeight)
+					{
+						anchor = m
+						top = r.top
+					}
+					break
+				}
+				if (!partial)
+				{
+					partial = m
+					partialTop = r.top
+				}
+			}
+			if (!anchor && partial)
+			{
+				anchor = partial
+				top = partialTop
 			}
 		}
 		// the browser's own anchoring would adjust too, after this, and move the page twice: off for this
@@ -2206,11 +2432,11 @@
 		let result
 		try
 		{
-			const anchorId = anchor ? anchor.id : ''
+			const anchorId = anchor && !pin ? msgId(anchor) : ''
 			result = fn()
 			// the message being read may itself be among the replaced ones (an edit to it arriving in the
 			// same batch as changes above it): measure its replacement, found by the same id
-			const now = anchor && anchor.isConnected ? anchor : (anchorId ? document.getElementById(anchorId) : null)
+			const now = anchor && anchor.isConnected ? anchor : msgById(anchorId)
 			if (now)
 			{
 				const shift = now.getBoundingClientRect().top - top
@@ -2239,32 +2465,31 @@
 			return
 		}
 		el.setAttribute('data-uss-rt-fading', '1')
-		// entirely above the viewport: nothing to see fading, and the collapse would move the page
-		const above = el.getBoundingClientRect().bottom <= 0
 		const done = () =>
 		{
 			if (!el.isConnected)
 			{
 				return
 			}
-			if (keepId && el.id)
+			// the gap closes at once (no height animation); what the member reads stays where it is
+			keepReadingPosition(() =>
 			{
-				const ph = document.createComment(' uss-rt-faded ' + el.id + ' ')
-				fadedNodes.set(el.id, ph)
-				el.replaceWith(ph)
-			}
-			else
-			{
-				el.remove()
-			}
+				if (keepId && el.id)
+				{
+					const ph = document.createComment(' uss-rt-faded ' + el.id + ' ')
+					fadedNodes.set(el.id, ph)
+					el.replaceWith(ph)
+				}
+				else
+				{
+					el.remove()
+				}
+			}, el, endPin(el))
 		}
-		if (above)
+		// out of view: nothing to see fading
+		if (inView(el))
 		{
-			keepReadingPosition(done)
-		}
-		else if (XF.Animate && typeof XF.Animate.fadeUp === 'function')
-		{
-			XF.Animate.fadeUp(el, { complete: done })
+			fade(el, false, done)
 		}
 		else
 		{
@@ -2275,52 +2500,124 @@
 	// a message element the member is editing (quick edit form) is never replaced under them
 	const isEditing = el => !!(el && el.querySelector('form, textarea, [contenteditable="true"]'))
 
-	// insert messages (posts or conversation messages) the way XF's quick reply does, so every handler
-	// activates; drops a message whose id is already on the page (an own quick reply raced us)
-	const insertLiveMessages = (html, container, onDone) =>
+	// the form the member is typing in, when it is on screen below the messages container (the quick
+	// reply): content inserted above it must not push it down under their fingers
+	const pinnedComposer = container =>
 	{
-		const dedupe = messages =>
+		const active = document.activeElement
+		const form = active && active !== document.body && active.closest ? active.closest('form') : null
+		if (!form || container.contains(form) || !(container.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING))
 		{
-			for (const m of messages)
+			return null
+		}
+		return inView(form) ? form : null
+	}
+
+	// a reader at the end of the page (chat-like): what follows the messages (the quick reply, the
+	// pagination below them) stays where it is and the conversation grows upward, as in a messenger
+	// "At the end" is decided from the element after the messages, not from the page end alone, so
+	// growth below it (the Activity block's first show, the share buttons) never takes a reader out of
+	// chat mode.
+	const bottomPin = container =>
+	{
+		const block = container.closest('.block')
+		const candidates = [
+			document.querySelector('form.js-quickReply'),
+			block ? block.querySelector('.block-outer--after') : null,
+		]
+		const el = candidates.find(c => c && c.getClientRects().length && inView(c)
+			&& (container.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING)
+			&& !container.contains(c)) || null
+		if (!el)
+		{
+			return null
+		}
+		const root = document.scrollingElement || document.documentElement
+		const atEnd = window.scrollY + window.innerHeight >= root.scrollHeight - 48
+			|| el.getBoundingClientRect().bottom <= window.innerHeight + 1
+		return atEnd ? el : null
+	}
+
+	// what to hold still for a change to the messages of `el`'s list (a live re-render, a removal, an
+	// append): the composer the member types in, or the content after the messages for a reader at
+	// the end; null = keepReadingPosition's own anchor (the message being read)
+	const endPin = el =>
+	{
+		const container = (el && el.closest && el.closest('.js-replyNewMessageContainer')) || getMessagesContainer()
+		return container ? (pinnedComposer(container) || bottomPin(container)) : null
+	}
+
+	// append live nodes (messages, the new-messages notice) at the end of the messages container; the
+	// stale "messages have been posted" notices go in the same step.  Keeps the composer in place while
+	// the member types, fades the new nodes in, then activates them.
+	const postIdOf = el => toInt((el.id || '').replace(/^js-post-/, ''))
+
+	const appendLive = (container, nodes) =>
+	{
+		const added = []
+		keepReadingPosition(() =>
+		{
+			if (nodes.some(n => !n.matches('.js-newMessagesIndicator')))
 			{
-				const anchor = m.id ? m : m.querySelector('[id^="convMessage-"], [id^="js-post-"]')
-				const id = anchor ? anchor.id : ''
-				if (id && document.querySelectorAll('[id="' + id.replace(/"/g, '') + '"]').length > 1)
+				for (const el of container.querySelectorAll('.js-newMessagesIndicator, .js-replyNoMessages'))
 				{
-					m.remove()
+					el.remove()
 				}
 			}
-			if (onDone)
-			{
-				onDone(messages)
-			}
-		}
-
-		if (XF.Message && typeof XF.Message.insertMessages === 'function')
-		{
-			XF.Message.insertMessages(html, container, true, dedupe)
-			return
-		}
-
-		// message.js not loaded (no quick reply on this page): same steps without the animation
-		XF.setupHtmlInsert(html, (node, data, onComplete) =>
-		{
-			const nodes = node.nodeType === Node.ELEMENT_NODE ? [node] : Array.from(node.childNodes)
-			const inserted = []
 			for (const n of nodes)
 			{
-				if (n.nodeType === Node.ELEMENT_NODE)
+				// a post that arrives late (a live fetch waiting out a 429 while the member's own quick reply
+				// brought newer ones) goes before the first newer post, never after it
+				const id = n.matches('.message--post') ? postIdOf(n) : 0
+				const next = id ? Array.from(container.querySelectorAll(':scope > .message--post')).find(m => postIdOf(m) > id) : null
+				if (next)
+				{
+					next.before(n)
+				}
+				else
 				{
 					container.appendChild(n)
-					inserted.push(n)
 				}
+				added.push(n)
+			}
+		}, null, endPin(container))
+		for (const n of added)
+		{
+			XF.activate(n)
+			fade(n, true)
+		}
+		return added
+	}
+
+	// insert messages (posts or conversation messages) at the end of the container, each activated like
+	// a quick reply's; a message whose id is already on the page (an own quick reply raced us) is dropped
+	const insertLiveMessages = (html, container, onDone) =>
+	{
+		XF.setupHtmlInsert(html, (node, data, onComplete) =>
+		{
+			const nodes = []
+			const seen = new Set()
+			// several top-level nodes come wrapped in XF's created container (as XF.Message.insertMessages)
+			for (const n of (XF.isCreatedContainer(node) ? Array.from(node.childNodes) : [node]))
+			{
+				if (n.nodeType !== Node.ELEMENT_NODE)
+				{
+					continue
+				}
+				const id = n.matches('.message') ? msgId(n) : ''
+				if (id && (seen.has(id) || document.getElementById(id)))
+				{
+					continue
+				}
+				seen.add(id)
+				nodes.push(n)
 			}
 			onComplete(true)
-			for (const n of inserted)
+			const added = nodes.length ? appendLive(container, nodes) : []
+			if (onDone)
 			{
-				XF.activate(n)
+				onDone(added)
 			}
-			dedupe(inserted)
 			return false
 		})
 	}
@@ -2357,7 +2654,7 @@
 	{
 		XF.setupHtmlInsert(html, (node, data, onComplete) =>
 		{
-			const target = keepReadingPosition(() => applyFresh(el, firstMessage(node), what))
+			const target = keepReadingPosition(() => applyFresh(el, firstMessage(node), what), null, endPin(el))
 			onComplete(true)
 			if (target)
 			{
@@ -2397,6 +2694,7 @@
 		let timer = null
 		let waitVisible = false
 		const fetchTimes = []
+		let blockedUntil = 0 // ms: the server said 429, nothing is fetched before this
 		let lastConvUnread = -1
 
 		const configure = () =>
@@ -2412,8 +2710,14 @@
 				: -1
 		}
 
+		// ms to wait before the next fetch; 0 = go
 		const rateOk = () =>
 		{
+			const blocked = blockedUntil - Date.now()
+			if (blocked > 0)
+			{
+				return blocked
+			}
 			if (!L.perMin)
 			{
 				return 0 // 0 = no cap
@@ -2423,7 +2727,10 @@
 			{
 				fetchTimes.shift()
 			}
-			return fetchTimes.length < L.perMin ? 0 : fetchTimes[0] + 60000 - Date.now() + 50
+			// two under the server's fixed one-minute bucket: request arrival order and clock skew never
+			// push the 60th into the next request's bucket
+			const cap = L.perMin > 4 ? L.perMin - 2 : L.perMin
+			return fetchTimes.length < cap ? 0 : fetchTimes[fetchTimes.length - cap] + 60000 - Date.now() + 250
 		}
 
 		const arm = () =>
@@ -2440,15 +2747,32 @@
 			timer = setTimeout(flush, Math.max(LIVE_COALESCE_MS + Math.floor(Math.random() * jitterMax()), pace()))
 		}
 
-		// only a crowd needs spreading: no jitter for up to LIVE_JITTER_FREE viewers, then 20 ms per viewer
+		// only a crowd needs spreading: no jitter for up to LIVE_JITTER_FREE viewers, then 20 ms per viewer;
+		// the audience is unknown until the first presence round answers (or while it keeps failing)
 		const jitterMax = () =>
 		{
-			if (!page || !page.pollPresence)
+			if (!page || !page.pollPresence || !(page.viewerCount >= 0))
 			{
 				return LIVE_JITTER_UNKNOWN_MS
 			}
-			const n = Array.isArray(page.viewers) ? page.viewers.length : 0
-			return Math.min(LIVE_JITTER_MS, Math.max(0, (n - LIVE_JITTER_FREE) * 20))
+			return Math.min(LIVE_JITTER_MS, Math.max(0, (page.viewerCount - LIVE_JITTER_FREE) * 20))
+		}
+
+		// a further request inside one job (the flush loop counted the first): false when over the cap now
+		const spend = () =>
+		{
+			if (rateOk() > 0)
+			{
+				return false
+			}
+			fetchTimes.push(Date.now())
+			return true
+		}
+
+		// LiveController answered 429: wait as long as it says, in every job of this tab
+		const backOff = seconds =>
+		{
+			blockedUntil = Math.max(blockedUntil, Date.now() + seconds * 1000)
 		}
 
 		// past half the per-minute budget, space fetches evenly instead of running into the cap and
@@ -2464,7 +2788,9 @@
 			{
 				return 0
 			}
-			return Math.max(0, fetchTimes[fetchTimes.length - 1] + Math.ceil(60000 / L.perMin) - Date.now())
+			// spaced a little wider than perMin, which leaves room for the alert toast fetch and the
+			// member's other tabs (the server counts every live call of the member in one budget)
+			return Math.max(0, fetchTimes[fetchTimes.length - 1] + Math.ceil(60000 / (L.perMin * 0.85)) - Date.now())
 		}
 
 		const enqueue = (key, fn) =>
@@ -2521,10 +2847,7 @@
 			}
 			if (page && page.pollPresence)
 			{
-				if (Date.now() - page.presenceAt > PRESENCE_POLL_MS)
-				{
-					page.pollPresence()
-				}
+				page.pollPresence()
 			}
 		}
 
@@ -2536,30 +2859,14 @@
 			return tpl && tpl.includes('2147483647') ? tpl.replace('2147483647', String(u)) : ''
 		}
 
+		// the uss_acc_live_activity template's block; null when a style removed it (no Activity block)
 		const buildActivity = () =>
 		{
 			const tpl = document.getElementById('ussAcc-liveActivityTpl')
-			let block = null
-			if (tpl && tpl.content && tpl.content.firstElementChild)
-			{
-				block = tpl.content.firstElementChild.cloneNode(true)
-			}
+			const block = tpl && tpl.content && tpl.content.firstElementChild ? tpl.content.firstElementChild.cloneNode(true) : null
 			if (!block || !block.querySelector('.js-ussAccViewers') || !block.querySelector('.js-ussAccTyping'))
 			{
-				// the template was removed from the style: the same markup, built here
-				block = createEl('div', 'block ussAcc-activity')
-				const container = createEl('div', 'block-container')
-				const body = createEl('div', 'block-body')
-				const row = createEl('div', 'block-row block-row--minor ussAcc-activity-row js-ussAccViewersRow')
-				row.appendChild(createEl('span', 'ussAcc-activity-label', XF.phrase('uss_acc_live_viewing_now')))
-				row.appendChild(createEl('ul', 'listHeap ussAcc-activity-viewers js-ussAccViewers'))
-				row.appendChild(createEl('span', 'ussAcc-activity-more js-ussAccViewersMore'))
-				const typing = createEl('div', 'block-row block-row--minor ussAcc-activity-typing js-ussAccTyping')
-				typing.setAttribute('aria-live', 'polite')
-				body.appendChild(row)
-				body.appendChild(typing)
-				container.appendChild(body)
-				block.appendChild(container)
+				return null
 			}
 			block.hidden = true
 			return block
@@ -2637,33 +2944,62 @@
 				return
 			}
 
-			// viewers (presence), other members only, hidden-status entries never shown
+			// viewers (presence), other members only, hidden-status entries never shown; an audience too big
+			// for the list shows its size only (presence_stats, this member not counted)
 			const viewers = (p.viewers || []).filter(v => v.u !== myUid && !v.h)
+			const crowd = !p.viewers && p.viewerCount > PRESENCE_LIST_MAX ? p.viewerCount - 1 : 0
+			const shown = crowd || viewers.length
 			const row = block.querySelector('.js-ussAccViewersRow') || block.querySelector('.js-ussAccViewers').parentNode
 			const list = block.querySelector('.js-ussAccViewers')
 			const more = block.querySelector('.js-ussAccViewersMore')
-			const key = viewers.map(v => v.u + ':' + (v.a || (v.d ? v.d[2] : ''))).join(',')
+			const key = crowd ? 'n' + crowd : viewers.map(v => v.u + ':' + (v.a || (v.d ? v.d[2] : ''))).join(',')
 			if (key !== p.viewersKey)
 			{
 				p.viewersKey = key
 				list.textContent = ''
-				for (const v of viewers.slice(0, VIEWERS_MAX))
+				for (const v of crowd ? [] : viewers.slice(0, VIEWERS_MAX))
 				{
 					list.appendChild(viewerItem(v))
 				}
-				const extra = viewers.length - VIEWERS_MAX
-				if (more)
+				const extra = crowd || viewers.length - VIEWERS_MAX
+				const setMore = n =>
 				{
-					more.textContent = extra > 0 ? XF.phrase('uss_acc_live_x_more', { '{count}': formatCount(extra) }) : ''
+					if (more)
+					{
+						more.textContent = n > 0 ? XF.phrase('uss_acc_live_x_more', { '{count}': formatCount(n) }) : ''
+					}
 				}
-				if (viewers.length)
+				setMore(extra)
+				if (list.firstChild)
 				{
 					XF.activate(list)
+					// the heap is one avatar high and wraps: avatars that do not fit move to the hidden second
+					// line instead of showing as a cut slice, and are counted in "N more"
+					requestAnimationFrame(() =>
+					{
+						if (p.viewersKey !== key || !list.firstElementChild)
+						{
+							return
+						}
+						const top = list.firstElementChild.offsetTop
+						let clipped = 0
+						for (const li of list.children)
+						{
+							if (li.offsetTop > top)
+							{
+								clipped++
+							}
+						}
+						if (clipped)
+						{
+							setMore(Math.max(0, extra) + clipped)
+						}
+					})
 				}
 			}
 			if (row)
 			{
-				row.hidden = !viewers.length
+				row.hidden = !shown
 			}
 
 			// typing
@@ -2700,7 +3036,22 @@
 			}
 			typingEl.hidden = !text
 
-			block.hidden = !viewers.length && !text
+			// once the block has shown on this page it keeps its place (only fades out when empty):
+			// content after it, and the page height under a reader at the bottom, stay put
+			if (shown || text)
+			{
+				p.activityShown = true
+				block.hidden = false
+				block.classList.remove('is-empty')
+			}
+			else if (p.activityShown)
+			{
+				block.classList.add('is-empty')
+			}
+			else
+			{
+				block.hidden = true
+			}
 
 			// next expiry
 			clearTimeout(p.typingTimer)
@@ -2729,7 +3080,7 @@
 				return
 			}
 			const block = buildActivity()
-			if (!placeActivity(block))
+			if (!block || !placeActivity(block))
 			{
 				return
 			}
@@ -2746,20 +3097,41 @@
 			if (L.presence)
 			{
 				p.presenceAt = 0
+				// Every visible viewer polls, so the list (O(viewers) per reply) is fetched only for a small
+				// audience; a big one costs a count per round, and polls less often as it grows.
+				const gap = () => Math.min(PRESENCE_POLL_MAX_MS, PRESENCE_POLL_MS * Math.max(1, p.viewerCount / 100))
 				p.pollPresence = () =>
 				{
-					if (page !== p || document.hidden || p.polling)
+					if (page !== p || document.hidden || p.polling || Date.now() - p.presenceAt < gap() - 1000)
 					{
 						return
 					}
 					p.polling = true
 					p.presenceAt = Date.now()
-					presence(p.ch)
-						.then(list =>
+					presence(p.ch, true)
+						.catch(() => -1) // presence_stats refused: fall back to the list
+						.then(n =>
+						{
+							if (page !== p)
+							{
+								return null
+							}
+							if (n > PRESENCE_LIST_MAX)
+							{
+								p.viewerCount = n
+								p.viewers = null
+								return null
+							}
+							return presence(p.ch).then(list =>
+							{
+								p.viewerCount = Math.max(n, list.length)
+								p.viewers = list
+							})
+						})
+						.then(() =>
 						{
 							if (page === p)
 							{
-								p.viewers = list
 								renderActivity(p)
 							}
 						})
@@ -2832,8 +3204,13 @@
 					setTimeout(() => page === p && renderSeen(p), 1500)
 				}
 			}
-			const onBlur = () =>
+			const onBlur = e =>
 			{
+				// focus moving inside the form (editor toolbar, attachment button) is not leaving it
+				if (e.relatedTarget && form.contains(e.relatedTarget))
+				{
+					return
+				}
 				typingSentAt.delete(p.ch) // typing again later announces at once
 			}
 			form.addEventListener('input', onInput, true)
@@ -2853,6 +3230,10 @@
 
 		// ------------------------------------------------ threads
 
+		// Core threads/new-posts (posts after the last date shown): the fallback when event post ids are
+		// unknown (catch-up after a reconnect) or uss-acc/live/post is missing.  Core returns the newest 3
+		// at most, plus an id-less "there are more posts" notice linking the oldest one left out, and it
+		// always returns the newest 3, so it cannot be paged forward.
 		const fetchNewPosts = async p =>
 		{
 			if (page !== p)
@@ -2883,6 +3264,28 @@
 				{
 					(m.closest('.message') || m).remove()
 				}
+				else
+				{
+					p.newPosts.delete(toInt(m.id.slice(8)))
+				}
+			}
+			// The notice means more than 3 posts are newer than `after`.  Since `after` is one second before
+			// the last date, it always links the post shown last here, and one more new post than the 3
+			// returned may or may not exist: the reply cannot tell.  Treat it as a gap: insert none of them,
+			// keep the last date, and link to the first new post instead (never skip posts silently).
+			let gap = false
+			for (const n of Array.from(tpl.content.children))
+			{
+				if (n.matches('.message') && !n.matches('[id^="js-post-"]'))
+				{
+					gap = true
+					n.remove()
+				}
+			}
+			if (gap)
+			{
+				showNewPostsIndicator(p.marker, null, true)
+				return
 			}
 			if (!tpl.content.querySelector('.message'))
 			{
@@ -2890,24 +3293,179 @@
 				return
 			}
 			data.html.content = tpl.innerHTML
-			// XF's own "messages have been posted" notices (draft autosave, 1.0.x) are now stale
-			for (const el of container.querySelectorAll('.js-newMessagesIndicator'))
-			{
-				el.remove()
-			}
 			setLastDate(p.marker, data.lastDate)
 			insertLiveMessages(data.html, container, () => startFollow(p))
 		}
+
+		// New posts by the ids their 'post' events carried, rendered for this viewer by uss-acc/live/post
+		// (LIVE_POSTS_MAX per request, oldest first): none is skipped however many arrive while the tab
+		// is hidden.  A failed request keeps its ids for the next event and shows XF's notice meanwhile; a
+		// 429 waits and retries.  The last date only moves past posts that were rendered or are gone.
+		// one run per page at a time: a second flush (events arriving during a request re-arm the queue)
+		// would otherwise ask for the same ids again, since they leave newPosts only once answered
+		const fetchNew = async p =>
+		{
+			if (p.newBusy)
+			{
+				p.newAgain = true
+				return
+			}
+			p.newBusy = true
+			try
+			{
+				await fetchNewRun(p)
+			}
+			finally
+			{
+				p.newBusy = false
+				if (p.newAgain && page === p)
+				{
+					p.newAgain = false
+					enqueue('newposts', () => fetchNew(p))
+				}
+			}
+		}
+
+		const fetchNewRun = async p =>
+		{
+			if (page !== p)
+			{
+				return
+			}
+			const container = getMessagesContainer()
+			if (!container)
+			{
+				return
+			}
+			if (!L.postUrl)
+			{
+				p.newPosts.clear()
+				await fetchNewPosts(p)
+				return
+			}
+			const ids = []
+			for (const id of Array.from(p.newPosts.keys()).sort((a, b) => a - b))
+			{
+				if (byId('js-post-' + id))
+				{
+					p.newPosts.delete(id)
+				}
+				else
+				{
+					ids.push(id)
+				}
+			}
+			for (let i = 0; i < ids.length; i += LIVE_POSTS_MAX)
+			{
+				if (i && !spend())
+				{
+					enqueue('newposts', () => fetchNew(p))
+					return
+				}
+				const chunk = ids.slice(i, i + LIVE_POSTS_MAX)
+				const data = await liveAjax('POST', L.postUrl, { post_ids: chunk.join(','), thread_id: toInt(p.marker.getAttribute('data-uss-rt-thread')), mark_read: 1 })
+				if (page !== p)
+				{
+					return
+				}
+				if (data && data.rateLimited)
+				{
+					backOff(data.retryAfter)
+					enqueue('newposts', () => fetchNew(p))
+					return
+				}
+				if (!data || (!data.html && !Array.isArray(data.gone)))
+				{
+					showNewPostsIndicator(p.marker, null, true)
+					return
+				}
+				let date = 0
+				for (const id of chunk)
+				{
+					date = Math.max(date, p.newPosts.get(id) || 0)
+					p.newPosts.delete(id)
+				}
+				setLastDate(p.marker, date)
+				if (data.html && data.html.content)
+				{
+					insertLiveMessages(data.html, container, () => startFollow(p))
+				}
+			}
+		}
+
+		const queueNewPost = (p, postId, date) =>
+		{
+			if (postId)
+			{
+				p.newPosts.set(postId, date)
+			}
+			enqueue('newposts', () => fetchNew(p))
+		}
+
+		// A thread quick reply (load_extra) answers with the 3 newest posts after its last_date and, when
+		// there are more, core's id-less "There are more posts to display" notice in front of them, which
+		// QuickReply would leave between posts for good (last_date falls behind while a live fetch waits out
+		// a 429).  Capture on the document runs before QuickReply.afterSubmit: the notice is taken out, and
+		// once XF has inserted the reply the live queue brings the skipped posts (in id order, appendLive),
+		// or, with nothing queued, XF's own notice goes at the end.
+		document.addEventListener('ajax-submit:response', e =>
+		{
+			const p = page
+			const form = e.target
+			const d = e.data
+			if (!p || p.kind !== 'thread' || !(form instanceof HTMLFormElement) || !form.matches('.js-quickReply')
+				|| !d || d.errors || d.exception || !d.html || typeof d.html.content !== 'string')
+			{
+				return
+			}
+			const tpl = document.createElement('template')
+			tpl.innerHTML = d.html.content
+			let gap = false
+			for (const n of Array.from(tpl.content.children))
+			{
+				if (n.matches('.message') && !n.matches('[id^="js-post-"]'))
+				{
+					n.remove()
+					gap = true
+				}
+			}
+			if (!gap)
+			{
+				return
+			}
+			d.html.content = tpl.innerHTML
+			const input = form.querySelector('input[name="last_date"]')
+			const before = input ? toInt(input.value) : 0
+			setTimeout(() =>
+			{
+				if (page !== p)
+				{
+					return
+				}
+				if (p.newPosts.size)
+				{
+					enqueue('newposts', () => fetchNew(p))
+				}
+				else if (before)
+				{
+					// from the pre-reply date (afterSubmit has moved last_date past the gap); a link to the
+					// first skipped post, since loading in place would repeat the reply's posts
+					showNewPostsIndicator(p.marker, null, true, before)
+				}
+			}, 0)
+		}, true)
 
 		// Once live messages extend a page past what the server rendered, a reload or a shared link of
 		// the old URL would land on the wrong page or post. From then on the URL follows the message being
 		// read: XF's own permalink for it (threads/<thread>/post-<id>, direct-messages/replies/<id>), taken
 		// from the message's attribution link, so route filters and custom routes are respected.
-		// replaceState keeps history.state (the SPA's entry), so Back and Forward are unchanged.
+		// The SPA replaces the URL itself (XF.UssAcc.Spa.replaceUrl), so its own current URL, scroll position
+		// and anchor follow too and Back / Forward stay right; without the SPA a plain replaceState does.
 		const messageLink = el =>
 		{
-			const pid = el.id && el.id.startsWith('js-post-') ? el.id.slice(8) : ''
-			const mid = el.id && el.id.startsWith('convMessage-') ? el.id.slice(12) : ''
+			const id = msgId(el)
+			const pid = id.startsWith('js-post-') ? id.slice(8) : ''
+			const mid = id.startsWith('convMessage-') ? id.slice(12) : ''
 			const sel = pid
 				? 'a[href*="/post-' + pid + '"]'
 				: (mid ? 'a[href*="/replies/' + mid + '/"]' : '')
@@ -2924,7 +3482,7 @@
 			const container = getMessagesContainer() || document
 			const line = Math.round(window.innerHeight / 3)
 			let reading = null
-			for (const m of container.querySelectorAll('.message[id^="js-post-"], .message[id^="convMessage-"]'))
+			for (const m of container.querySelectorAll(MSG_SEL))
 			{
 				if (m.getBoundingClientRect().top <= line)
 				{
@@ -2943,9 +3501,14 @@
 			try
 			{
 				const u = new URL(href, location.href)
-				if (u.origin === location.origin && u.pathname + u.search !== location.pathname + location.search)
+				const path = u.pathname + u.search
+				if (u.origin === location.origin && path !== location.pathname + location.search)
 				{
-					history.replaceState(history.state, '', u.pathname + u.search)
+					const spa = XF.UssAcc.Spa
+					if (!spa || typeof spa.replaceUrl !== 'function' || !spa.replaceUrl(path))
+					{
+						history.replaceState(history.state, '', path)
+					}
 				}
 			}
 			catch (e)
@@ -2998,13 +3561,41 @@
 					ids.push(id)
 				}
 			}
+			// over the cap or answered 429: what is not done yet goes back in the queue (a newer request for
+			// the same post wins; a full re-render covers a reaction)
+			const requeue = rest =>
+			{
+				for (const id of rest)
+				{
+					if (p.postWant.get(id) !== 'full')
+					{
+						p.postWant.set(id, want.get(id))
+					}
+				}
+				enqueue('posts', () => fetchPosts(p))
+			}
 			for (let i = 0; i < ids.length && page === p; i += LIVE_POSTS_MAX)
 			{
+				if (i && !spend())
+				{
+					requeue(ids.slice(i))
+					return
+				}
 				const chunk = ids.slice(i, i + LIVE_POSTS_MAX)
-				const data = await liveAjax('POST', L.postUrl, chunk.length === 1 ? { post_id: chunk[0] } : { post_ids: chunk.join(',') })
-				if (page !== p || !data)
+				const data = await liveAjax('POST', L.postUrl, chunk.length === 1 ? { post_id: chunk[0] } : { post_ids: chunk.join(','), thread_id: toInt(p.marker.getAttribute('data-uss-rt-thread')) })
+				if (page !== p)
 				{
 					return
+				}
+				if (data && data.rateLimited)
+				{
+					backOff(data.retryAfter)
+					requeue(ids.slice(i))
+					return
+				}
+				if (!data)
+				{
+					continue // failed: left as it is until the next change to these posts
 				}
 				// single-post replies say gone:true; batch replies list the ids this viewer cannot see
 				const gone = data.gone === true ? chunk : (Array.isArray(data.gone) ? data.gone.map(toInt) : [])
@@ -3017,6 +3608,9 @@
 					XF.setupHtmlInsert(data.html, (node, d, onComplete) =>
 					{
 						const targets = []
+						// computed before the change: a reactions bar or an edit on the last post must not
+						// push the quick reply down under a reader at the end
+						const pin = endPin(null)
 						keepReadingPosition(() =>
 						{
 							for (const fresh of allMessages(node))
@@ -3028,7 +3622,7 @@
 									targets.push(t)
 								}
 							}
-						})
+						}, null, pin)
 						onComplete(true)
 						for (const t of targets)
 						{
@@ -3082,7 +3676,7 @@
 							{
 								if (page === p && !byId('js-post-' + postId))
 								{
-									enqueue('newposts', () => fetchNewPosts(p))
+									queueNewPost(p, postId, toInt(data.post_date))
 								}
 							}, OWN_REPLY_CHECK_MS)
 						}
@@ -3101,9 +3695,9 @@
 					}
 					else if (p.live)
 					{
-						noteLiveInserted(toInt(data.post_id), () => page === p)
-						bumpTitleCount('p' + toInt(data.post_id))
-						enqueue('newposts', () => fetchNewPosts(p))
+						noteLiveInserted(postId, () => page === p)
+						bumpTitleCount('p' + postId)
+						queueNewPost(p, postId, toInt(data.post_date))
 					}
 					else
 					{
@@ -3114,7 +3708,9 @@
 				}
 
 				case 'post_edit':
-					if (p.live && toInt(data.user_id) !== myUid)
+					// the member's own edit from another tab or device is applied too; only the tab
+					// that saved it (quick edit already shows the result) skips it
+					if (p.live && !(toInt(data.user_id) === myUid && isOwnRecentEdit(toInt(data.post_id))))
 					{
 						queuePost(p, toInt(data.post_id), 'full')
 					}
@@ -3143,15 +3739,52 @@
 			return anchor ? anchor.closest('.message') : null
 		}
 
+		// one request per message id (live/dm-message), oldest first; an id leaves dmPending only once
+		// its request was answered, so a 429 or the per-minute cap re-queues the rest instead of leaving a
+		// hole in the conversation
+		// one run per page at a time, as fetchNew: ids stay in dmPending until answered
 		const fetchDmNew = async p =>
 		{
+			if (p.dmBusy)
+			{
+				p.dmAgain = true
+				return
+			}
+			p.dmBusy = true
+			try
+			{
+				await fetchDmNewRun(p)
+			}
+			finally
+			{
+				p.dmBusy = false
+				if (p.dmAgain && page === p)
+				{
+					p.dmAgain = false
+					enqueue('dmnew', () => fetchDmNew(p))
+				}
+				else if (p.dmAfterMore && page === p && !p.dmPending.size)
+				{
+					// the catch-up hit the server's cap: ask for the next ids, now after the rendered ones
+					p.dmAfterMore = false
+					enqueue('catchup', () => fetchDmAfter(p))
+				}
+			}
+		}
+
+		const fetchDmNewRun = async p =>
+		{
 			const ids = Array.from(p.dmPending.keys()).sort((a, b) => a - b)
+			let sent = false
 			for (const id of ids)
 			{
-				const date = p.dmPending.get(id)
-				p.dmPending.delete(id)
-				if (page !== p || dmMessageEl(id))
+				if (page !== p)
 				{
+					return
+				}
+				if (!p.dmPending.has(id) || dmMessageEl(id))
+				{
+					p.dmPending.delete(id)
 					continue
 				}
 				const container = document.querySelector('.js-replyNewMessageContainer')
@@ -3159,6 +3792,12 @@
 				{
 					return
 				}
+				if (sent && !spend())
+				{
+					enqueue('dmnew', () => fetchDmNew(p))
+					return
+				}
+				sent = true
 				// the newest one marks the conversation read, as opening it would (core actionView): this
 				// tab is visible (enqueue runs visible only), which also publishes dm_read for "Seen"
 				const params = { message_id: id }
@@ -3167,16 +3806,93 @@
 					params.mark_read = 1
 				}
 				const data = await liveAjax('POST', p.msgUrl, params)
-				if (page !== p || !data || data.gone || !data.html || dmMessageEl(id))
+				if (page !== p)
+				{
+					return
+				}
+				if (data && data.rateLimited)
+				{
+					backOff(data.retryAfter)
+					enqueue('dmnew', () => fetchDmNew(p))
+					return
+				}
+				const date = p.dmPending.get(id)
+				p.dmPending.delete(id)
+				if (!data || data.gone || !data.html || dmMessageEl(id))
 				{
 					continue
 				}
-				setLastDate(p.marker, date)
+				setLastDate(p.marker, toInt(data.message_date) || date)
 				insertLiveMessages(data.html, container, () =>
 				{
 					renderSeen(p)
 					startFollow(p)
 				})
+			}
+		}
+
+		// Catch-up after the connection was down (events published meanwhile were lost): the ids of the
+		// messages after the newest one shown, from live/dm-message's after mode, go through fetchDmNew.
+		// A server without that mode answers with an error or without message_ids: asked once per page
+		// load, then never.
+		let dmAfterMissing = false
+		const fetchDmAfter = async p =>
+		{
+			const container = document.querySelector('.js-replyNewMessageContainer')
+			if (page !== p || dmAfterMissing || !p.msgUrl || !container)
+			{
+				return
+			}
+			let lastId = toInt(p.marker.getAttribute('data-uss-rt-last-id'))
+			for (const el of container.querySelectorAll(MSG_SEL))
+			{
+				lastId = Math.max(lastId, toInt(msgId(el).replace('convMessage-', '')))
+			}
+			const afterDate = getLastDate(p.marker)
+			// a follow-up request (cap reached) whose cursor did not move would only fetch the same ids again
+			const cursor = afterDate + ':' + lastId
+			if (p.dmAfterCursor === cursor)
+			{
+				return
+			}
+			const data = await liveAjax('POST', p.msgUrl, {
+				conversation_id: toInt(p.marker.getAttribute('data-uss-rt-dm')),
+				after_date: afterDate,
+				after_id: lastId,
+			})
+			if (page !== p)
+			{
+				return
+			}
+			if (data && data.rateLimited)
+			{
+				backOff(data.retryAfter)
+				enqueue('catchup', () => fetchDmAfter(p))
+				return
+			}
+			// an error reply (null: a server without the after mode answers with an XF error) or a reply
+			// without message_ids (gone): not asked again on this page
+			if (!data || !Array.isArray(data.message_ids))
+			{
+				dmAfterMissing = true
+				return
+			}
+			for (const id of data.message_ids.map(toInt))
+			{
+				if (id && !dmMessageEl(id) && !p.dmPending.has(id))
+				{
+					p.dmPending.set(id, 0)
+				}
+			}
+			if (p.dmPending.size)
+			{
+				// a full page of ids (server cap DM_AFTER_MAX = 20): more may follow once these are shown
+				if (data.message_ids.length >= DM_AFTER_MAX)
+				{
+					p.dmAfterCursor = cursor
+					p.dmAfterMore = true
+				}
+				enqueue('dmnew', () => fetchDmNew(p))
 			}
 		}
 
@@ -3186,7 +3902,8 @@
 			{
 				return
 			}
-			enqueue('dm:' + id + ':' + what, async () =>
+			const key = 'dm:' + id + ':' + what
+			const job = async () =>
 			{
 				const el = dmMessageEl(id)
 				if (page !== p || !el || isEditing(el) || !p.msgUrl)
@@ -3199,7 +3916,12 @@
 				{
 					return
 				}
-				if (data.gone)
+				if (data.rateLimited)
+				{
+					backOff(data.retryAfter)
+					enqueue(key, job)
+				}
+				else if (data.gone)
 				{
 					fadeRemove(current)
 				}
@@ -3207,7 +3929,8 @@
 				{
 					replaceMessage(current, data.html, what)
 				}
-			})
+			}
+			enqueue(key, job)
 		}
 
 		const messageUserId = el =>
@@ -3249,19 +3972,26 @@
 			}
 
 			const show = lastOwn && readMax && messageDate(lastOwn) && messageDate(lastOwn) <= readMax ? lastOwn : null
-			for (const el of container.querySelectorAll('.ussAcc-seen'))
+			const stale = Array.from(container.querySelectorAll('.ussAcc-seen')).filter(el => !show || !show.contains(el))
+			const add = show && !show.querySelector('.ussAcc-seen')
+			if (!stale.length && !add)
 			{
-				if (!show || !show.contains(el))
+				return
+			}
+			// the mark moving down from an earlier message must not move what the member reads
+			keepReadingPosition(() =>
+			{
+				for (const el of stale)
 				{
 					el.remove()
 				}
-			}
-			if (show && !show.querySelector('.ussAcc-seen'))
-			{
-				const mark = createEl('div', 'ussAcc-seen', XF.phrase('uss_acc_live_seen'))
-				const anchor = show.querySelector('.message-main') || show.querySelector('.message-cell--main') || show
-				anchor.appendChild(mark)
-			}
+				if (add)
+				{
+					const mark = createEl('div', 'ussAcc-seen', XF.phrase('uss_acc_live_seen'))
+					const anchor = show.querySelector('.message-main') || show.querySelector('.message-cell--main') || show
+					anchor.appendChild(mark)
+				}
+			})
 		}
 
 		const onDm = (p, data, info) =>
@@ -3383,6 +4113,7 @@
 			clearTimeout(timer)
 			timer = null
 			waitVisible = false
+			fadedNodes.clear() // placeholders of the page being left
 			if (!page)
 			{
 				return
@@ -3425,10 +4156,12 @@
 			marker,
 			ch: marker ? marker.getAttribute('data-uss-rt-channel') : null,
 			typers: new Map(),
-			viewers: [],
+			viewers: null, // presence list; null until known, or while the audience is too big for it
+			viewerCount: -1, // members on the channel (this one included); -1 = not known yet
 			viewersKey: null,
 			detach: [],
 			postWant: new Map(), // post id -> 'full' | 'react', fetched together
+			newPosts: new Map(), // post id -> post_date of 'post' events not inserted yet
 			follow: false, // the URL follows the message being read (after live inserts extend the page)
 			followTimer: null,
 			dmPending: new Map(),
@@ -3457,11 +4190,8 @@
 			if (thread)
 			{
 				const p = newPage('thread', thread)
-				// 1.0.x markers carry neither attribute: they are only rendered on the latest page
-				p.latest = !thread.hasAttribute('data-uss-rt-latest') || thread.getAttribute('data-uss-rt-latest') === '1'
-				p.live = thread.hasAttribute('data-uss-rt-live')
-					? thread.getAttribute('data-uss-rt-live') === '1'
-					: !!L.threads
+				p.latest = thread.getAttribute('data-uss-rt-latest') === '1'
+				p.live = thread.getAttribute('data-uss-rt-live') === '1'
 				if (thread.getAttribute('data-uss-rt-post-url'))
 				{
 					L.postUrl = L.postUrl || thread.getAttribute('data-uss-rt-post-url')
@@ -3473,9 +4203,9 @@
 			else if (dm)
 			{
 				const p = newPage('dm', dm)
-				p.latest = !dm.hasAttribute('data-uss-rt-latest') || dm.getAttribute('data-uss-rt-latest') === '1'
+				p.latest = dm.getAttribute('data-uss-rt-latest') === '1'
 				p.msgUrl = dm.getAttribute('data-uss-rt-msg-url') || L.dmUrl || ''
-				p.seen = dm.hasAttribute('data-uss-rt-seen') ? dm.getAttribute('data-uss-rt-seen') === '1' : !!L.seen
+				p.seen = dm.getAttribute('data-uss-rt-seen') === '1'
 				page = p
 				setupActivity(p)
 				setupTypingSender(p)
@@ -3528,13 +4258,55 @@
 			}
 		}
 
+		// Connection state of this browser's socket (own, or the leader's).  Events published while it was
+		// down (network loss, idle close, bfcache, leader failover: a new leader starts with its own socket
+		// down) are lost, so once it is up again the latest page fetches what it missed, after its channel
+		// is subscribed again, through the queue (jitter, visible tabs only, cap).  A thread page without
+		// live posts gets XF's notice from the next post event instead: core new-posts would also mark the
+		// thread read for posts this member never sees.
+		let up = false
+		let sawDown = false
+		const onState = isUp =>
+		{
+			if (!isUp)
+			{
+				sawDown = sawDown || up
+				up = false
+				return
+			}
+			up = true
+			if (!sawDown)
+			{
+				return
+			}
+			sawDown = false
+			const p = page
+			if (!p || !p.latest || !p.ch || (p.kind === 'thread' && !p.live))
+			{
+				return
+			}
+			subscribedPromise(p.ch).then(ok =>
+			{
+				if (!ok || page !== p)
+				{
+					return
+				}
+				enqueue('catchup', () => (p.kind === 'thread' ? fetchNewPosts(p) : fetchDmAfter(p)))
+			})
+		}
+
 		return {
 			configure,
 			scan,
 			cleanup,
 			onEvent,
 			onVisible,
+			onState,
 			getPage: () => page,
+			// the same per-minute budget for live calls made outside the queue (the alert toast)
+			budgetWait: rateOk,
+			trySpend: spend,
+			backOff,
 		}
 	})()
 
@@ -3680,28 +4452,40 @@
 			}
 		}
 
-		// once per burst, at most once per 10 s across tabs
-		const scheduleFetch = () =>
+		// once per burst, at most once per 10 s across tabs; it spends from the live budget the thread
+		// and dm fetches use (the server counts them together), and waits instead of dropping the toast
+		// when that budget is used up or the server answers 429
+		const scheduleFetch = (delay = 0) =>
 		{
 			if (fetchTimer)
 			{
 				return
 			}
 			const last = toInt(lsGet(LS_AT))
-			const wait = Math.max(800, last + TOAST_MIN_GAP_MS - Date.now())
+			const wait = Math.max(800, delay, last + TOAST_MIN_GAP_MS - Date.now())
 			fetchTimer = setTimeout(async () =>
 			{
 				fetchTimer = null
-				lsSet(LS_AT, Date.now())
 				const url = U.alertsUrl
 				if (!url || stopped)
 				{
 					return
 				}
+				if (!Live.trySpend())
+				{
+					scheduleFetch(Live.budgetWait())
+					return
+				}
+				lsSet(LS_AT, Date.now())
 				// uss-acc/live/alert: the newest unviewed alerts, marking nothing viewed or read (the
 				// alerts badge keeps its count until the member opens the alerts menu)
 				const data = await liveAjax('POST', url)
-				if (data && data.html)
+				if (data && data.rateLimited)
+				{
+					Live.backOff(data.retryAfter)
+					scheduleFetch(data.retryAfter * 1000)
+				}
+				else if (data && data.html)
 				{
 					present(data.html)
 				}
@@ -3717,9 +4501,13 @@
 			{
 				return null
 			}
-			return (claimId && scope.querySelector('.js-alert[data-alert-id="' + claimId + '"]'))
-				|| scope.querySelector('.js-alert.is-unread')
-				|| scope.querySelector('.js-alert')
+			// the claimed alert only: when it is no longer among the newest unviewed (read through a live
+			// fetch, gone with an unreact, not viewable) an older alert must not be shown as new
+			if (claimId)
+			{
+				return scope.querySelector('.js-alert[data-alert-id="' + claimId + '"]')
+			}
+			return scope.querySelector('.js-alert.is-unread') || scope.querySelector('.js-alert')
 		}
 
 		// the post an alert row links to (core alert_post_* templates: link('posts', $content), friendly
@@ -3891,32 +4679,35 @@
 						offset = Math.max(offset, window.innerHeight - r.top)
 					}
 				}
-				// never over a composer's submit buttons: the quick reply's button group, the Messenger
-				// composer, and the buttons of the form holding the focused editor or field, while they
-				// are in the lower half of the window in the toast's column
-				const obstacles = new Set(document.querySelectorAll('.js-quickReply .formButtonGroup, .js-ussMsgrComposer'))
-				const active = document.activeElement
-				if (active && active !== document.body && active.closest)
+			}
+			// never over a composer's submit buttons: the quick reply's button group, the Messenger
+			// composer, and the buttons of the form holding the focused editor or field, while they are
+			// in the toast's half of the window and column (a top stack is full width on phones): a top
+			// stack moves below them, a bottom stack above them
+			const top = pos.indexOf('top') === 0
+			const obstacles = new Set(document.querySelectorAll('.js-quickReply .formButtonGroup, .js-ussMsgrComposer'))
+			const active = document.activeElement
+			if (active && active !== document.body && active.closest)
+			{
+				const form = active.closest('form')
+				const group = form ? form.querySelector('.formButtonGroup') : null
+				if (group)
 				{
-					const form = active.closest('form')
-					const group = form ? form.querySelector('.formButtonGroup') : null
-					if (group)
-					{
-						obstacles.add(group)
-					}
+					obstacles.add(group)
 				}
-				const col = stack.getBoundingClientRect()
-				const half = window.innerHeight / 2
-				for (const el of obstacles)
+			}
+			const col = stack.getBoundingClientRect()
+			const half = window.innerHeight / 2
+			for (const el of obstacles)
+			{
+				const r = el.getBoundingClientRect()
+				if (!r.height || r.top >= window.innerHeight || r.bottom <= 0
+					|| (top ? r.top >= half : r.bottom <= half)
+					|| r.right <= col.left || r.left >= col.right)
 				{
-					const r = el.getBoundingClientRect()
-					if (!r.height || r.top >= window.innerHeight || r.bottom <= half
-						|| r.right <= col.left || r.left >= col.right)
-					{
-						continue
-					}
-					offset = Math.max(offset, window.innerHeight - r.top)
+					continue
 				}
+				offset = Math.max(offset, top ? r.bottom : window.innerHeight - r.top)
 			}
 			stack.style.setProperty('--ussAcc-toast-offset', Math.max(0, Math.round(offset)) + 'px')
 		}
@@ -3955,6 +4746,12 @@
 			document.addEventListener('focusin', remeasure)
 			document.addEventListener('focusout', remeasure)
 			document.addEventListener('input', remeasure, { passive: true })
+			// live changes fire no scroll or input (a reactions bar or an edit above the quick reply): any
+			// change to the page height measures again (remeasure runs once per frame, and only with toasts)
+			if (typeof ResizeObserver === 'function')
+			{
+				new ResizeObserver(remeasure).observe(document.body)
+			}
 		}
 
 		const getStack = pos =>
@@ -3970,11 +4767,60 @@
 			return stack
 		}
 
+		// FLIP: toasts that stay glide (transform only, @ussAcc-slide) to their new place when one is added
+		// or removed, instead of jumping; nothing moves with prefers-reduced-motion
+		const flipToasts = (stack, mutate) =>
+		{
+			const before = new Map()
+			for (const el of stack.children)
+			{
+				before.set(el, el.getBoundingClientRect().top)
+			}
+			mutate()
+			if (reducedMotion())
+			{
+				return
+			}
+			for (const el of stack.children)
+			{
+				const top = before.get(el)
+				const dy = top === undefined ? 0 : top - el.getBoundingClientRect().top
+				if (Math.abs(dy) >= 1 && typeof el.animate === 'function')
+				{
+					el.animate([{ transform: `translateY(${ dy }px)` }, { transform: 'translateY(0)' }],
+						{ duration: 250, easing: 'ease-out', composite: 'add' })
+				}
+			}
+		}
+		// fade out in place (opacity), then remove with the others gliding into the space
+		const leaveToast = (stack, el) =>
+		{
+			if (!el || el.classList.contains('is-leaving'))
+			{
+				return
+			}
+			el.classList.add('is-leaving')
+			el.classList.remove('is-active')
+			setTimeout(() => flipToasts(stack, () => el.remove()), 200)
+		}
+
 		const toast = row =>
 		{
 			const pos = positions.includes(U.toastPos) ? U.toastPos : 'bottom-right'
 			const stack = getStack(pos)
-			measure(stack, pos)
+			if (!stack.firstElementChild)
+			{
+				// a new or empty stack takes its place at once (its offset may be 0 or stale): only the toast's
+				// own small rise animates, never a slide of the whole stack across the quick reply
+				stack.style.transition = 'none'
+				measure(stack, pos)
+				void stack.offsetHeight
+				stack.style.transition = ''
+			}
+			else
+			{
+				measure(stack, pos)
+			}
 			bindRemeasure()
 
 			if (U.toastAvatar === false || U.toastAvatar === 0)
@@ -4024,20 +4870,22 @@
 			content.appendChild(footer)
 			item.appendChild(content)
 
-			// newest nearest to the anchored edge; at most 3
-			if (pos.indexOf('top') === 0)
+			// newest nearest to the anchored edge; at most 3 (the oldest beyond that fades out like a dismiss)
+			flipToasts(stack, () =>
 			{
-				stack.prepend(item)
-			}
-			else
+				if (pos.indexOf('top') === 0)
+				{
+					stack.prepend(item)
+				}
+				else
+				{
+					stack.appendChild(item)
+				}
+			})
+			const live = Array.from(stack.querySelectorAll('.ussAcc-toast:not(.is-leaving)'))
+			for (let i = 3; i < live.length; i++)
 			{
-				stack.appendChild(item)
-			}
-			const items = stack.querySelectorAll('.ussAcc-toast')
-			for (let i = 3; i < items.length; i++)
-			{
-				const old = pos.indexOf('top') === 0 ? items[i] : items[items.length - 1 - i]
-				old.remove()
+				leaveToast(stack, pos.indexOf('top') === 0 ? live[i] : live[live.length - 1 - i])
 			}
 
 			XF.activate(item)
@@ -4046,8 +4894,7 @@
 			const dismiss = () =>
 			{
 				clearTimeout(hideTimer)
-				item.classList.remove('is-active')
-				setTimeout(() => item.remove(), 400)
+				leaveToast(stack, item)
 			}
 			const arm = () =>
 			{
@@ -4154,16 +5001,18 @@
 		return Promise.resolve(false)
 	}
 
-	const subscribe = (ch, tok) =>
+	// typingTok: the token of the channel's typing twin (data-rt-typing-token); without it the channel
+	// works as before, only typing is not sent or received
+	const subscribe = (ch, tok, typingTok) =>
 	{
 		if (!booted)
 		{
 			// a caller initialised before this file's XF.ready handler (e.g. the Messenger on a full
 			// page load): hold the request until init() has read the config and the channel prefix
-			return new Promise(resolve => preInitSubs.push({ ch, tok, resolve }))
+			return new Promise(resolve => preInitSubs.push({ ch, tok, typingTok, resolve }))
 		}
 		const parsed = parseChannel(ch)
-		if (!cfg || stopped || !parsed || typeof tok !== 'string' || !tok)
+		if (!cfg || stopped || !parsed || parsed.typing || typeof tok !== 'string' || !tok)
 		{
 			return Promise.resolve(false)
 		}
@@ -4172,7 +5021,12 @@
 		{
 			return Promise.resolve(false)
 		}
-		apiWants.set(ch, { kind: parsed.kind, id: parsed.id, tid: parsed.kind === 'thread' ? parsed.id : 0, tok, exp })
+		apiWants.set(ch, { kind: parsed.kind, id: parsed.id, tok, exp })
+		const tch = typingOf(ch)
+		if (tch && typeof typingTok === 'string' && typingTok && !isRevoked(tch, exp))
+		{
+			apiWants.set(tch, { kind: parsed.kind, id: parsed.id, tok: typingTok, exp, typing: true })
+		}
 		setLocalWants(computeWants())
 		return subscribedPromise(ch)
 	}
@@ -4183,6 +5037,7 @@
 		{
 			return
 		}
+		apiWants.delete(typingOf(ch))
 		typingSentAt.delete(ch)
 		setLocalWants(computeWants())
 	}
@@ -4210,8 +5065,9 @@
 		return true
 	}
 
-	// members on the channel now: [{u, n, a}] from Centrifugo presence (this member included)
-	const presence = ch =>
+	// members on the channel now: [{u, n, a, d, h}] from Centrifugo presence (this member included);
+	// stats: their number only (presence_stats), for an audience too big to list every round
+	const presence = (ch, stats) =>
 	{
 		if (!cfg || stopped || !localWants.has(ch))
 		{
@@ -4219,17 +5075,16 @@
 		}
 		if (mode === 'leader' || mode === 'solo')
 		{
-			return doPresence(ch)
+			return doPresence(ch, stats)
 		}
-		return rpc('presence', { ch }).then(r =>
+		return rpc(stats ? 'presence_stats' : 'presence', { ch }).then(r =>
 		{
-			if (!r || !r.ok || !Array.isArray(r.list))
+			if (!r || !r.ok || (stats ? typeof r.users !== 'number' : !Array.isArray(r.list)))
 			{
 				throw new Error('presence failed')
 			}
-			return r.list
-				.map(v => ({ u: toInt(v && v.u), n: v && typeof v.n === 'string' ? v.n : '', a: v && typeof v.a === 'string' ? v.a : null, h: !!(v && v.h) }))
-				.filter(v => v.u)
+			// the leader's entries, checked again like its own (normInfo keeps the letter avatar `d`)
+			return stats ? r.users : r.list.map(v => normInfo({ user: v && v.u, conn_info: v })).filter(Boolean)
 		})
 	}
 
@@ -4246,18 +5101,15 @@
 			booted = true
 			for (const p of preInitSubs.splice(0))
 			{
-				p.resolve(subscribe(p.ch, p.tok))
+				p.resolve(subscribe(p.ch, p.tok, p.typingTok))
 			}
 		}
 	}
 
 	const boot = () =>
 	{
-		// XF.config.ussAccRt (this feature's own helper_js_global modification); XF.config.ussAcc.rt is
-		// accepted as a fallback for builds whose SPA config block also carries it
-		const c = XF.config
-			? (XF.config.ussAccRt || (XF.config.ussAcc && XF.config.ussAcc.rt) || null)
-			: null
+		// XF.config.ussAccRt (this feature's own helper_js_global modification)
+		const c = XF.config ? XF.config.ussAccRt || null : null
 		if (!c || !c.uid || !c.ch || !c.tokenUrl || typeof WebSocket === 'undefined')
 		{
 			return
@@ -4273,6 +5125,9 @@
 		myUid = parseInt(XF.config.userId, 10) || 0
 		const colon = String(cfg.ch).indexOf(':')
 		chanPrefix = colon > 0 ? String(cfg.ch).slice(0, colon + 1) : ''
+		// only '<prefix>_typing', the namespace the server mints typing tokens for
+		const tns = cfg.live && typeof cfg.live === 'object' ? String(cfg.live.tns || '') : ''
+		typingPrefix = chanPrefix && tns === chanPrefix.slice(0, -1) + '_typing' ? tns + ':' : ''
 
 		// the page's member, the config's member and the token's sub must all agree
 		if (!myUid || cfg.uid !== myUid || !subMatches(cfg.tok))
@@ -4399,15 +5254,6 @@
 						emitState()
 					}
 					deliver(msg.ch, msg.data.t === 'typing' ? { t: 'typing' } : msg.data, info)
-				}
-			})
-			XF.CrossTab.on(EV_POST, msg =>
-			{
-				// a 1.0.x leader (another tab not yet reloaded after an upgrade)
-				if (mode === 'follower' && !frozen && !stopped && msg && msg.uid === cfg.uid && msg.ch
-					&& msg.data && msg.data.t === 'post')
-				{
-					deliver(msg.ch, msg.data, null)
 				}
 			})
 			XF.CrossTab.on(EV_RPC, onRpc)

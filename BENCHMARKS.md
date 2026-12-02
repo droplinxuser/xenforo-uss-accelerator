@@ -1,5 +1,47 @@
 # Benchmarks
 
+## 2026-12-03 — 1.1.1 (unreleased), add-on off vs on vs on without realtime
+
+**Host and stack:** same Xeon E-2236 test host (clock pinned at 3.6 GHz for the run: 3599–3600 MHz on every CPU under load, restored afterwards), PHP 8.5.13, MariaDB 11.8, Valkey 9.2.1, XenForo 2.3.14 with XFMG and XFES, Centrifugo v6 on loopback. USS Accelerator 1.1.1 working tree, `ussAccSpa = all`, render cache on, every live feature on.
+
+**Forum:** a fresh, unseeded install (about 20 members, 3 forum threads) after a 12-member load test. The two 20-post bench threads (heavy BB code and plain) were made with the same generator as the 1.0.1 run. The forum index is much lighter than on the seeded forum, so its absolute numbers are not comparable with the 1.0.0 table.
+
+**Method:** as in the sections above: loopback HTTPS, `wrk -t4 -c100 -d10s` after a 2 s warm-up, gzip, member session cookie (members bypass the nginx guest cache), 3 rounds with the arm order rotated, medians with the range in brackets. Arms:
+- **off**: `xf:addon-disable USS/Accelerator`
+- **on**: add-on on, `ussAccRealtime = 1`
+- **nort**: add-on on, `ussAccRealtime = 0`
+
+The add-on state and the option were read back after every switch. Before and after each tier a request had to return 200, the logged-in member, the right thread and its 20 posts; on the full pages of the "on" arm it also had to carry the realtime config. 0 non-2xx responses and no socket errors in all 45 runs.
+
+| Tier | off | on | nort | on vs off | on vs nort (realtime cost) |
+|---|---|---|---|---|---|
+| home (full page) | 522 (517–525) | 514 (512–529) | 517 (507–520) | −1.6 % (noise) | −0.6 % |
+| plain thread (full page) | 271 (262–271) | 275 (273–275) | 277 (276–277) | +1.7 % | −0.7 % |
+| heavy thread (full page) | 184 (180–185) | 266 (265–267) | 268 (267–269) | **+44.6 %** | −0.4 % |
+| SPA home (frame) | 523 (521–534)¹ | 577 (574–592) | 576 (572–577) | **+10.3 %** | +0.1 % |
+| SPA heavy (frame) | 182 (181–182)¹ | 273 (272–273) | 274 (274–275) | **+50.0 %** | −0.3 % |
+
+¹ The off arm serves the full page for `_ussSpa=1`.
+
+| Tier | p50 off | p50 on | p99 off | p99 on |
+|---|---|---|---|---|
+| home | 187–190 ms | 186–192 ms | 226–230 ms | 204–227 ms |
+| plain thread | 356–369 ms | 351–355 ms | 526–541 ms | 500–519 ms |
+| heavy thread | 513–525 ms | 361–364 ms | 828–842 ms | 534–542 ms |
+| SPA home | 184–188 ms | 166–171 ms | 205–228 ms | 180–191 ms |
+| SPA heavy | 519–525 ms | 354–355 ms | 814–830 ms | 507–531 ms |
+
+**What the numbers say:**
+- The 1.0.1 result holds in 1.1.1: on BB-code-heavy content members get about 45 % more requests/s on the full page and 50 % more on an SPA navigation, with p50 down from about 520 ms to 360 ms and p99 from about 830 ms to 540 ms.
+- Plain text gains a little (+1.7 %); the forum index is unchanged within noise.
+- An SPA navigation to the index serves 10 % more requests/s than the full page with the add-on off, with lower p50 and p99.
+- **Realtime and the live features cost nothing measurable** on member page renders: on vs nort is within ±0.7 % on every tier, inside the spread between rounds. The connection token is signed in the page render; the socket, presence and live fetches are separate requests and are not part of these figures.
+
+**Caveats:**
+- Saturation throughput on loopback only; CPU per request not sampled.
+- Unseeded forum: small tables make the index cheap. The relative gains on the thread pages match the seeded 1.0.1 run (heavy +53 %, plain +4 %).
+- The cost of the live traffic itself (token refreshes, presence polls, `uss-acc/live/*` fetches under a busy thread) is covered by the load test, not by this bench.
+
 ## 2026-12-02 — 1.0.0 (+ b5c31ce), add-on off vs on
 
 **Host:** Xeon E-2236 (6C/12T), clock pinned at 3.6 GHz, 62 GB. Stack from `ubuntu-setup-script` 1.22.47:

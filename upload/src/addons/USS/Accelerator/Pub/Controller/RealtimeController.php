@@ -85,6 +85,7 @@ class RealtimeController extends AbstractController
 							'channel' => $sub['channel'],
 							'token' => $sub['token'],
 							'exp' => $sub['exp'],
+							'typing' => $sub['typing'] ?? null,
 						];
 					}
 				}
@@ -117,6 +118,7 @@ class RealtimeController extends AbstractController
 							'channel' => $sub['channel'],
 							'token' => $sub['token'],
 							'exp' => $sub['exp'],
+							'typing' => $sub['typing'] ?? null,
 						];
 					}
 				}

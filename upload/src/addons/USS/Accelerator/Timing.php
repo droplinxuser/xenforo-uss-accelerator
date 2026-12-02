@@ -5,7 +5,7 @@ namespace USS\Accelerator;
 use XF\Http\Response;
 use XF\Pub\App as PubApp;
 
-use function microtime, round, sprintf;
+use function microtime, sprintf;
 
 /**
  * Server-Timing collector (DESIGN.md A7).
@@ -124,18 +124,5 @@ final class Timing
 
 		$response->header('Server-Timing', implode(', ', $parts));
 		$response->header('X-USS-Acc', sprintf('rc=%d/%d/%d', $rc['hits'], $rc['misses'], $rc['skips']));
-	}
-
-	/**
-	 * Milliseconds, for callers that want to log the numbers.
-	 */
-	public static function getRenderMs(): ?float
-	{
-		if (self::$renderStart === null || self::$renderEnd === null)
-		{
-			return null;
-		}
-
-		return round((self::$renderEnd - self::$renderStart) * 1000, 1);
 	}
 }

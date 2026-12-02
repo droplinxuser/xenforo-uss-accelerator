@@ -1,6 +1,6 @@
 # USS Accelerator (XenForo 2.3 add-on)
 
-Add-on ID `USS/Accelerator`, version 1.1.0 (`1010070`). Requires XenForo 2.3.0+ (built and checked
+Add-on ID `USS/Accelerator`, version 1.1.1 (`1010170`). Requires XenForo 2.3.0+ (built and checked
 against the 2.3.14 sources) and PHP 8.5+ (8.6 is the rollback series and must also work).
 
 The add-on is built for the `setup.sh` stack: compiled nginx with the guest `fastcgi_cache`
@@ -16,9 +16,11 @@ describes the implementation in detail.
 > 1.1.0 (live threads, live direct messages, live notifications, Messenger, SPA theme mode) passed
 > its end-to-end suites on a 2.3.14 test forum on four style setups (default, a heavily customised
 > PAGE_CONTAINER, a dark variation, RTL), and pages without live UI run the same number of queries
-> with it on and off, but it has **not been A/B-benchmarked yet**. The repository's no-regression
-> gate applies: a feature becomes a default only after the [benchmark plan](#benchmark-plan) shows
-> no tier losing req/s or p99 beyond noise on both the Intel and the AMD test host.
+> with it on and off. 1.1.1 was A/B-benchmarked on the Intel (Xeon E-2236) test host
+> ([BENCHMARKS.md](BENCHMARKS.md)) and passed a 12-member, 10-minute live load test on one thread
+> with browser observers. The repository's no-regression gate applies: a feature becomes a default
+> only after the [benchmark plan](#benchmark-plan) shows no tier losing req/s or p99 beyond noise on
+> both the Intel and the AMD test host; the AMD run is still to do.
 
 ## Features
 
@@ -36,7 +38,7 @@ settings come only from the preloaded options and from `config.php`.
 | A3 Activity throttle | Writes a member's `xf_session_activity` row at most once per interval (default 60 s), after the flush. Guests always take the core path. | Removes one `INSERT … ON DUPLICATE KEY UPDATE` from most member page views. The "current location" in the online list can lag by up to the interval. |
 | A4 Session write elision | Skips the session SET when the session data has not changed and was written within the last quarter of the session lifetime. Never skips when the session id changed. | Saves one serialize and one Valkey SET per member page. Trade-off: an idle session can expire up to lifetime/4 earlier (1 h with the 4 h default). |
 | A5 Emoji fast path | `EmojiFormatter::formatEmojiToImage()` returns text that has no byte ≥ 0x80 unchanged without running the emoji regex, and builds the rule set once per request. It was checked against the source that the regex cannot change pure-ASCII input. | The unicode emoji regex runs on every formatted string. |
-| A6 Post render cache | Caches the rendered HTML of post bodies (`bb_code` in `post` context) in the XenForo cache (Valkey) and fetches a whole thread page with one multi-get. Assets and page params that the render adds (CSS, JS, inline JS/CSS, `hasLb`, `jsState`) are replayed on a hit. The key covers every viewer-dependent input found in the renderer (attachment permission, ignored quoted members, third-party cookie consent for media, style, language, host and base path, attachments, unfurl state and a global epoch); the message itself is hashed with xxh128. Not cached: posts using tags outside the whitelist, `[EMBED]`, pending unfurls, non-GET requests, renders that contain the CSRF token, renders with template errors, and entries over the size limit. | BB code parsing and rendering is usually the largest PHP cost of a thread page. |
+| A6 Post render cache | Caches the rendered HTML of post bodies (`bb_code` in `post` context) in the XenForo cache (Valkey) and fetches a whole thread page with one multi-get. Assets and page params that the render adds (CSS, JS, inline JS/CSS, `hasLb`, `jsState`) are replayed on a hit. The key covers every viewer-dependent input found in the renderer (attachment permission, ignored quoted members, third-party cookie consent for media, style, language, host and base path, attachments, unfurl state and a global epoch); the message itself is hashed with xxh128. Not cached: requests whose Host header is not the board URL's host (aliases, IPs, random values), posts using tags outside the whitelist, `[EMBED]`, pending unfurls, non-GET requests, renders that contain the CSRF token, renders with template errors, and entries over the size limit. | BB code parsing and rendering is usually the largest PHP cost of a thread page. |
 | A7 Server-Timing | Optional `Server-Timing` (`app`, `dispatch`, `render`, `db;desc="N queries"`, `rc;desc="hit/miss/skip"`) and `X-USS-Acc: rc=hits/misses/skips` headers, for administrators or all members. **Never sent to guests.** | For benchmarking and verification only. |
 
 Render cache epoch: saving or deleting an add-on, BB code, media site, language, option (only when
@@ -157,7 +159,9 @@ without live UI run no extra queries.
   "Viewing now" block after the quick reply. Browsers publish `{t:'typing'}` straight to Centrifugo
   (at most once per 4 s) and read presence from it: no PHP. Names and avatars come only from the
   connection token's signed `info` claim, never from what a browser sends. Members who hide their
-  online status are left out of presence.
+  online status are left out of presence by Centrifugo itself (their subscription tokens turn presence
+  off), so they appear neither in the Activity block nor in the raw presence list; with
+  `ussAccLivePresence` off nobody is added to presence.
 - **Live direct messages** (`ussAccLiveDm`, `ussAccLiveDmSeen`). On the core conversation view, new
   messages, edits and reactions arrive live (`POST uss-acc/live/dm-message`, recipient check as in
   core), "Seen" shows under your last message, and the conversation list moves rows on new
@@ -260,42 +264,67 @@ $config['cache']['context']['ussAccRender'] = [
 
 ## Install
 
-Build the archive on the workstation. Pass XenForo's master template file so the build can check
-that the SPA frame still matches the release's PAGE_CONTAINER (DESIGN.md B3.13):
+Releases are built with XenForo's own release builder, as in XenForo's
+[Let's build an add-on](https://docs.xenforo.com/devs/lets-build-an-add-on#building-the-add-on)
+guide (`php cmd.php xf-addon:build-release`). `tools/build-xf-addon.sh` wraps it. It needs a
+throwaway XenForo 2.3 install with development mode on (`$config['development']['enabled'] = true;`
+in `src/config.php`):
 
 ```sh
-XF_TEMPLATES_XML=/path/to/xenforo/src/addons/XF/_data/templates.xml tools/build-xf-addon.sh
+XF_DEV_ROOT=/var/www/xf-dev XF_AS=www-data tools/build-xf-addon.sh
 # PAGE_CONTAINER drift check: ok (84 lines, 40d26d2e…)
-# -> dist/xenforo_addon_USS-Accelerator-1.0.0.zip
+# build-xf-addon: xf-addon:upgrade USS/Accelerator ...
+# build-xf-addon: xf-addon:build-release USS/Accelerator
+# -> dist/USS-Accelerator-1.1.1.zip
 ```
 
-Without `XF_TEMPLATES_XML` the upstream comparison is skipped with a warning (the frame is still
-checked against its own pinned hash). On drift the build prints a diff and fails: re-copy the region
-into `uss_acc_spa_frame` and update the `uss-acc-page-container-region-sha256:` line.
+The script:
 
-The archive contains `upload/src/addons/USS/Accelerator` (with `hashes.json`, generated the way
-XenForo's release builder does it) and `upload/js/uss/accelerator` (`spa.js`, `realtime.js` and
-`messenger.js`, each with its minified `.min.js`).
+1. Runs the pre-flight checks. Each `.min.js` must match its source and the pinned terser version.
+   The SPA frame must match the PAGE_CONTAINER region it copies (DESIGN.md B3.13).
+2. Copies `upload/src/addons/USS/Accelerator` and `upload/js/uss/accelerator` into the dev install.
+3. Installs the add-on there, or upgrades or rebuilds it, from `_data`.
+4. Runs `php cmd.php xf-addon:build-release USS/Accelerator` (as `XF_AS` when set). XenForo exports
+   `_data` from the database, adds the `build.json` `additional_files` (`js/uss/accelerator`), writes
+   `hashes.json` and saves `_releases/USS-Accelerator-<version>.zip`.
+5. Copies the exported `_data` back into the repository (XenForo's canonical order) and the zip into
+   `dist/`.
 
-Pages load the minified files (`<xf:js ... min="1">`); XenForo loads the readable ones only with the
-`fullJs` development setting. After editing a `.js` file, run `tools/minify-js.sh` (Node.js, terser 5).
-Each `.min.js` names its source's sha256 in its first line, and the build fails on a stale one. The
-add-on's CSS comes from LESS templates, which XenForo compiles minified (`compress`) outside debug
-mode, so there is no separate CSS file to minify.
+The zip has XenForo's standard layout: `upload/src/addons/USS/Accelerator/…` and
+`upload/js/uss/accelerator/…`.
+
+`tools/build-xf-addon.sh --check` runs only the pre-flight checks. It needs no PHP and works on any
+machine with bash 3.2 or later. The upstream PAGE_CONTAINER comparison reads `XF_TEMPLATES_XML`,
+which defaults to the dev install's `src/addons/XF/_data/templates.xml`. Without that file the
+comparison is skipped with a warning; the frame is still checked against its own pinned hash. On
+drift the build prints a diff and fails. To fix it, re-copy the region into `uss_acc_spa_frame` and
+update the `uss-acc-page-container-region-sha256:` line.
+
+Pages load the minified files (`<xf:js ... min="1">`). XenForo loads the readable ones only with the
+`fullJs` development setting. After editing a `.js` file, run `tools/minify-js.sh` (Node.js, terser
+5.51.2 pinned). Each `.min.js` names the terser version and the sha256 of its source and its body in
+its first line, and the build fails on a stale or hand-edited one. The add-on's CSS comes from LESS
+templates, which XenForo compiles minified (`compress`) outside debug mode, so there is no separate
+CSS file to minify.
+
 Upgrading from 1.0.1 or earlier: `js/uss/accelerator/speculation-guest*.json` are no longer used and
 can be deleted, together with any nginx location added for them.
 
-On a test host, with the repository's bench harness:
+To install or upgrade a board, use ACP → Add-ons → Install/upgrade from archive and upload the zip.
+From the command line:
 
 ```sh
-scp dist/xenforo_addon_USS-Accelerator-1.0.0.zip root@203.0.113.10:/root/work/pkg/
-ssh root@203.0.113.10 'tests/bench-php-matrix/install-addons.sh USS/Accelerator'
+unzip USS-Accelerator-1.1.1.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
+php cmd.php xf:addon-upgrade USS/Accelerator    # or xf:addon-install on a new board
 ```
 
-`install-addons.sh` unpacks every `/root/work/pkg/xenforo_addon_*.zip` into the forum root and runs
-`cmd.php xf:addon-install` for the IDs given. Upgrades use `cmd.php xf:addon-upgrade USS/Accelerator`.
+The repository's bench harness (`tests/bench-php-matrix/install-addons.sh`) picks up
+`/root/work/pkg/xenforo_addon_*.zip`. Copy the zip there under that name:
 
-Without the harness: ACP → Add-ons → Install/upgrade from archive, and upload the zip.
+```sh
+scp dist/USS-Accelerator-1.1.1.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.1.1.zip
+ssh root@203.0.113.10 'tests/bench-php-matrix/install-addons.sh USS/Accelerator'
+```
 
 Files in the archive carry a timestamp derived from `version_id`, so `unzip` / `cp -a` give each
 release new mtimes and PHP's opcache (`validate_timestamps=1`) picks up the new classes within
@@ -412,20 +441,29 @@ per-address backstop, add a second, much higher limit (for example a `$binary_re
    example):
    - `presence: true` and `allow_presence_for_subscriber: true` for the Activity block and the
      Messenger's online dots (`ussAccLivePresence`);
-   - `allow_publish_for_subscriber: true` for typing indicators (`ussAccLiveTyping`): a member can
-     publish only to a channel they hold a board-signed token for;
+   - `allow_publish_for_subscriber: false`: only the board (server API) publishes here;
    - `publication_data_format: "json_object"`: Centrifugo rejects any publication that is not a
-     JSON object (browsers and server API alike); clients additionally accept only `{t:'typing'}`
-     from browsers and take the name from the signed token;
+     JSON object;
    - `join_leave: false`, `force_push_join_leave: false` (presence is polled, no join/leave traffic).
 
+   Typing indicators (`ussAccLiveTyping`) use a second namespace, `<prefix>_typing` (`xf_typing` by
+   default), the only one browsers publish to. Each thread / dm channel has a twin there
+   (`xf_typing:thread_<id>`, `xf_typing:dm_<id>`) with its own board-signed subscription token. Keys:
+   `allow_publish_for_subscriber: true`, `publication_data_format: "json_object"`, `presence: false`.
+   Clients accept only `{t:'typing'}` from it and take the name from the signed connection token.
+   Without this namespace typing is off (the subscription is refused); everything else works.
+
    Leave `allow_subscribe_for_client`, `allow_user_limited_channels` and `allow_publish_for_client`
-   off, so no client can join a channel without a token the board signed. Without live typing and
-   presence you can also drop `presence`, `allow_presence_for_subscriber` and
-   `allow_publish_for_subscriber`. Centrifugo OSS has no per-client publish rate limit; the client
-   throttles typing to one publish per 4 s and `websocket.message_size_limit` (64 KB) caps a frame.
+   off in both, so no client can join a channel without a token the board signed. Without live
+   presence you can also drop `presence` and `allow_presence_for_subscriber`. Centrifugo OSS has no
+   per-client publish rate limit; the client throttles typing to one publish per 4 s and
+   `websocket.message_size_limit` (64 KB) caps a frame. With typing on, each open thread or
+   conversation takes two subscriptions; the Messenger's 50 conversations stay under Centrifugo's
+   default `client.channel_limit` (128).
 4. The server API and WebSocket share `127.0.0.1:8000`. Nothing listens on a public address.
-5. Several boards on one Centrifugo: give each board its own prefix and add one namespace per prefix.
+5. Several boards on one Centrifugo: give each board its own prefix and add its two namespaces
+   (`<prefix>`, `<prefix>_typing`). Pick prefixes so that no `<prefix>_typing` equals another board's
+   prefix.
    Tokens name the exact channels, so boards with distinct prefixes stay apart even when user ids
    overlap. With a shared HMAC secret any board's administrator can sign tokens for the other
    boards' channels; use one Centrifugo per board when the boards do not trust each other.
@@ -527,8 +565,8 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
 
 ## Known limitations
 
-- **1.1.0 not benchmarked.** The live features and the Messenger passed end-to-end tests but have
-  not been through the A/B bench gate (see the status note at the top).
+- **AMD host not benchmarked.** 1.1.1 was A/B-benchmarked on the Intel test host only (see the
+  status note at the top).
 - **Render cache blind spots.** The cache cannot see:
   - admin-defined media sites whose PHP callbacks or embed templates read the visitor;
   - third-party add-ons that change BB code output per viewer (`bb_code_renderer`/`bb_code_rules`

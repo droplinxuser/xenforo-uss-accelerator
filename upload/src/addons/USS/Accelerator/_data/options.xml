@@ -23,6 +23,10 @@ units={{ phrase('units_seconds') }}</edit_format_params>
     <default_value>1</default_value>
     <relation group_id="ussAccelerator" display_order="100"/>
   </option>
+  <option option_id="ussAccLiveDesktop" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>0</default_value>
+    <relation group_id="ussAccelerator" display_order="392"/>
+  </option>
   <option option_id="ussAccLiveDm" edit_format="onoff" data_type="boolean" advanced="0">
     <default_value>1</default_value>
     <relation group_id="ussAccelerator" display_order="355"/>
@@ -41,21 +45,13 @@ max=600</edit_format_params>
     <default_value>1</default_value>
     <relation group_id="ussAccelerator" display_order="365"/>
   </option>
-  <option option_id="ussAccLiveThreads" edit_format="onoff" data_type="boolean" advanced="0">
-    <default_value>1</default_value>
-    <relation group_id="ussAccelerator" display_order="350"/>
-  </option>
-  <option option_id="ussAccLiveTyping" edit_format="onoff" data_type="boolean" advanced="0">
-    <default_value>1</default_value>
-    <relation group_id="ussAccelerator" display_order="360"/>
-  </option>
-  <option option_id="ussAccLiveDesktop" edit_format="onoff" data_type="boolean" advanced="0">
-    <default_value>0</default_value>
-    <relation group_id="ussAccelerator" display_order="392"/>
-  </option>
   <option option_id="ussAccLiveSound" edit_format="onoff" data_type="boolean" advanced="0">
     <default_value>0</default_value>
     <relation group_id="ussAccelerator" display_order="390"/>
+  </option>
+  <option option_id="ussAccLiveThreads" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="350"/>
   </option>
   <option option_id="ussAccLiveToast" edit_format="onoff" data_type="boolean" advanced="0">
     <default_value>1</default_value>
@@ -78,6 +74,10 @@ units={{ phrase('units_seconds') }}</edit_format_params>
 bottom-right={{ phrase('uss_acc_live_toast_bottom_right') }}
 bottom-left={{ phrase('uss_acc_live_toast_bottom_left') }}</edit_format_params>
     <relation group_id="ussAccelerator" display_order="382"/>
+  </option>
+  <option option_id="ussAccLiveTyping" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="360"/>
   </option>
   <option option_id="ussAccMessenger" edit_format="radio" data_type="string" advanced="0">
     <default_value>realtime</default_value>
@@ -164,12 +164,30 @@ members={{ phrase('uss_acc_spa_mode_members') }}
 all={{ phrase('uss_acc_spa_mode_all') }}</edit_format_params>
     <relation group_id="ussAccelerator" display_order="200"/>
   </option>
+  <option option_id="ussAccSpaAnalytics" edit_format="radio" data_type="string" advanced="0">
+    <default_value>history</default_value>
+    <edit_format_params>history={{ phrase('uss_acc_analytics_history') }}
+gtag={{ phrase('uss_acc_analytics_gtag') }}
+datalayer={{ phrase('uss_acc_analytics_datalayer') }}
+off={{ phrase('uss_acc_spa_mode_off') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="270"/>
+  </option>
   <option option_id="ussAccSpaExclude" edit_format="textbox" data_type="string" advanced="0">
     <default_value>/attachments/
 /account/upgrades
 /misc/contact</default_value>
     <edit_format_params>rows=5</edit_format_params>
     <relation group_id="ussAccelerator" display_order="210"/>
+  </option>
+  <option option_id="ussAccSpaPageChangeJs" edit_format="textbox" data_type="string" advanced="1">
+    <default_value></default_value>
+    <edit_format_params>rows=6</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="250"/>
+  </option>
+  <option option_id="ussAccSpaRegion" edit_format="textbox" data_type="string" advanced="1">
+    <default_value>.p-body-inner</default_value>
+    <edit_format_params>rows=3</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="245"/>
   </option>
   <option option_id="ussAccSpaReloadAfter" edit_format="spinbox" data_type="unsigned_integer" advanced="0">
     <default_value>50</default_value>
@@ -185,30 +203,12 @@ max=1000</edit_format_params>
     <default_value></default_value>
     <relation group_id="ussAccelerator" display_order="240"/>
   </option>
-  <option option_id="ussAccSpaRegion" edit_format="textbox" data_type="string" advanced="1">
-    <default_value>.p-body-inner</default_value>
-    <edit_format_params>rows=3</edit_format_params>
-    <relation group_id="ussAccelerator" display_order="245"/>
-  </option>
-  <option option_id="ussAccSpaPageChangeJs" edit_format="textbox" data_type="string" advanced="1">
-    <default_value></default_value>
-    <edit_format_params>rows=6</edit_format_params>
-    <relation group_id="ussAccelerator" display_order="250"/>
-  </option>
   <option option_id="ussAccSpeculation" edit_format="radio" data_type="string" advanced="0">
     <default_value>conservative</default_value>
     <edit_format_params>off={{ phrase('uss_acc_spa_mode_off') }}
 conservative={{ phrase('uss_acc_speculation_conservative') }}
 moderate={{ phrase('uss_acc_speculation_moderate') }}</edit_format_params>
     <relation group_id="ussAccelerator" display_order="260"/>
-  </option>
-  <option option_id="ussAccSpaAnalytics" edit_format="radio" data_type="string" advanced="0">
-    <default_value>history</default_value>
-    <edit_format_params>history={{ phrase('uss_acc_analytics_history') }}
-gtag={{ phrase('uss_acc_analytics_gtag') }}
-datalayer={{ phrase('uss_acc_analytics_datalayer') }}
-off={{ phrase('uss_acc_spa_mode_off') }}</edit_format_params>
-    <relation group_id="ussAccelerator" display_order="270"/>
   </option>
   <option option_id="ussAccViewTransitions" edit_format="radio" data_type="string" advanced="0">
     <default_value>off</default_value>

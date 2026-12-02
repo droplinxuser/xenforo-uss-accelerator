@@ -19,6 +19,10 @@ use function hash, intdiv, serialize;
  *   - the last real write ("_ussW") is less than lifetime / 4 old.
  * The TTL is therefore refreshed at least every lifetime / 4 (1 h with the 4 h default): an idle
  * member's session can end up to lifetime / 4 earlier than with core.
+ *
+ * "_ussW" is only stamped on a session that holds data of its own (besides "_ip"): core stops saving a
+ * session once hasData() is false (Pub/App.php:506), and the stamp alone must not keep an otherwise
+ * empty guest session (a removed passkey challenge or registration key) alive.
  */
 class Session extends XFCP_Session
 {
@@ -64,7 +68,7 @@ class Session extends XFCP_Session
 					return true;
 				}
 
-				$this->data['_ussW'] = \XF::$time;
+				$this->ussAccStamp();
 			}
 			catch (\Throwable $e)
 			{
@@ -74,10 +78,29 @@ class Session extends XFCP_Session
 		else if ($this->sessionId && self::ussAccIsActive())
 		{
 			// A new or regenerated session: stamp the write so the next request can elide.
-			$this->data['_ussW'] = \XF::$time;
+			$this->ussAccStamp();
 		}
 
 		return parent::save();
+	}
+
+	/**
+	 * Record the time of this real write, unless the session holds nothing but "_ip" and the stamp:
+	 * then drop the stamp, so hasData() turns false and core stops saving the session.
+	 */
+	protected function ussAccStamp(): void
+	{
+		$data = $this->data;
+		unset($data['_ip'], $data['_ussW']);
+
+		if ($data)
+		{
+			$this->data['_ussW'] = \XF::$time;
+		}
+		else
+		{
+			unset($this->data['_ussW']);
+		}
 	}
 
 	protected function ussAccCanSkipWrite(): bool
