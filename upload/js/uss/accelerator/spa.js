@@ -53,8 +53,9 @@
 		const RESTORE_TTL = 600000
 		const CACHE_MAX_ENTRIES = 20
 		const CACHE_MAX_CHARS = 4 * 1024 * 1024
-		// frames that are never kept for back / forward (private, change often)
-		const NO_CACHE_ROUTE = /^(?:conversations|account)(?:\/|$)/
+		// frames that are never kept for back / forward (private, change often); XF 2.3 links direct
+		// messages as direct-messages/ (routes.xml keeps conversations/ as the older prefix)
+		const NO_CACHE_ROUTE = /^(?:conversations|direct-messages|account)(?:\/|$)/
 		const WARM_MAX_IN_FLIGHT = 2
 		const WARM_MAX_ENTRIES = 6
 		const HOVER_DELAY = 75
@@ -346,8 +347,33 @@
 		}
 
 		/**
+		 * For a form with an XF.Draft handler: true when its content differs from what the handler
+		 * last loaded or saved (lastActionContent, action.js:742-747), so a draft XF prefilled and
+		 * left unchanged is not "typed input"; null when the form has no usable draft handler.
+		 */
+		const isDraftFormChanged = form =>
+		{
+			try
+			{
+				const handlers = XF.DataStore ? XF.DataStore.get(form, 'xf-element-handlers') : null
+				const draft = handlers && handlers.draft
+				if (!draft || typeof draft.getSaveData !== 'function' || typeof draft.lastActionContent !== 'string')
+				{
+					return null
+				}
+
+				return new URLSearchParams(draft.getSaveData()).toString() !== draft.lastActionContent
+			}
+			catch (e)
+			{
+				return null
+			}
+		}
+
+		/**
 		 * True when leaving would lose typed input: an editor with content or a changed field of a
 		 * POST form in the page body.  Such clicks are left to the browser (and XF's own handlers).
+		 * A draft form counts only when changed since its draft was loaded or saved.
 		 */
 		const isPageDirty = () =>
 		{
@@ -357,8 +383,27 @@
 				return false
 			}
 
+			const draftForms = []
+			for (const form of scope.querySelectorAll('form[data-draft-url]'))
+			{
+				const changed = isDraftFormChanged(form)
+				if (changed === true)
+				{
+					return true
+				}
+				if (changed === false)
+				{
+					draftForms.push(form)
+				}
+			}
+			const inDraftForm = el => draftForms.some(form => form.contains(el))
+
 			for (const editor of scope.querySelectorAll('.fr-element'))
 			{
+				if (inDraftForm(editor))
+				{
+					continue
+				}
 				if (editor.textContent.trim() !== '' || editor.querySelector('img, video, iframe'))
 				{
 					return true
@@ -367,7 +412,7 @@
 
 			for (const form of scope.querySelectorAll('form'))
 			{
-				if ((form.getAttribute('method') || 'get').toLowerCase() !== 'post')
+				if ((form.getAttribute('method') || 'get').toLowerCase() !== 'post' || draftForms.indexOf(form) !== -1)
 				{
 					continue
 				}
@@ -389,6 +434,33 @@
 			}
 
 			return false
+		}
+
+		/** Runs XF.Draft.triggerSave() (action.js:659) for every draft form in the page body. */
+		const saveDrafts = () =>
+		{
+			const scope = document.querySelector('.p-body-inner') || document.body
+			if (!scope || !XF.DataStore)
+			{
+				return
+			}
+
+			scope.querySelectorAll('form[data-draft-url]').forEach(form =>
+			{
+				try
+				{
+					const handlers = XF.DataStore.get(form, 'xf-element-handlers')
+					const draft = handlers && handlers.draft
+					if (draft && typeof draft.triggerSave === 'function')
+					{
+						draft.triggerSave()
+					}
+				}
+				catch (e)
+				{
+					console.error('USS Accelerator SPA:', e)
+				}
+			})
 		}
 
 		const readCurrentSection = () =>
@@ -509,6 +581,28 @@
 			cache.clear()
 			abortWarms(null)
 			warms.clear()
+		}
+
+		/**
+		 * A successful XF.ajax POST (quick reply, conversation reply, edit, reaction, draft save...)
+		 * can change any page: frames fetched before it must not be shown again by back / forward or
+		 * a quick re-click.  XF.ajax fires 'ajax:before-success' with the Request (core.js:1834).
+		 * The add-on's own realtime token refresh changes no page.
+		 */
+		const onAjaxSuccess = e =>
+		{
+			const request = e && e.request
+			const method = request && typeof request.method === 'string' ? request.method.toUpperCase() : 'GET'
+			if (method === 'GET' || method === 'HEAD')
+			{
+				return
+			}
+			if (typeof request.url === 'string' && request.url.indexOf('uss-acc/realtime-token') !== -1)
+			{
+				return
+			}
+
+			clearCache()
 		}
 
 		// ################################ navigation ################################
@@ -1552,6 +1646,22 @@
 				{
 					form.addEventListener('draft:beforesave', e => e.preventDefault())
 				})
+
+				// XF.MultiQuote binds a delegated click on document for every instance (message.js:627)
+				// that is never removed: a removed page's instance would still toggle each "+ Quote"
+				// click, cancelling the live instance's toggle on every odd navigation.  Its add / remove
+				// are made no-ops (its flash message is the same text at the same place as the live
+				// one's); the live instance keeps the shared LocalStorage and the buttons.
+				selfAndDescendants(node, '[data-xf-init~="multi-quote"]').forEach(el =>
+				{
+					const handlers = XF.DataStore.get(el, 'xf-element-handlers')
+					const handler = handlers && handlers['multi-quote']
+					if (handler)
+					{
+						handler.addToMultiQuote = () => {}
+						handler.removeFromMultiQuote = () => {}
+					}
+				})
 			})
 
 			return collectOrphanMenus(oldNodes)
@@ -2090,9 +2200,55 @@
 			}
 		}
 
+		/**
+		 * A document restored from the back / forward cache may belong to a visitor who has since
+		 * logged out or in (XF pages are "private, no-cache", not no-store, so Chromium keeps them):
+		 * nothing kept in memory may be shown again, and the page itself is reloaded when the
+		 * server's visitor for it differs from XF.config.userId.
+		 */
+		const checkRestoredVisitor = async () =>
+		{
+			let target = toUrl(stripHash(window.location.href))
+			if (!target || !canHandle(target))
+			{
+				target = toUrl(window.location.origin + basePath)
+				if (!target || !canHandle(target))
+				{
+					return
+				}
+			}
+
+			try
+			{
+				const result = await request(stripHash(target.href), new AbortController())
+				const uss = result && result.json && result.json.uss
+				if (uss && !uss.forceFull && uss.userId !== undefined
+					&& Number(uss.userId || 0) !== Number(XF.config.userId || 0))
+				{
+					clearCache()
+					window.location.reload()
+				}
+			}
+			catch (err)
+			{
+				// offline or aborted: the next navigation checks the visitor again (isRenderable)
+			}
+		}
+
 		const onPageShow = e =>
 		{
-			if (!e.persisted || !window.history.state || !window.history.state.ussSpa)
+			if (!e.persisted)
+			{
+				return
+			}
+
+			clearCache()
+			if (Number(XF.config.userId || 0))
+			{
+				checkRestoredVisitor() // a guest page shown after a login is caught by the next navigation
+			}
+
+			if (!window.history.state || !window.history.state.ussSpa)
 			{
 				return
 			}
@@ -2169,10 +2325,10 @@
 		/**
 		 * DESIGN.md B3 item 14: lazily registered handlers activate the document ~50 ms after their
 		 * script loads (core.js checkLazyRegistration) and may change the layout above the target,
-		 * so scroll to the #hash target once more after the next layout change (or 400 ms), unless the
-		 * visitor scrolled in the meantime.
+		 * so scroll to the #hash target (or the back / forward position) once more after the next
+		 * layout change (or 400 ms), unless the visitor scrolled in the meantime.
 		 */
-		const rescrollToHash = target =>
+		const rescrollAfterLayout = scroll =>
 		{
 			const y = window.scrollY
 			const page = pageSeq
@@ -2189,9 +2345,9 @@
 				clearTimeout(fallback)
 				document.body.removeEventListener('xf:layout', run)
 
-				if (page === pageSeq && target.isConnected && Math.abs(window.scrollY - y) < 2)
+				if (page === pageSeq && Math.abs(window.scrollY - y) < 2)
 				{
-					target.scrollIntoView()
+					scroll()
 				}
 			}
 
@@ -2205,6 +2361,14 @@
 			}, 60)
 			fallback = setTimeout(run, 400)
 		}
+
+		const rescrollToHash = target => rescrollAfterLayout(() =>
+		{
+			if (target.isConnected)
+			{
+				target.scrollIntoView()
+			}
+		})
 
 		const findAnchor = hash =>
 		{
@@ -2326,6 +2490,8 @@
 			if (mode === 'pop')
 			{
 				restoreScroll(options)
+				// the page may still grow (editor, lazy handlers): a target near the end was clamped
+				rescrollAfterLayout(() => restoreScroll(options))
 			}
 			else
 			{
@@ -2894,6 +3060,15 @@
 				return true
 			}
 
+			// back / forward cannot be refused like a click on a dirty page (the URL has already
+			// changed): save each XF.Draft form now, before beforeSwap() blocks the removed forms'
+			// draft saves, so typed text comes back with the page (the save's POST also clears the
+			// fragment cache, so the page is fetched again with its draft)
+			if (isPageDirty())
+			{
+				saveDrafts()
+			}
+
 			go(href, {
 				mode: 'pop',
 				scrollY: state.scrollY || 0,
@@ -3010,6 +3185,7 @@
 			}
 			XF.on(window, 'pagehide', onPageHide)
 			XF.on(window, 'pageshow', onPageShow)
+			XF.on(document, 'ajax:before-success', onAjaxSuccess)
 
 			XF.History.handle(onPopState)
 

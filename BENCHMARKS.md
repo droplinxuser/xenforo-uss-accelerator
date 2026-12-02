@@ -39,3 +39,65 @@ In every round the off and on ranges do not overlap for thread, SPA home and SPA
   - guest tiers (unchanged by design: nginx serves them);
   - the realtime feature (off by default);
   - client-side navigation time.
+
+## 2026-12-02 — 1.0.1, BB-code-heavy thread: off vs on vs on without the render cache
+
+**Host and stack:** same as the section above (Xeon E-2236, clock pinned at 3.6 GHz, PHP 8.5.13, MariaDB 11.8, Valkey 9.2.1, XenForo 2.3.14). USS Accelerator 1.0.1 with `ussAccSpa = all`. `cpu MHz` read every 10 s run: all 12 CPUs at 3599–3600 MHz under load.
+
+**Threads** (made for this test, in the same forum as the 9-post thread, by two new authors; 20 posts each, so one page):
+- **heavy**: realistic BB code in every post.
+  - 7 quotes with member attribution, nested two deep, and 10 `[CODE]` blocks (PHP and nginx) plus `[ICODE]`.
+  - `[URL]` links (40 external links), `[IMG]`, ordered and bulleted lists, 2 tables, a `[SPOILER]` with `[COLOR]`/`[SIZE]`.
+  - `[USER]` mentions in every post, smilies and Unicode emoji (147 emoji images), and 2 `[MEDIA=youtube]` embeds.
+  - Full page about 270 KB raw, 30 KB gzip.
+- **plain**: 20 posts of plain paragraphs, the control. About 235 KB raw, 23 KB gzip.
+
+Cookie consent is disabled on this forum, so the `[MEDIA]` posts are cacheable. With `ussAccServerTiming` switched on only for a check (and off again before the runs), the heavy page showed `rc=0/20/0` (hit/miss/skip) on the first request after an epoch bump, then `rc=20/0/0`; with `ussAccRenderCache = 0` it showed `rc=0/0/0`. The plain thread showed the same 20/0/0 pattern.
+
+**Method:**
+- Loopback HTTPS: `wrk -t4 -c100 -d10s` after a 2 s warm-up, `Accept-Encoding: gzip`, member session cookie. Members bypass the nginx guest cache.
+- Arms:
+  - **off**: `xf:addon-disable USS/Accelerator`
+  - **on**: `xf:addon-enable`, `ussAccRenderCache = 1`
+  - **on-norc**: add-on on, `ussAccRenderCache = 0`
+- The add-on state and the option were read back from the database after every switch.
+- 3 rounds with the arm order rotated (off/on/norc, on/norc/off, norc/off/on). Medians are given, with the range across rounds in brackets.
+- Before and after every run, a curl of the same URL had to return 200, 20 `js-post-` ids, the right thread id and the logged-in member. Every run had 0 non-2xx responses and no socket errors.
+- "SPA heavy" requests the heavy thread with `_ussSpa=1`. With the add-on off, XenForo ignores the parameter and serves the full page.
+
+**Results** (median req/s; ranges in brackets):
+
+| Tier | off | on | on-norc | on vs off | on-norc vs off | on vs on-norc |
+|---|---|---|---|---|---|---|
+| heavy thread (full page) | 168 (166–169) | 258 (249–260) | 183 (182–186) | **+53.4 %** | +9.2 % | **+40.5 %** |
+| plain thread (full page) | 256 (247–260) | 267 (266–268) | 251 (247–258) | +4.2 % | −2.0 % (noise) | +6.3 % |
+| SPA heavy (frame) | 169 (165–170)¹ | 265 (258–267) | 182 (180–185) | **+56.9 %** | +7.4 % | **+46.1 %** |
+
+¹ The off arm serves the full page for `_ussSpa=1`.
+
+| Tier | p50 off | p50 on | p50 on-norc | p99 off | p99 on | p99 on-norc |
+|---|---|---|---|---|---|---|
+| heavy thread | 563 ms | 374 ms | 515 ms | 906–933 ms | 525–557 ms | 790–809 ms |
+| plain thread | 376 ms | 363 ms | 380 ms | 553–601 ms | 505–537 ms | 538–676 ms |
+| SPA heavy | 560 ms | 365 ms | 523 ms | 889–927 ms | 523–547 ms | 767–788 ms |
+
+**What the numbers say:**
+- **The render cache is most of the gain on BB-code-heavy content.**
+  - With the add-on off, the heavy thread serves 34 % fewer requests/s than the plain one (168 vs 256): BB code parsing and the quote, code, media and smilie templates cost about a third of the page.
+  - With the render cache on, the heavy thread (258) is within 4 % of the plain one with the add-on on (267).
+  - The rest of the add-on (session and activity write savings, deferred work) is worth 7–9 % on this page (on-norc vs off). The render cache adds another 40 % on top.
+- p99 on the heavy thread drops from about 0.92 s to 0.55 s, and p50 from 563 ms to 374 ms.
+- On plain text the gain is small (+4 to +7 %), which matches the +2.5 % measured above on the 9-post plain thread.
+- An SPA navigation to the heavy thread serves **+57.9 %** more requests/s than the full page with the add-on off (265 vs 168). Against the full page with the add-on on, the SPA frame adds only about 3 %: on this page, rendering the posts costs far more than the page chrome.
+- The SPA frame is larger raw than the full page (about 285 KB vs 273 KB, because of JSON escaping of the HTML) but smaller gzipped (about 28.7 KB vs 30.2 KB).
+
+**Cross-check:** two more 3-round runs on the same threads gave the same picture:
+- heavy on vs off +56.4 % and +53.9 %; on vs on-norc +42.2 % and +40.1 %; plain +6.9 % and +7.4 %.
+- The pooled 8 valid rounds give: heavy off 167, on 257, on-norc 184; SPA heavy on 266.
+- In the first of these runs another test workflow was running browser tests on the host during most tiers.
+- In the second, the first round's "off" arm was invalid and has been dropped: the `xf:addon-disable` confirmation prompt read stdin, so the add-on stayed on. The bench script now pipes `y` to the CLI and aborts on any arm-state mismatch.
+
+**Caveats:**
+- In the reported run, the bench waited for the host to go idle before each tier (up to 5 min). Even so, the other workflow's browser tests overlapped part of 12 of the 27 tiers. In 11 of them a Chrome process was present only when wrk finished; in one (off, heavy, round 3) one was present at the start. Those tiers fall inside the ranges of the uncontended ones, and the results match the two other runs.
+- The full-page byte counts drift by about 1–3 % between runs, because of member-specific page chrome (alerts, session data changed by other tests). Every check confirmed the 20 posts and the thread.
+- Saturation throughput only. CPU per request was not sampled separately.

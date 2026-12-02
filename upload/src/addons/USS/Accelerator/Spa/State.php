@@ -55,15 +55,9 @@ final class State
 	 */
 	public static ?int $startUserId = null;
 
-	/** Guest speculation rule sets (DESIGN.md B3 item 4), relative to the JavaScript base URL. */
-	public const SPECULATION_FILES = [
-		'conservative' => 'uss/accelerator/speculation-guest.json',
-		'moderate' => 'uss/accelerator/speculation-guest-moderate.json',
-	];
-
 	/**
-	 * True when guests get SPA navigation (ussAccSpa = all).  The guest Speculation-Rules header is
-	 * only sent when this is false: SPA warms and speculation would fetch every page twice.
+	 * True when guests get SPA navigation (ussAccSpa = all).  The guest speculation rules are only
+	 * printed when this is false: SPA warms and speculation would fetch every page twice.
 	 */
 	public static function spaHandlesGuests(): bool
 	{

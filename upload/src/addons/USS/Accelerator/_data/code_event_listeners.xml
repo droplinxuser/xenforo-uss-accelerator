@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <code_event_listeners>
   <listener event_id="app_pub_complete" execute_order="10" callback_class="USS\Accelerator\Listener\Perf" callback_method="appPubComplete" active="1" description="Feature A: Server-Timing and post-response flush"/>
-  <listener event_id="app_pub_complete" execute_order="20" callback_class="USS\Accelerator\Listener\Spa" callback_method="appPubComplete" active="1" description="SPA: guest Speculation-Rules header, Clear-Site-Data on login/logout"/>
+  <listener event_id="app_pub_complete" execute_order="20" callback_class="USS\Accelerator\Listener\Spa" callback_method="appPubComplete" active="1" description="SPA: Clear-Site-Data on login/logout"/>
   <listener event_id="app_pub_start_end" execute_order="10" callback_class="USS\Accelerator\Listener\Spa" callback_method="appPubStartEnd" active="1" description="SPA: strip _ussSpa and flag an allowed SPA request"/>
   <listener event_id="controller_post_dispatch" execute_order="10" callback_class="USS\Accelerator\Listener\Perf" callback_method="threadPostDispatch" active="1" hint="XF\Pub\Controller\ThreadController" description="Feature A: batch post render cache fetch"/>
   <listener event_id="dispatcher_post_dispatch" execute_order="10" callback_class="USS\Accelerator\Listener\Spa" callback_method="dispatcherPostDispatch" active="1" description="SPA: render the final reply of an SPA request with the SPA frame renderer"/>

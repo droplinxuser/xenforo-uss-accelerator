@@ -9,7 +9,7 @@ use XF\Mvc\Reply\Message;
 use XF\Mvc\Reply\View;
 use XF\Util\Php;
 
-use function html_entity_decode, is_array, is_string, preg_match, strval, trim;
+use function html_entity_decode, is_array, is_string, preg_match, preg_replace, strlen, strpos, strval, substr, trim;
 
 /**
  * Builds the SPA frame for a View / Message / Error reply rendered by Spa\Renderer.
@@ -30,6 +30,10 @@ use function html_entity_decode, is_array, is_string, preg_match, strval, trim;
 class Frame
 {
 	public const TEMPLATE = 'public:uss_acc_spa_frame';
+
+	/** PAGE_CONTAINER source anchors of the frame region (the frame marker modifications use them too). */
+	public const REGION_START = '<xf:ad position="container_breadcrumb_top_above" />';
+	public const REGION_END = '<xf:ad position="container_breadcrumb_bottom_below" />';
 
 	/**
 	 * @param array $content the array the JSON renderer built for the reply
@@ -82,6 +86,13 @@ class Frame
 			if (!State::isStyleAllowed((int) $templater->getStyleId()))
 			{
 				return self::forceFull('style');
+			}
+
+			// a style whose own PAGE_CONTAINER changes the frame region would lose that markup on swap
+			$style = $templater->getStyle();
+			if ($style && self::styleChangesFrameRegion($style))
+			{
+				return self::forceFull('container');
 			}
 
 			// DESIGN.md B3 item 9: <xf:page option="ussAccForceFull" value="1" /> in a content template
@@ -228,6 +239,96 @@ class Frame
 		}
 
 		return $content;
+	}
+
+	/**
+	 * True when the style's effective PAGE_CONTAINER is a customised copy whose frame region
+	 * (REGION_START ... REGION_END in the template source, whitespace-normalised) differs from the
+	 * master's, while uss_acc_spa_frame (a copy of the master region) is not customised.  The frame
+	 * would then drop the style's markup on the first SPA navigation, so the page loads normally.
+	 * A customised uss_acc_spa_frame is trusted: the admin made it match.
+	 *
+	 * Cached in the simple cache (preloaded on every request) per style, keyed by the style's
+	 * last-modified time, which XF bumps on every template compile (Service/Template/CompileService.php
+	 * updateAllStylesLastModifiedDateLater): one query pair per style and template change, none per request.
+	 */
+	public static function styleChangesFrameRegion(\XF\Style $style): bool
+	{
+		$styleId = (int) $style->getId();
+		if ($styleId <= 0)
+		{
+			return false;
+		}
+
+		$lastModified = (int) $style->getLastModified();
+		$simpleCache = \XF::app()->simpleCache();
+		$cached = $simpleCache->getValue('USS/Accelerator', 'frameRegion');
+		if (!is_array($cached))
+		{
+			$cached = [];
+		}
+		if (isset($cached[$styleId]) && is_array($cached[$styleId]) && ($cached[$styleId][0] ?? null) === $lastModified)
+		{
+			return !empty($cached[$styleId][1]);
+		}
+
+		$differs = self::computeFrameRegionDiffers($styleId);
+		$cached[$styleId] = [$lastModified, $differs];
+		$simpleCache->setValue('USS/Accelerator', 'frameRegion', $cached);
+
+		return $differs;
+	}
+
+	protected static function computeFrameRegionDiffers(int $styleId): bool
+	{
+		$db = \XF::db();
+		$rows = $db->fetchAllKeyed("
+			SELECT map.title, template.style_id, template.template
+			FROM xf_template_map AS map
+			INNER JOIN xf_template AS template ON (template.template_id = map.template_id)
+			WHERE map.style_id = ?
+				AND map.type = 'public'
+				AND map.title IN ('PAGE_CONTAINER', 'uss_acc_spa_frame')
+		", 'title', $styleId);
+
+		$container = $rows['PAGE_CONTAINER'] ?? null;
+		if (!$container || (int) $container['style_id'] === 0)
+		{
+			return false; // master PAGE_CONTAINER: the frame template matches it
+		}
+		if (isset($rows['uss_acc_spa_frame']) && (int) $rows['uss_acc_spa_frame']['style_id'] !== 0)
+		{
+			return false; // frame customised by the admin
+		}
+
+		$master = $db->fetchOne("
+			SELECT template
+			FROM xf_template
+			WHERE style_id = 0 AND type = 'public' AND title = 'PAGE_CONTAINER'
+		");
+
+		$custom = self::frameRegion(strval($container['template']));
+		$base = self::frameRegion(strval($master));
+
+		return $custom === null || $base === null || $custom !== $base;
+	}
+
+	protected static function frameRegion(string $source): ?string
+	{
+		$start = strpos($source, self::REGION_START);
+		if ($start === false)
+		{
+			return null;
+		}
+		$end = strpos($source, self::REGION_END, $start);
+		if ($end === false)
+		{
+			return null;
+		}
+
+		$region = substr($source, $start, $end + strlen(self::REGION_END) - $start);
+
+		return trim(strval(preg_replace('/\s+/', ' ', $region)));
 	}
 
 	/**

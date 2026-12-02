@@ -83,9 +83,10 @@ loads new CSS and JS through XenForo's loader, and fires `xf:page-load-complete`
   nginx keys the cache on the full URI, so they are stored under their own key and never under the
   page key. They contain nothing visitor-specific: no visitor block, no job state, no CSRF token.
   The client writes its own CSRF token into the forms it inserts.
-- **Guest link prefetch.** When guests are not SPA'd, guest HTML pages carry a `Speculation-Rules`
-  header pointing at a static rule file, so Chromium browsers prefetch forum, thread, category and
-  tag pages on press (or hover with `moderate`). These are guest cache hits. Members never get it.
+- **Guest link prefetch.** When guests are not SPA'd, guest HTML pages carry inline speculation
+  rules (`<script type="speculationrules">`), so Chromium browsers prefetch forum, thread, category
+  and tag pages on press (or hover with `moderate`). These are guest cache hits. Members never get
+  them. No web server change is needed; the forum's base path is added to the URL patterns.
   Login and logout responses send `Clear-Site-Data: "prefetchCache", "prerenderCache"`.
 - **Ad slots.** The ten `container_*` ad positions are wrapped in
   `<div class="ussAcc-ad" data-uss-ad="<position>">` on full pages and in frames alike (nothing is
@@ -158,7 +159,7 @@ Group **USS Accelerator** (ACP → Setup → Options). Display order: performanc
 | `ussAccSpaReloadAfter` | count 0–1000, 50 | B: full page load after this many SPA navigations; 0 = never. |
 | `ussAccSpaStyleIds` | text, empty | B: comma-separated style IDs that use the SPA; empty = every style (staged rollout on a test style). |
 | `ussAccSpaPageChangeJs` | JS function body (advanced), empty | B: runs after every SPA navigation with `event` = the navigated detail (ad refresh, analytics). Public: put nothing secret in it. |
-| `ussAccSpeculation` | off / conservative / moderate, conservative | B: guest `Speculation-Rules` link prefetch (only while `ussAccSpa` is not `all`). Needs the nginx content type below. |
+| `ussAccSpeculation` | off / conservative / moderate, conservative | B: guest inline speculation rules (link prefetch; only while `ussAccSpa` is not `all`, and only with friendly URLs). |
 | `ussAccSpaAnalytics` | history / gtag / datalayer / off, history | B: page views for SPA navigations. `history` sends nothing (GA4 enhanced measurement and GTM history triggers already count them); `gtag` sends `page_view`; `datalayer` pushes `{event: 'virtualPageView', page_location, page_title}`. |
 | `ussAccViewTransitions` | off / spa / all, off | B: view transitions around SPA swaps (`spa`), plus cross-document transitions on normal loads (`all`); never under reduced motion. |
 | `ussAccRealtime` | on/off, off | C: enable push (needs Centrifugo and a secret). |
@@ -210,8 +211,9 @@ checked against its own pinned hash). On drift the build prints a diff and fails
 into `uss_acc_spa_frame` and update the `uss-acc-page-container-region-sha256:` line.
 
 The archive contains `upload/src/addons/USS/Accelerator` (with `hashes.json`, generated the way
-XenForo's release builder does it) and `upload/js/uss/accelerator` (`spa.js`, `realtime.js` and the
-two speculation rule files).
+XenForo's release builder does it) and `upload/js/uss/accelerator` (`spa.js` and `realtime.js`).
+Upgrading from 1.0.1 or earlier: `js/uss/accelerator/speculation-guest*.json` are no longer used and
+can be deleted, together with any nginx location added for them.
 
 On a test host, with the repository's bench harness:
 
@@ -231,32 +233,21 @@ modifications must apply: `uss_acc_page_js`, `uss_acc_view_transitions`, `uss_ac
 once each, and `uss_acc_spa_ad_slots` ten times (one per container ad position). A style that has
 customised PAGE_CONTAINER, `helper_js_global` or `thread_view` may need the same edits by hand.
 
+The SPA frame is rendered from `uss_acc_spa_frame`, a copy of the master PAGE_CONTAINER region
+between the `container_breadcrumb_top_above` and `container_breadcrumb_bottom_below` ads. When a
+style's own PAGE_CONTAINER changes that region (whitespace aside) and `uss_acc_spa_frame` is not
+customised, SPA requests in that style answer `forceFull: "container"` and every link loads
+normally. To keep SPA navigation for such a style, customise `uss_acc_spa_frame` in it to match its
+region. The check runs once per style after each template change (cached in the simple cache).
+
 ## nginx
 
-### Speculation rule files (guest prefetch)
+### Guest speculation rules
 
-Chrome ignores a `Speculation-Rules` rule set unless it is served as
-`application/speculationrules+json`. server-configs-nginx maps `.json` to `application/json`, and
-the `location ^~ /js/` block in `h5bp/xf2.conf` has no override, so as shipped the rules would be
-ignored. Add inside that `/js/` block:
-
-```nginx
-location ~ ^/js/uss/accelerator/speculation-guest(?:-moderate)?\.json$ {
-  types { }
-  default_type application/speculationrules+json;
-  add_header Cache-Control "public, max-age=3600";
-  # repeat the security headers of the parent block here if it sets any with add_header
-  try_files $uri =404;
-}
-```
-
-Check: `curl -sI https://site-a.example/js/uss/accelerator/speculation-guest.json` shows
-`content-type: application/speculationrules+json`, and a guest page shows
-`speculation-rules: "/js/uss/accelerator/speculation-guest.json"`. In Chrome DevTools →
-Application → Speculative loads the rule set must be listed without errors.
-
-The header is not sent when `javaScriptUrl` points at another origin (a cross-origin rule set needs
-CORS). For a forum in a sub-directory, edit the root-relative paths in both rule files.
+Nothing to configure: the rules are inline in guest pages. Check: a guest page (with `ussAccSpa`
+not `all`) contains `<script type="speculationrules">`, and Chrome DevTools → Application →
+Speculative loads lists the rule set without errors. A Content-Security-Policy, if the site sends
+one, must allow inline speculation rules (`script-src 'inline-speculation-rules'`).
 
 ### Centrifugo WebSocket
 
@@ -425,7 +416,7 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
    disabled, the SPA tiers measure the full HTML page (the parameter is ignored), which is the
    baseline a non-SPA click costs.
 3. **Per feature.** Switch the options off one at a time (early flush, deferred writes, activity
-   interval, session elision, emoji fast path, render cache, Speculation-Rules). Each must be at
+   interval, session elision, emoji fast path, render cache, speculation rules). Each must be at
    least neutral on every tier. An option that is ≥ 2 % faster on some tier, with no tier slower,
    stays on by default. Anything slower beyond noise is fixed or turned off by default.
 4. **Render cache.** Measure the thread tier cold (just after an epoch bump) and warm. Check
@@ -468,10 +459,10 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
     Use ad units in the `data-uss-ad` slots and refresh them from `uss-acc:navigated` /
     `ussAccSpaPageChangeJs` (for example `googletag.pubads().refresh()` for Google Ad Manager), or
     exclude ad-heavy routes.
-- **Speculation rules:** Chromium only; ignored unless nginx sends the right content type;
-  `Clear-Site-Data` `prefetchCache`/`prerenderCache` are Chromium-specific values. XenForo's own
-  PHP page cache (if enabled instead of nginx's) stores pages before the header is added, so its
-  entries lack it. Behaviour of the exact URL patterns in Chrome is unverified.
+- **Speculation rules:** Chromium only; need friendly URLs;
+  `Clear-Site-Data` `prefetchCache`/`prerenderCache` are Chromium-specific values. Cached guest
+  pages (XenForo's page cache or nginx's) keep the rules they were rendered with until they expire.
+  Behaviour of the exact URL patterns in Chrome is unverified.
 - **View transitions** add a frame of delay and GPU work on low-end phones; ads that load late can
   animate badly. Off by default.
 - **Realtime:**

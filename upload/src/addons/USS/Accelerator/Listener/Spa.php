@@ -9,7 +9,7 @@ use XF\Mvc\Reply\AbstractReply;
 use XF\Mvc\RouteMatch;
 use XF\Pub\App;
 
-use function is_string, preg_match, rtrim, strtolower, strval;
+use function array_map, json_encode, preg_replace, strtolower, strval;
 
 /**
  * Feature B (SPA navigation) listeners.
@@ -121,7 +121,7 @@ class Spa
 	 *    (Session/Session.php:268-292), so one comparison covers every controller that logs a user
 	 *    in or out.  Chrome then drops speculation-rule prefetches made as the previous visitor
 	 *    (guest pages prefetched before login must not be shown after it).
-	 *  - Speculation-Rules for guests (DESIGN.md B3 item 4).
+	 * The guest speculation rules themselves are inline (renderSpeculationRules()).
 	 */
 	public static function appPubComplete(App $app, Response &$response)
 	{
@@ -144,8 +144,6 @@ class Spa
 					return;
 				}
 			}
-
-			self::addSpeculationRules($app, $response);
 		}
 		catch (\Throwable $e)
 		{
@@ -154,47 +152,83 @@ class Spa
 	}
 
 	/**
-	 * Guest-only `Speculation-Rules` header pointing at a static rule set (prefetch, document rules,
-	 * conservative or moderate eagerness), DESIGN.md B3 item 4.  The value is the same for every
-	 * guest, so the response stays guest-cacheable; nginx serves the JSON file without PHP.
+	 * Guest-only inline speculation rules (prefetch, document rules, conservative or moderate
+	 * eagerness), DESIGN.md B3 item 4, printed by
+	 * <xf:callback class="USS\Accelerator\Listener\Spa" method="renderSpeculationRules" /> in
+	 * uss_acc_page_js (part of PAGE_CONTAINER).  Inline rather than a Speculation-Rules header: a
+	 * header rule set is ignored unless the web server sends it as application/speculationrules+json,
+	 * which stock nginx configs do not, and the paths can carry the forum's base path here.
 	 *
-	 * Sent only on 200 text/html pages, never to members (a member prefetch is a full authenticated
-	 * render, and XF skips read marking for prefetches: Http/Request.php isPrefetch), never on SPA
-	 * frames, and never when the SPA handles guests (its own warm fetch would duplicate it).
-	 *
-	 * The header is a structured-field string, so the URL must be quoted.  Chrome requires the rule
-	 * set to be served as application/speculationrules+json and, when cross-origin, with CORS; a
-	 * javaScriptUrl on another host (a CDN) is therefore skipped.
+	 * The output is the same for every guest, so the page stays guest-cacheable (XF's page cache and
+	 * nginx's).  Printed only on 200 pages, never to members (a member prefetch is a full
+	 * authenticated render, and XF skips read marking for prefetches: Http/Request.php isPrefetch),
+	 * never in SPA frames (they use uss_acc_spa_frame), and never when the SPA handles guests (its own
+	 * warm fetch would duplicate it).  Needs friendly URLs: the patterns match /threads/... paths.
+	 * Template callbacks run as callback($contents, $params, $templater) (Templater.php callback()).
 	 */
-	protected static function addSpeculationRules(App $app, Response $response): void
+	public static function renderSpeculationRules($contents = '', $params = [], $templater = null): string
 	{
-		$mode = strval(\XF::options()->ussAccSpeculation ?? 'off');
-		$file = State::SPECULATION_FILES[$mode] ?? null;
-		if ($file === null
-			|| State::$active
-			|| \XF::visitor()->user_id
-			|| State::spaHandlesGuests()
-			|| $response->httpCode() !== 200
-			|| $response->contentType() !== 'text/html'
-			|| $response->headerExists('Speculation-Rules')
-		)
+		try
 		{
-			return;
-		}
+			$options = \XF::options();
+			$mode = strval($options->ussAccSpeculation ?? 'off');
+			if (($mode !== 'conservative' && $mode !== 'moderate')
+				|| empty($options->ussAccEnabled)
+				|| empty($options->useFriendlyUrls)
+				|| State::$active
+				|| \XF::visitor()->user_id
+				|| State::spaHandlesGuests()
+				|| \XF::app()->response()->httpCode() !== 200
+			)
+			{
+				return '';
+			}
 
-		$jsBase = rtrim(strval(\XF::config('javaScriptUrl') ?: 'js'), '/');
-		if (preg_match('#^([a-z][a-z0-9+.-]*:|//)#i', $jsBase))
+			$pather = \XF::app()->container('request.pather');
+			$base = strval($pather('', 'base'));
+			if ($base === '' || $base[0] !== '/')
+			{
+				$base = '/';
+			}
+			// URL pattern syntax characters in the base path are matched literally
+			$base = strval(preg_replace('/[\\\\*+?(){}:]/', '\\\\$0', $base));
+
+			$path = static function (string $suffix) use ($base): string
+			{
+				return $base . $suffix;
+			};
+
+			$rules = [
+				'prefetch' => [[
+					'source' => 'document',
+					'where' => [
+						'and' => [
+							['href_matches' => array_map($path, [
+								'', 'forums/*', 'threads/*', 'categories/*', 'tags/*', 'whats-new/',
+							])],
+							['not' => ['href_matches' => array_map($path, [
+								'threads/*/reply', 'threads/*/watch', 'threads/*/report', 'threads/*/edit',
+								'threads/*/delete', 'forums/*/post-thread', 'forums/*/watch',
+								'forums/*/mark-read', 'tags/*/edit',
+							])]],
+							['not' => ['href_matches' => ['pathname' => $base . '*', 'search' => '*_xfToken=*']]],
+							['not' => ['selector_matches' => '[data-xf-click], [data-uss-spa="false"], [rel~="nofollow"], '
+								. '[download], [target="_blank"], [href*="?t="], [href*="&t="], .js-noSpeculate']],
+						],
+					],
+					'eagerness' => $mode,
+				]],
+			];
+
+			$json = json_encode($rules, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_THROW_ON_ERROR);
+
+			return '<script type="speculationrules">' . $json . '</script>';
+		}
+		catch (\Throwable $e)
 		{
-			return; // another origin: would need CORS on the rule set
-		}
+			\XF::logException($e, false, 'USS Accelerator: ');
 
-		$pather = $app->container('request.pather');
-		$url = $pather($jsBase . '/' . $file, 'base');
-		if (!is_string($url) || $url === '' || preg_match('/["\\\\\x00-\x1f\x7f]/', $url))
-		{
-			return;
+			return '';
 		}
-
-		$response->header('Speculation-Rules', '"' . $url . '"');
 	}
 }

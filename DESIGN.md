@@ -26,7 +26,7 @@ xenforo-uss-accelerator/   (repository root)
     Timing.php                 Server-Timing collector (A7)
     RenderCache.php            post BB code HTML cache (A6)
     Listener/Perf.php          A: flush, timing, render-cache batching, epoch bumps
-    Listener/Spa.php           B: request flag, renderer switch, Speculation-Rules, Clear-Site-Data
+    Listener/Spa.php           B: request flag, renderer switch, guest speculation rules, Clear-Site-Data
     Listener/Realtime.php      C: templater functions
     XF/...                     class extensions, mirroring the XF class path
     Spa/State.php              B: request state, _ussSpa stripping, renderer.unknown wrapper
@@ -35,7 +35,6 @@ xenforo-uss-accelerator/   (repository root)
     Realtime/Config.php  Jwt.php  Tokens.php  Publisher.php              (C)
     Pub/Controller/RealtimeController.php                                (C)
   upload/js/uss/accelerator/spa.js  realtime.js
-  upload/js/uss/accelerator/speculation-guest.json  speculation-guest-moderate.json
 tools/build-xf-addon.sh        -> dist/xenforo_addon_USS-Accelerator-<ver>.zip
                                   (with the PAGE_CONTAINER drift check, B3.13)
 ```
@@ -89,7 +88,7 @@ order bands: performance 100–199, SPA 200–299, realtime 300–399.  Every ph
 | `dispatcher_post_dispatch` (Mvc/Dispatcher.php:221) | `Listener\Spa::dispatcherPostDispatch`: when `State::$active`, switches the final reply to response type `ussspa`; a non-HTML reply (file, XML, RSS) sets `forceFull = 'type:<type>'`. |
 | `dispatcher_pre_render` / `dispatcher_post_render` | `Timing` render start / end. |
 | render | `Spa\Renderer` (for `ussspa`) or core; `Templater::fnBbCode` serves post bodies from the render cache. |
-| `Pub\App::complete()` end → `app_pub_complete` (Pub/App.php:523), after the session save and XF's own page-cache save | order 10 `Listener\Perf`: `Timing::apply` (members only), `Defer::arm`.  Order 20 `Listener\Spa`: `Clear-Site-Data` on a user change, else guest `Speculation-Rules`. |
+| `Pub\App::complete()` end → `app_pub_complete` (Pub/App.php:523), after the session save and XF's own page-cache save | order 10 `Listener\Perf`: `Timing::apply` (members only), `Defer::arm`.  Order 20 `Listener\Spa`: `Clear-Site-Data` on a user change (guest speculation rules are inline, `uss_acc_page_js`). |
 | shutdown, after `$response->send()` (XF.php:637, 900) | the armed closure: `fastcgi_finish_request()`, then drain the `Defer` queue (render-cache writes, thread view/read writes, activity write, realtime publish). |
 
 ## Feature A — server CPU and latency for uncached pages
@@ -214,7 +213,7 @@ the body and would replay one request's numbers to every guest.  `admin` = admin
 | `ussAccSpaReloadAfter` | spinbox 0–1000 / 50 (230) | full page load after N SPA navigations; 0 = never |
 | `ussAccSpaStyleIds` | textbox / '' (240) | staged rollout: style ids that use the SPA; empty = all (B2.9) |
 | `ussAccSpaPageChangeJs` | textarea, advanced / '' (250) | function body run after every SPA navigation with `event` = navigated detail (B2.8) |
-| `ussAccSpeculation` | radio off/conservative/moderate / conservative (260) | guest `Speculation-Rules` header (B3.4) |
+| `ussAccSpeculation` | radio off/conservative/moderate / conservative (260) | guest inline speculation rules (B3.4) |
 | `ussAccSpaAnalytics` | radio history/gtag/datalayer/off / history (270) | page-view reporting (B3.5) |
 | `ussAccViewTransitions` | radio off/spa/all / off (280) | view transitions (B3.16) |
 
@@ -248,7 +247,9 @@ the body and would replay one request's numbers to every guest.  `admin` = admin
 6. `Frame::build()` (View, Message and Error replies) repeats `Pub\App::renderPageHtml()`'s param
    preparation minus the notices, calls `Pub\App::getNavigation()` (so `navigation_setup` fires),
    adds sidebar widgets per option, fires `app_pub_render_page`, and renders `public:uss_acc_spa_frame`.
-   forceFull reasons: `container` (page set its own `template`), `style` (outside
+   forceFull reasons: `container` (page set its own `template`, or the style's own PAGE_CONTAINER
+   changes the frame region while `uss_acc_spa_frame` is not customised: `Frame::styleChangesFrameRegion`,
+   cached per style and style last-modified time in the simple cache), `style` (outside
    `ussAccSpaStyleIds`), `template` (`<xf:page option="ussAccForceFull" value="1" />`, compiled to
    `Templater::setPageParam`), `type:<type>`.
 7. Reply: XF's JSON (`status`, `html` with `content` = frame HTML and the CSS/JS/inline lists the
@@ -295,8 +296,12 @@ ad wrappers; its first comment line pins the drift hash, B3.13).
   in flight (oldest aborted); none on `saveData`/2g, after `reloadAfter`, for same-page post jumps,
   or for members with a dirty page.
 * Fragment cache (B3.3): `WARM_TTL` 10 s for clicks, `RESTORE_TTL` 600 s for back/forward only, 20
-  entries / ~4 M characters, memory only; never `conversations/`, `account/` or error frames; cleared
-  on user, style, language or `av` change.
+  entries / ~4 M characters, memory only; never `conversations/`, `direct-messages/`, `account/` or
+  error frames; cleared on user, style, language or `av` change, after any successful `XF.ajax`
+  POST (`ajax:before-success`; not the realtime token refresh) and on a bfcache restore (`pageshow`
+  persisted, which also re-checks a member's identity with one frame fetch and reloads on a mismatch).
+* Back / forward on a page with unsaved editor text saves each `XF.Draft` form first; a draft XF
+  prefilled and left unchanged does not make the page dirty.
 * Newest navigation wins (AbortController + token); `XF.ActionIndicator` after 300 ms, one show/hide
   pair per navigation; `aria-busy` on `<html>`.
 * Swap: `uss-acc:cleanup` → region between the markers replaced (`XF.setupHtmlInsert`), title, head
@@ -327,21 +332,22 @@ ad wrappers; its first comment line pins the drift hash, B3.13).
   clicks only; never on popstate, under reduced motion, or while one is running.  `all` also turns
   on cross-document `@view-transition` in CSS.
 
-### Guest Speculation-Rules and Clear-Site-Data (implemented, `Listener\Spa::appPubComplete`)
-* `Clear-Site-Data: "prefetchCache", "prerenderCache"` when the session's `userId` differs from
-  `State::$startUserId` (one comparison covers login, two-step, register, connected-account login,
-  logout: `Session::changeUser`/`logoutUser`, Session.php:268-292).  No Speculation-Rules then.
-* `Speculation-Rules: "<base>/js/uss/accelerator/speculation-guest[-moderate].json"` (quoted
-  structured-header string, URL via `request.pather`) only for: guests; `ussAccSpeculation`
-  conservative/moderate; `ussAccSpa` ≠ `all`; not an SPA frame; HTTP 200 `text/html`; header not
-  set yet; `javaScriptUrl` same-origin.  Not added to XF's own page-cache entries (saved before
-  `app_pub_complete`); nginx's cache stores it.
-* Rule files: prefetch only, document rules, allowlist `/`, `/forums/*`, `/threads/*`,
-  `/categories/*`, `/tags/*`, `/whats-new/` (exact); excluded thread reply/watch/report/edit/delete,
+### Guest speculation rules and Clear-Site-Data (implemented, `Listener\Spa`)
+* `Clear-Site-Data: "prefetchCache", "prerenderCache"` (`appPubComplete`) when the session's
+  `userId` differs from `State::$startUserId` (one comparison covers login, two-step, register,
+  connected-account login, logout: `Session::changeUser`/`logoutUser`, Session.php:268-292).
+* Inline `<script type="speculationrules">` printed by `Spa::renderSpeculationRules` through an
+  `<xf:callback>` in `uss_acc_page_js` (inside PAGE_CONTAINER) only for: guests;
+  `ussAccSpeculation` conservative/moderate; `ussAccSpa` ≠ `all`; friendly URLs; not an SPA frame;
+  HTTP 200.  Inline rather than a `Speculation-Rules` header: a header rule set is ignored unless
+  served as `application/speculationrules+json`, which stock nginx/h5bp configs do not do.  The
+  output is the same for every guest, so XF's page cache and nginx's both store it.
+* Rules: prefetch only, document rules, allowlist `<base>`, `<base>forums/*`, `<base>threads/*`,
+  `<base>categories/*`, `<base>tags/*`, `<base>whats-new/` (exact; `<base>` = `request.pather`
+  base path, URL-pattern syntax characters escaped); excluded thread reply/watch/report/edit/delete,
   forum post-thread/watch/mark-read, tag edit, any `_xfToken=` URL, and links matching
   `[data-xf-click]`, `[data-uss-spa="false"]`, `[rel~="nofollow"]`, `[download]`, `[target="_blank"]`,
-  `?t=`/`&t=`, `.js-noSpeculate`.  Root-relative paths: subdirectory installs must edit them.  nginx
-  must serve them as `application/speculationrules+json` (README).
+  `?t=`/`&t=`, `.js-noSpeculate`.
 
 ### Ad-slot contract (B3.15, implemented)
 The 10 container ad positions carry `data-uss-ad="<position>"` wrappers both on a full page
@@ -415,7 +421,7 @@ browser, its public write-up).  It uses `XF.ajax`-style GETs with `X-Requested-W
 | 8 | `ussAccSpaPageChangeJs` | Done (option 250). |
 | 9 | `ussAccSpaStyleIds` staged rollout | Done (option 240, forceFull `style`). |
 | 10 | GET forms through the SPA | Done. |
-| 11 | Multi-quote / inline-moderation cleanup | Done: inline-mod bar/cover outside the frame removed; multi-quote needs nothing.  Open: MultiQuote/SelectToQuote per-handler listeners leak per navigation (bounded by `ussAccSpaReloadAfter`). |
+| 11 | Multi-quote / inline-moderation cleanup | Done: inline-mod bar/cover outside the frame removed; a removed page's `XF.MultiQuote` keeps its document click listener (message.js:627), so its add/remove are made no-ops in `beforeSwap` (otherwise every odd navigation cancelled the toggle).  Open: those listeners and SelectToQuote's `selectionchange` still leak per navigation (bounded by `ussAccSpaReloadAfter`). |
 | 12 | Server-side `forceFull` with reason | Done (`container`, `style`, `template`, `type:*`). |
 | 13 | Quick-search constraints | Done (`uss.searchHtml`). |
 | 14 | `hasSidebar`/`hasSideNav` flags | Sent; the client needs none because the `p-body-main--with*` classes are inside the frame. |
@@ -439,8 +445,8 @@ B2 where they conflict.
 |---|---|---|
 | 1 | `ussAccSpa` default `members` | Done. |
 | 2 | Drop the prefetch flag; member warm on mousedown/touchstart is the navigation; guests on hover | Done (touch warms wait 60 ms of stillness). |
-| 3 | `WARM_TTL` 10 s, `RESTORE_TTL` 600 s, 20 entries / ~4 MB, skip `conversations/`, `account/`, clear on identity change | Done (also cleared on `av` change; error frames never stored). |
-| 4 | Guest `Speculation-Rules` (off/conservative/moderate), `Clear-Site-Data` on login/logout | Done; needs the nginx content type (README).  Chrome behaviour unverified. |
+| 3 | `WARM_TTL` 10 s, `RESTORE_TTL` 600 s, 20 entries / ~4 MB, skip `conversations/`, `direct-messages/`, `account/`, clear on identity change | Done (also cleared on `av` change; error frames never stored). |
+| 4 | Guest speculation rules (off/conservative/moderate), `Clear-Site-Data` on login/logout | Done (inline rules, no server config).  Chrome behaviour unverified. |
 | 5 | `ussAccSpaAnalytics`, no unconditional `gtag` | Done. |
 | 6 | Asset-revision guard `uss.av` | Done. |
 | 7 | Redirect safety, same-URL handling | Done. |
@@ -487,8 +493,8 @@ Open (needs a test host):
   CSRF/timestamps/unfurl tokens.
 * Bench tiers (`bench-thread-tiers.sh`): `home`, `thread`, `spa-home`, `spa-thread`, `guest-spa`,
   A/B add-on disabled vs enabled on Intel and AMD; the no-regression gate applies; per-option A/B.
-* Untested paths: error framing, forceFull `template`, Speculation-Rules/Clear-Site-Data headers and
-  Chrome's handling of the rule files, ad-slot `contentcheck` wrappers compiling around `xf:ad`,
+* Untested paths: error framing, forceFull `template`, Clear-Site-Data headers and
+  Chrome's handling of the inline rules, ad-slot `contentcheck` wrappers compiling around `xf:ad`,
   `curl_share_init_persistent` with `CURLOPT_SHARE` in `curl_setopt_array`, bfcache eligibility with
   Web Locks / WebSocket, touch warms, view transitions, GA4 counts.
 * Checked in the source: `RenderCache::prefetchBatch` builds keys with options `[]`, and every core

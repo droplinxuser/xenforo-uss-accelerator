@@ -55,7 +55,7 @@ $0]]></replace>
     <find><![CDATA[// <!--[XF:js_global:xf_extend_start]-->]]></find>
     <replace><![CDATA[$0
 				<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
-				ussAccRt: {{ uss_acc_rt_config()|raw }},<xf:include template="uss_acc_realtime_js" />
+				ussAccRt: {{ uss_acc_rt_config()|raw ?: 'null' }},<xf:include template="uss_acc_realtime_js" />
 				</xf:if>]]></replace>
   </modification>
   <modification type="public" template="thread_view" modification_key="uss_acc_rt_thread_marker" description="USS Accelerator realtime: thread channel marker (subscription token) for the live new-replies indicator" execution_order="20" enabled="1" action="str_replace">

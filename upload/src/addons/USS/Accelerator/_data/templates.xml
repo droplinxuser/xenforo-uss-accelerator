@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <templates>
-  <template type="public" title="uss_acc_page_js" version_id="1000070" version_string="1.0.0"><![CDATA[<xf:if is="$xf.options.ussAccEnabled AND ($xf.options.ussAccSpa == 'all' OR ($xf.options.ussAccSpa == 'members' AND $xf.visitor.user_id))">
+  <template type="public" title="uss_acc_page_js" version_id="1000170" version_string="1.0.1"><![CDATA[<xf:if is="$xf.options.ussAccEnabled AND ($xf.options.ussAccSpa == 'all' OR ($xf.options.ussAccSpa == 'members' AND $xf.visitor.user_id))">
 	<xf:js src="uss/accelerator/spa.js" />
+</xf:if>
+<xf:if is="!$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccSpa != 'all' AND $xf.options.ussAccSpeculation != 'off'">
+	<xf:callback class="USS\Accelerator\Listener\Spa" method="renderSpeculationRules"></xf:callback>
 </xf:if>
 <xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
 	<xf:include template="uss_acc_realtime_js" />
