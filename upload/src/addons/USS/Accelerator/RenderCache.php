@@ -130,9 +130,17 @@ final class RenderCache
 	 */
 	public const int FORMAT = 2;
 
-	public const string SIMPLE_CACHE_ADDON = 'USS/Accelerator';
+	/**
+	 * Data-registry key of the render epoch: its own xf_data_registry row, written with a single
+	 * INSERT ... ON DUPLICATE KEY UPDATE, so no read-modify-write of a blob shared with other writers.
+	 * Preloaded through app_registry_preload (Listener\Perf::appRegistryPreload).
+	 */
+	public const string EPOCH_REGISTRY_KEY = 'ussAccRenderEpoch';
 
-	public const string SIMPLE_CACHE_KEY = 'renderEpoch';
+	/** Where 1.0.0 to 1.1.1 kept the epoch (simpleCache set USS/Accelerator); Setup removes it. */
+	public const string LEGACY_SIMPLE_CACHE_ADDON = 'USS/Accelerator';
+
+	public const string LEGACY_SIMPLE_CACHE_KEY = 'renderEpoch';
 
 	/** Cache context an operator may configure in config.php; falls back to the global cache. */
 	public const string CACHE_CONTEXT = 'ussAccRender';
@@ -491,14 +499,24 @@ final class RenderCache
 	 */
 	public static function bumpEpoch(): void
 	{
-		$simpleCache = \XF::app()->simpleCache();
-		$old = (int) $simpleCache->getValue(self::SIMPLE_CACHE_ADDON, self::SIMPLE_CACHE_KEY);
+		$old = self::currentEpoch();
 		$new = (int) (microtime(true) * 1000000) * 1000 + random_int(0, 999);
 		if ($new <= $old)
 		{
 			$new = $old + 1 + random_int(0, 999);
 		}
-		$simpleCache->setValue(self::SIMPLE_CACHE_ADDON, self::SIMPLE_CACHE_KEY, $new);
+		\XF::app()->registry()->set(self::EPOCH_REGISTRY_KEY, $new);
+	}
+
+	/**
+	 * The stored render epoch, 0 when there is none (upgrade step not run yet, key deleted by
+	 * uninstall, or a failed bump). Preloaded, so this reads the registry's request-local copy.
+	 */
+	public static function currentEpoch(): int
+	{
+		$value = \XF::app()->registry()->get(self::EPOCH_REGISTRY_KEY);
+
+		return is_int($value) ? $value : 0;
 	}
 
 	/**
@@ -930,10 +948,20 @@ final class RenderCache
 			return null;
 		}
 
+		// no stored epoch: not cached, so no entry is ever keyed on a value (0) that a later missing
+		// epoch would reuse
+		$epoch = self::currentEpoch();
+		if ($epoch <= 0)
+		{
+			self::$globalKeys[$templater] = [$probe, null];
+
+			return null;
+		}
+
 		$parts = [
 			'f' => self::FORMAT,
 			'xf' => \XF::$versionId,
-			'ep' => (int) $app->simpleCache()->getValue(self::SIMPLE_CACHE_ADDON, self::SIMPLE_CACHE_KEY),
+			'ep' => $epoch,
 			'st' => (int) $templater->getStyleId(),
 			'sm' => $style ? (int) $style->getLastModified() : 0,
 			'lang' => $language ? (int) $language->getId() : 0,

@@ -9,7 +9,7 @@ use XF\Mvc\Reply\Message;
 use XF\Mvc\Reply\View;
 use XF\Util\Php;
 
-use function array_slice, count, html_entity_decode, is_array, is_string, preg_match, preg_replace, stripos, strlen, strpos, strval, substr, trim;
+use function array_slice, count, html_entity_decode, in_array, is_array, is_callable, is_string, preg_match, preg_replace, preg_replace_callback, str_replace, stripos, strlen, strpos, strval, substr, trim;
 
 /**
  * Builds the SPA frame for a View / Message / Error reply rendered by Spa\Renderer.
@@ -21,9 +21,10 @@ use function array_slice, count, html_entity_decode, is_array, is_string, preg_m
  * to the app) so the compiled navigation closure runs and navigation_setup fires exactly as on a full
  * page.  app_pub_render_page is fired too, so add-ons that feed PAGE_CONTAINER params still do.
  *
- * Theme mode (DESIGN.md C2 "Style auto-adaptation" item 5): when the style's own PAGE_CONTAINER changes
- * the frame region, or the frame marker modifications did not apply to it (styleChangesFrameRegion(),
- * cached per style), the frame would drop the style's markup.  The same params then render the
+ * Theme mode (DESIGN.md C2 "Style auto-adaptation" item 5): when the PAGE_CONTAINER the style renders
+ * (its own copy or the master, with other add-ons' template modifications applied) changes the frame
+ * region, or the frame marker modifications did not apply to it (styleChangesFrameRegion(), cached per
+ * style), the frame would drop that markup.  The same params then render the
  * style's own PAGE_CONTAINER (what Pub\App::renderPageHtml() renders for the full page, minus the
  * notices) and the whole page goes out in html.content with uss.mode = "theme"; the client cuts the
  * ussAccSpaRegion region, the title, the head tags, the navigation and the quick-search row out of it.
@@ -47,8 +48,18 @@ class Frame
 	/** the frame marker modifications (template_modifications.xml); theme mode when they did not apply */
 	public const MARKER_MODIFICATIONS = ['uss_acc_spa_frame_start', 'uss_acc_spa_frame_end'];
 
-	/** simple-cache entry layout: [style last-modified, theme mode, CACHE_VERSION] */
-	protected const int CACHE_VERSION = 2;
+	/**
+	 * Data-registry key of the per-style frame-region map (style id => [style last-modified, theme
+	 * mode, CACHE_VERSION]). Its own row, so a write from a public request touches nothing else.
+	 * Preloaded through app_registry_preload (Listener\Perf::appRegistryPreload).
+	 */
+	public const string REGISTRY_KEY = 'ussAccFrameRegion';
+
+	/** registry entry layout version: [style last-modified, theme mode, CACHE_VERSION] */
+	protected const int CACHE_VERSION = 3;
+
+	/** the add-on's own template modifications are already part of uss_acc_spa_frame */
+	protected const string ADDON_ID = 'USS/Accelerator';
 
 	/** PAGE_CONTAINER source anchors of the frame region (the frame marker modifications use them too). */
 	public const REGION_START = '<xf:ad position="container_breadcrumb_top_above" />';
@@ -107,8 +118,9 @@ class Frame
 				return self::forceFull('style');
 			}
 
-			// DESIGN.md C2 "Style auto-adaptation" item 5: a style whose own PAGE_CONTAINER changes the
-			// frame region (or lacks the frame markers) gets theme mode instead of the cheap frame
+			// DESIGN.md C2 "Style auto-adaptation" item 5: a style whose PAGE_CONTAINER (its own copy or the
+			// master, with other add-ons' template modifications applied) changes the frame region (or lacks
+			// the frame markers) gets theme mode instead of the cheap frame
 			$style = $templater->getStyle();
 			$themeMode = $style && self::styleChangesFrameRegion($style);
 
@@ -320,17 +332,19 @@ class Frame
 	}
 
 	/**
-	 * True (theme mode) when the style's effective PAGE_CONTAINER is a customised copy whose frame
-	 * region (REGION_START ... REGION_END in the template source, whitespace-normalised) differs from
-	 * the master's, or on which the frame marker modifications did not apply, while uss_acc_spa_frame
-	 * (a copy of the master region) is not customised.  The frame would then drop the style's markup
+	 * True (theme mode) when the frame region (REGION_START ... REGION_END, whitespace-normalised) of
+	 * the PAGE_CONTAINER the style renders differs from the master source's, or the frame marker
+	 * modifications did not apply to it, while uss_acc_spa_frame (a copy of the master region) is not
+	 * customised.  The compared source is the style's own copy, or the master, with every other
+	 * add-on's (and the admin's) template modification that XF applied to it replayed (1.1.2): such
+	 * markup inside the region is in the full page but not in the frame.  The frame would then drop it
 	 * on the first SPA navigation, so the style's own page is rendered instead (build()).  A
-	 * customised uss_acc_spa_frame is trusted: the admin made it match.  A copy whose region is the
+	 * customised uss_acc_spa_frame is trusted: the admin made it match.  A source whose region is the
 	 * master's keeps the cheap frame: changes outside the region are never swapped in either mode.
 	 *
-	 * Cached in the simple cache (preloaded on every request) per style, keyed by the style's
-	 * last-modified time, which XF bumps on every template compile (Service/Template/CompileService.php
-	 * updateAllStylesLastModifiedDateLater): one query pair per style and template change, none per request.
+	 * Cached in the data-registry key REGISTRY_KEY (preloaded on every request) per style, keyed by
+	 * the style's last-modified time, which XF bumps on every template compile (Service/Template/CompileService.php
+	 * updateAllStylesLastModifiedDateLater): a few queries per style and template change, none per request.
 	 */
 	public static function styleChangesFrameRegion(\XF\Style $style): bool
 	{
@@ -341,8 +355,8 @@ class Frame
 		}
 
 		$lastModified = (int) $style->getLastModified();
-		$simpleCache = \XF::app()->simpleCache();
-		$cached = $simpleCache->getValue('USS/Accelerator', 'frameRegion');
+		$registry = \XF::app()->registry();
+		$cached = $registry->get(self::REGISTRY_KEY);
 		if (!is_array($cached))
 		{
 			$cached = [];
@@ -357,7 +371,7 @@ class Frame
 
 		$differs = self::computeFrameRegionDiffers($styleId);
 		$cached[$styleId] = [$lastModified, $differs, self::CACHE_VERSION];
-		$simpleCache->setValue('USS/Accelerator', 'frameRegion', $cached);
+		$registry->set(self::REGISTRY_KEY, $cached);
 
 		return $differs;
 	}
@@ -375,54 +389,146 @@ class Frame
 		", 'title', $styleId);
 
 		$container = $rows['PAGE_CONTAINER'] ?? null;
-		if (!$container || (int) $container['style_id'] === 0)
+		if (!$container)
 		{
-			return false; // master PAGE_CONTAINER: the frame template matches it
+			return false; // no public PAGE_CONTAINER mapped to the style: nothing to compare
 		}
 		if (isset($rows['uss_acc_spa_frame']) && (int) $rows['uss_acc_spa_frame']['style_id'] !== 0)
 		{
 			return false; // frame customised by the admin
 		}
 
-		$master = $db->fetchOne("
-			SELECT template
-			FROM xf_template
-			WHERE style_id = 0 AND type = 'public' AND title = 'PAGE_CONTAINER'
-		");
+		$source = strval($container['template']);
+		if ((int) $container['style_id'] === 0)
+		{
+			$master = $source; // the style renders the master PAGE_CONTAINER
+		}
+		else
+		{
+			$master = strval($db->fetchOne("
+				SELECT template
+				FROM xf_template
+				WHERE style_id = 0 AND type = 'public' AND title = 'PAGE_CONTAINER'
+			"));
+		}
 
-		$custom = self::frameRegion(strval($container['template']));
-		$base = self::frameRegion(strval($master));
-
-		if ($custom === null || $base === null || $custom !== $base)
+		$base = self::frameRegion($master);
+		if ($base === null)
 		{
 			return true;
 		}
 
-		// the region text matches, but another add-on's modification or an odd copy can still keep the
-		// marker modifications from applying to this style's copy (apply_count 0, or an error status
-		// with apply_count 0: Entity/Template.php updateTemplateModificationLog); a missing log row
-		// (LEFT JOIN, NULL) counts as not applied.  Disabled marker modifications apply nowhere, so
-		// the master has no markers either and the frame matches it.
-		$applied = $db->fetchPairs("
-			SELECT tm.modification_key, tml.apply_count
+		// every enabled PAGE_CONTAINER modification of an active add-on (or the admin's own, addon_id
+		// ''), in execution order, with the apply count XF logged when it compiled the template row this
+		// style renders (Entity/Template.php updateTemplateModificationLog); a missing log row (LEFT
+		// JOIN, NULL) counts as not applied
+		$modifications = $db->fetchAll("
+			SELECT tm.modification_key, tm.addon_id, tm.action, tm.`find`, tm.`replace`, tml.apply_count
 			FROM xf_template_modification AS tm
+			LEFT JOIN xf_addon AS addon
+				ON (addon.addon_id = tm.addon_id)
 			LEFT JOIN xf_template_modification_log AS tml
 				ON (tml.modification_id = tm.modification_id AND tml.template_id = ?)
 			WHERE tm.type = 'public'
 				AND tm.template = 'PAGE_CONTAINER'
 				AND tm.enabled = 1
-				AND tm.modification_key IN (" . $db->quote(self::MARKER_MODIFICATIONS) . ")
+				AND (tm.addon_id = '' OR addon.active = 1)
+			ORDER BY tm.execution_order, tm.modification_key
 		", (int) $container['template_id']);
 
-		foreach ($applied AS $count)
+		// another add-on's modification or an odd copy can keep the frame marker modifications from
+		// applying (apply_count 0, or an error status with apply_count 0).  Disabled marker
+		// modifications apply nowhere, so the master has no markers either and the frame matches it.
+		foreach ($modifications AS $modification)
 		{
-			if ((int) $count < 1)
+			if (in_array(strval($modification['modification_key']), self::MARKER_MODIFICATIONS, true)
+				&& (int) $modification['apply_count'] < 1
+			)
 			{
 				return true;
 			}
 		}
 
-		return false;
+		// other add-ons' (and the admin's) modifications change the PAGE_CONTAINER XF renders, but not
+		// uss_acc_spa_frame: replay the ones XF applied, so markup they add inside the region switches
+		// the style to theme mode instead of vanishing after the first SPA navigation.  The add-on's
+		// own modifications are skipped: uss_acc_spa_frame already carries their region changes.
+		foreach ($modifications AS $modification)
+		{
+			if (strval($modification['addon_id']) === self::ADDON_ID || (int) $modification['apply_count'] < 1)
+			{
+				continue;
+			}
+
+			$modified = self::applyModification($source, $modification);
+			if ($modified === null)
+			{
+				return true; // not replayable here: assume it changes the region
+			}
+			$source = $modified;
+		}
+
+		$region = self::frameRegion($source);
+
+		return $region === null || $region !== $base;
+	}
+
+	/**
+	 * Replays one template modification on $source as XF applies it when it compiles a template:
+	 * str_replace ($0 in the replacement stands for the found text), preg_replace, or callback
+	 * (replace = Class::method, run through preg_replace_callback).
+	 *
+	 * @param array $modification row with action, find, replace
+	 *
+	 * @return string|null the modified source; null when it matched nothing here (XF applied it, so its
+	 *                     find depends on text one of the add-on's skipped modifications added) or the
+	 *                     pattern or callback cannot run
+	 */
+	protected static function applyModification(string $source, array $modification): ?string
+	{
+		$find = strval($modification['find'] ?? '');
+		$replace = strval($modification['replace'] ?? '');
+		if ($find === '')
+		{
+			return null;
+		}
+
+		$count = 0;
+		try
+		{
+			$action = strval($modification['action'] ?? '');
+			if ($action === 'str_replace')
+			{
+				$result = str_replace($find, str_replace('$0', $find, $replace), $source, $count);
+			}
+			else if ($action === 'preg_replace')
+			{
+				$result = preg_replace($find, $replace, $source, -1, $count);
+			}
+			else if ($action === 'callback' && !\XF::config('enableTemplateModificationCallbacks'))
+			{
+				// XF logs these as applied but leaves the template unchanged: never run them here
+				return $source;
+			}
+			else if ($action === 'callback'
+				&& preg_match('#^([a-z0-9_\\\\]+)::([a-z0-9_]+)$#i', $replace, $match)
+				&& class_exists($match[1])
+				&& is_callable([$match[1], $match[2]])
+			)
+			{
+				$result = preg_replace_callback($find, [$match[1], $match[2]], $source, -1, $count);
+			}
+			else
+			{
+				return null;
+			}
+		}
+		catch (\Throwable $e)
+		{
+			return null;
+		}
+
+		return (is_string($result) && $count > 0) ? $result : null;
 	}
 
 	protected static function frameRegion(string $source): ?string

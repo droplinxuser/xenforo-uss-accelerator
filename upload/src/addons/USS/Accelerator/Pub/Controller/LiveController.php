@@ -39,8 +39,9 @@ use XF\Repository\UserAlertRepository;
  *  - over the per-minute cap: XF error reply with HTTP 429 and `retry_after` seconds.  Clients call with
  *    skipError and back off.
  *
- * Rate limit: ussAccLiveFetchPerMinute fetches per member per minute (both actions together), counted
- * in the XF cache (Valkey) in a fixed one-minute window: one GET and one SET per call, no DB write.
+ * Rate limit: ussAccLiveFetchPerMinute calls per member per minute (post, dm-message and alert
+ * together, all tabs), counted in the XF cache (Valkey) in a fixed one-minute window: one GET and one
+ * SET per call, no DB write.  Messenger requests and core new-posts are not counted.
  * Without an XF cache there is no cap (fails open; clients still jitter and coalesce).  The counter is a
  * non-atomic read then write: parallel requests can each read the same count and pass, so the overshoot
  * can reach the server's request concurrency (PHP-FPM workers), and the fixed window allows up to twice

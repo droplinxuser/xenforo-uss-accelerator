@@ -5,7 +5,7 @@ namespace USS\Accelerator\XF\Repository;
 use USS\Accelerator\Defer;
 use XF\Pub\App as PubApp;
 
-use function intval, is_array;
+use function intdiv, intval, is_array, max, min;
 
 /**
  * DESIGN.md A3: write a member's xf_session_activity row at most once per ussAccActivityInterval
@@ -14,10 +14,10 @@ use function intval, is_array;
  * Core runs SELECT view_date + UPDATE/REPLACE on every non-XHR member page and only skips a write
  * within the same second (src/XF/Repository/SessionActivityRepository.php:131-177). view_date,
  * xf_user.last_activity (copied from this table by the hourly clean-up) and the "current location"
- * in the online list all lag by up to the interval. Online status compares view_date with the
- * onlineStatusTimeout option (15 minutes by default), so it is unaffected only while the interval
- * stays well below that timeout: with a short timeout, an active member can show as offline for up
- * to the interval.
+ * in the online list all lag by up to the effective interval. Online status compares view_date with
+ * the onlineStatusTimeout option (minutes, 15 by default), so the effective interval is capped at a
+ * tenth of that timeout (onlineStatusTimeout * 60 / 10 seconds, 90 s by default): an active member
+ * gets at least ten writes per timeout window and does not drop out of the online list.
  *
  * The time of the last real write is kept in the session as [user_id, time] under "ussAccAct". It
  * changes once per interval, so it does not defeat the session write elision (A4).
@@ -92,6 +92,14 @@ class SessionActivityRepository extends XFCP_SessionActivityRepository
 					if (!empty($options['ussAccEnabled']))
 					{
 						$interval = max(0, intval($options['ussAccActivityInterval'] ?? 0));
+
+						// At least ten writes per online-status window (onlineStatusTimeout is in minutes),
+						// so a throttled member never shows as offline while active.
+						$timeout = intval($options['onlineStatusTimeout'] ?? 0);
+						if ($interval > 0 && $timeout > 0)
+						{
+							$interval = min($interval, max(1, intdiv($timeout * 60, 10)));
+						}
 					}
 				}
 			}

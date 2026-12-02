@@ -1,5 +1,68 @@
 # Changelog
 
+## 1.1.2 (unreleased)
+
+Owner-approved changes from the 1.1.0 audit. Some change defaults or upgrade behaviour; read the
+upgrade notes first.
+
+**Upgrade notes:**
+- **Centrifugo API URL.** The default `ussAccRealtimeApiUrl` is now `http://127.0.0.1:8001/api`,
+  Centrifugo's internal port; the WebSocket stays on `127.0.0.1:8000`. This is ubuntu-setup-script's
+  `--centrifugo` layout, and `centrifugo/config.json.example` now sets `http_server.internal_address`
+  / `internal_port`. Upgrading keeps the saved URL, and a URL in `src/config.php` still wins. If your
+  Centrifugo serves the API on :8000 (the old example), keep the old URL, or add the internal port,
+  restart Centrifugo and then change the URL.
+- **HMAC secret.** A token secret shorter than 32 characters now counts as unset, from the option or
+  from `config.php`. Realtime stays off until the secret is replaced in both Centrifugo
+  (`client.token.hmac_secret_key`) and the board. The option refuses 1-31 characters on save.
+- **Centrifugo message size.** Once pages from before the upgrade have aged out (one connection-token
+  lifetime, 1 h by default), set `"websocket": { "message_size_limit": 16384 }` as in the example
+  config.
+
+Realtime security:
+- A member who is banned, disabled, rejected or deleted is disconnected from Centrifugo at once, in
+  every open tab, and is not reconnected (server API `disconnect`, code 4500); their pages get no
+  connection token until the ban or state is lifted. Before, they stayed connected until their
+  tokens expired.
+- A member whose user groups or permission combination change is disconnected with code 4000. The
+  client then fetches a fresh connection token and fresh tokens for every open thread and
+  conversation before reconnecting, so channels they can no longer view are dropped.
+- Subscription tokens for threads and direct messages last at most 15 minutes.
+  `ussAccRealtimeTokenTtl` still sets the connection-token lifetime (id, default and range unchanged).
+- The server error log says why realtime is off when the secret is too short, at most once an hour.
+
+Realtime client:
+- Each token is renewed 10% of its own lifetime before it expires.
+- One token request renews up to 20 threads and 50 conversations, counted by id (a channel and its
+  typing twin share one entry).
+- Long command batches go out as frames of at most 8000 characters, under the 16 KB frame limit.
+
+Render cache and SPA:
+- The render-cache epoch and the SPA frame-region data have their own data-registry entries
+  (`ussAccRenderEpoch`, `ussAccFrameRegion`), preloaded with `app_registry_preload`. Before, both
+  lived in XenForo's shared simple cache, where a concurrent whole-blob write could roll the epoch
+  back and serve stale post HTML, and public requests could overwrite other add-ons' values. The
+  upgrade removes the old entries; uninstall removes the new ones. While no epoch is stored, post
+  HTML is rendered normally and not cached.
+- Markup that another add-on's or an admin's template modification adds inside the PAGE_CONTAINER
+  body region no longer vanishes after an SPA navigation. The theme-mode check replays those
+  modifications before it compares the region, also on styles that use the master PAGE_CONTAINER; a
+  style where they change the region switches to theme mode. Every style re-runs the check once.
+- Class extensions now run with `execute_order` 1 (was 10), next to core. Add-ons that extend the
+  same methods wrap USS and always run; before, the activity throttle, session elision, the emoji
+  fast path and render-cache hits could skip an add-on that sorted below USS. Render-cache hits hold
+  core's BB code HTML only, so add-ons that wrap `fnBbCode` post-process every request.
+
+Activity:
+- The session-activity write interval is capped at a tenth of XenForo's "Online status timeout"
+  (90 s with the default 15 minutes), so active members never show as offline. `ussAccActivityInterval`
+  keeps its id, range and default.
+
+Docs:
+- `ussAccLiveFetchPerMinute` counts the live thread, direct-message and alert fetches
+  (`uss-acc/live/*`); the Messenger's own requests are not counted. README, DESIGN and the option
+  description now say so.
+
 ## 1.1.1 (2026-12-03)
 
 Fixes from a full audit of 1.1.0 and from a 12-member live load test on one thread (replies, edits,

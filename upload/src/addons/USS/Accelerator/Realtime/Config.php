@@ -6,9 +6,9 @@ namespace USS\Accelerator\Realtime;
  * Feature C settings.  src/config.php wins over the options so secrets can stay out of the database:
  *
  *   $config['ussAccelerator']['realtime'] = [
- *       'apiUrl'   => 'http://127.0.0.1:8000/api',
+ *       'apiUrl'   => 'http://127.0.0.1:8001/api', // http_server.internal_port (API); the WebSocket is on 8000
  *       'apiKey'   => '...',
- *       'secret'   => '...',      // client.token.hmac_secret_key
+ *       'secret'   => '...',      // client.token.hmac_secret_key, at least 32 characters (64+ random advised)
  *       'wsUrl'    => '',         // '' = same origin /connection/websocket
  *       'audience' => '',         // optional: must equal client.token.audience when that is set
  *   ];
@@ -17,6 +17,13 @@ namespace USS\Accelerator\Realtime;
  */
 final class Config
 {
+	/** A shorter HMAC secret counts as unset: realtime stays off (and an error is logged). */
+	public const int MIN_SECRET_LENGTH = 32;
+
+	/** How often (seconds) a too-short secret is written to the server error log. */
+	private const int SECRET_LOG_SECONDS = 3600;
+	public const string SECRET_LOG_REGISTRY_KEY = 'ussAccSecretErrLog';
+
 	/** @var self|null */
 	private static $instance;
 
@@ -64,14 +71,23 @@ final class Config
 	/** @var string */
 	public $audience = '';
 
-	/** @var int */
+	/** @var int connection token lifetime (ussAccRealtimeTokenTtl) */
 	public $tokenTtl = 3600;
+
+	/** Subscription tokens (thread, dm and their typing twins) never live longer than this (seconds). */
+	public const int SUB_TOKEN_TTL_MAX = 900;
+
+	/** @var int subscription token lifetime: min(tokenTtl, SUB_TOKEN_TTL_MAX) */
+	public $subTokenTtl = 900;
 
 	/** @var string */
 	public $prefix = 'xf';
 
 	/** @var string why publishing is refused although apiUrl and apiKey are set ('' = no problem) */
 	public $apiUrlError = '';
+
+	/** @var string why realtime is off although a secret is set ('' = no problem) */
+	public $secretError = '';
 
 	public static function get(): self
 	{
@@ -112,7 +128,15 @@ final class Config
 				$c->apiUrlError = 'Realtime: the Centrifugo API URL must be http:// on 127.0.0.1, ::1 or localhost, or https://; publishing is off';
 			}
 			$c->apiKey = $pick('apiKey', 'ussAccRealtimeApiKey');
-			$c->secret = $pick('secret', 'ussAccRealtimeSecret');
+			$secret = $pick('secret', 'ussAccRealtimeSecret');
+			if ($secret !== '' && strlen($secret) < self::MIN_SECRET_LENGTH)
+			{
+				// a src/config.php value still wins over the option, so a short one there does not fall back
+				$c->secretError = 'Realtime: the token secret is shorter than ' . self::MIN_SECRET_LENGTH
+					. ' characters, so it counts as unset; realtime is off';
+				$secret = '';
+			}
+			$c->secret = $secret;
 			$c->audience = (isset($override['audience']) && is_string($override['audience']))
 				? trim($override['audience'])
 				: '';
@@ -121,6 +145,9 @@ final class Config
 			// Centrifugo refuses an already-expired token and the client refreshes 10% before expiry,
 			// so keep the lifetime between 5 minutes and 1 day.
 			$c->tokenTtl = max(300, min(86400, $ttl ?: 3600));
+			// a member who loses a thread or conversation stops reaching it within 15 minutes, whatever the
+			// option says (Centrifugo OSS cannot revoke a token before its exp)
+			$c->subTokenTtl = min($c->tokenTtl, self::SUB_TOKEN_TTL_MAX);
 
 			$prefix = isset($options->ussAccRealtimeChannelPrefix) ? trim((string) $options->ussAccRealtimeChannelPrefix) : '';
 			// Centrifugo v6 namespace names: ^[-a-zA-Z0-9_]{2,}$ (no dot, docs: server/channels)
@@ -130,6 +157,10 @@ final class Config
 			$c->enabled = $master
 				&& !empty($options->ussAccRealtime)
 				&& $c->secret !== '';
+			if ($c->secretError !== '' && $master && !empty($options->ussAccRealtime))
+			{
+				self::logSecretError($c->secretError);
+			}
 			$c->liveThreads = $c->enabled && !empty($options->ussAccLiveThreads);
 			$c->threads = $c->enabled && (!empty($options->ussAccRealtimeThreads) || $c->liveThreads);
 			$c->liveDm = $c->enabled && !empty($options->ussAccLiveDm);
@@ -153,6 +184,45 @@ final class Config
 		}
 
 		return $c;
+	}
+
+	/**
+	 * The admin turned realtime on but the secret is too short: tell them in the server error log, at
+	 * most once per SECRET_LOG_SECONDS across all requests (global cache, or its own data-registry key without
+	 * one), never per request.
+	 */
+	private static function logSecretError(string $message): void
+	{
+		try
+		{
+			$now = time();
+			$cache = \XF::app()->cache();
+			if ($cache)
+			{
+				$key = 'uss_acc_rt_secret_errlog';
+				if ($cache->contains($key))
+				{
+					return;
+				}
+				$cache->save($key, $now, self::SECRET_LOG_SECONDS);
+			}
+			else
+			{
+				// its own data-registry row, never the shared simple-cache blob
+				$registry = \XF::app()->registry();
+				$last = (int) $registry->get(self::SECRET_LOG_REGISTRY_KEY);
+				if ($now - $last < self::SECRET_LOG_SECONDS)
+				{
+					return;
+				}
+				$registry->set(self::SECRET_LOG_REGISTRY_KEY, $now);
+			}
+
+			\XF::logError('USS Accelerator: ' . $message);
+		}
+		catch (\Throwable $ignored)
+		{
+		}
 	}
 
 	/**
@@ -202,6 +272,24 @@ final class Config
 		}
 
 		$option->error(\XF::phrase('uss_acc_rt_api_url_not_loopback'), $option->option_id);
+
+		return false;
+	}
+
+	/**
+	 * Option validation callback for ussAccRealtimeSecret.  Empty is allowed (realtime stays off, or
+	 * src/config.php sets the secret); 1 to MIN_SECRET_LENGTH - 1 characters is refused, because
+	 * build() would treat it as unset anyway.
+	 */
+	public static function verifySecretOption(&$value, \XF\Entity\Option $option): bool
+	{
+		$value = trim((string) $value);
+		if ($value === '' || strlen($value) >= self::MIN_SECRET_LENGTH)
+		{
+			return true;
+		}
+
+		$option->error(\XF::phrase('uss_acc_rt_secret_too_short', ['min' => self::MIN_SECRET_LENGTH]), $option->option_id);
 
 		return false;
 	}

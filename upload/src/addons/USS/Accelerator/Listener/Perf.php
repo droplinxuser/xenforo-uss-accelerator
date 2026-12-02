@@ -4,7 +4,9 @@ namespace USS\Accelerator\Listener;
 
 use USS\Accelerator\Defer;
 use USS\Accelerator\RenderCache;
+use USS\Accelerator\Spa\Frame;
 use USS\Accelerator\Timing;
+use XF\App;
 use XF\Entity\Option;
 use XF\Http\Response;
 use XF\Mvc\Controller;
@@ -44,6 +46,19 @@ class Perf
 		{
 			\XF::logException($e, false, 'USS Accelerator: ');
 		}
+	}
+
+	/**
+	 * app_registry_preload (src/XF/App.php getPreloadExtraKeys(), fired from App::setup() for every
+	 * app type, after the core registry preload and before app_setup): the render epoch and the SPA
+	 * frame-region map come in the same registry read as the other add-ons' extra keys.
+	 *
+	 * @param list<string> $keys
+	 */
+	public static function appRegistryPreload(App $app, array &$keys): void
+	{
+		$keys[] = RenderCache::EPOCH_REGISTRY_KEY;
+		$keys[] = Frame::REGISTRY_KEY;
 	}
 
 	/**
@@ -121,6 +136,13 @@ class Perf
 	{
 		try
 		{
+			// uninstall: the last request deletes our own xf_addon row with our listeners still loaded; a bump
+			// here would re-create the registry key uninstallStep1 removed
+			if ($entity instanceof \XF\Entity\AddOn && $entity->addon_id === 'USS/Accelerator')
+			{
+				return;
+			}
+
 			RenderCache::queueEpochBump();
 		}
 		catch (\Throwable $e)

@@ -1,6 +1,6 @@
-# USS Accelerator — XenForo 2.3 add-on design (v1.1.1)
+# USS Accelerator — XenForo 2.3 add-on design (v1.1.2)
 
-Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.1.1` (`version_id` 1010170),
+Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.1.2` (`version_id` 1010270),
 requires XenForo 2.3.0 (`2030070`) and PHP 8.5+.  Built for the `setup.sh` stack: compiled nginx with
 the guest `fastcgi_cache` (server-configs-nginx `h5bp/php_xf.conf`), source PHP-FPM 8.5 (static pool,
 OPcache JIT, `validate_timestamps=1`), MariaDB, Valkey on `/run/valkey/valkey.sock` used by
@@ -9,7 +9,7 @@ SV RedisCache for the XF cache **and sessions** (maxmemory-policy `allkeys-lru`)
 Guests on cacheable URLs never reach PHP.  This add-on targets everything else: logged-in members,
 guest cache bypasses, cache misses, and the page container work behind them.
 
-This document describes what **is implemented** in 1.1.1 (sections A, B, C, C2, request lifecycle)
+This document describes what **is implemented** in 1.1.2 (sections A, B, C, C2, request lifecycle)
 and keeps the design history (B2, B3) with a status on every item.  1.0.x and 1.1.0 were installed,
 linted with `php -l` and tested end to end on a XenForo 2.3.14 test forum; see "Verification" at
 the end.
@@ -68,7 +68,14 @@ order bands: performance 100–199, SPA 200–299, realtime 300–399.  Every ph
    on overridden methods, first-class callables.  The pipe operator and `clone with` are allowed where
    they read better; never use a feature just to use it.  `declare(strict_types=1)` is NOT used (XF
    core does not), tabs for indentation like XF core, `XFCP_` class-extension pattern, always call
-   `parent::`.
+   `parent::`.  *Exception (1.1.2):* five methods (four features) return without calling `parent::`
+   when their feature applies: A3 `SessionActivityRepository::updateSessionActivity()` (inside the
+   interval), A4 `Session::save()` (elided write), A5 `EmojiFormatter::formatEmojiToImage()` (pure
+   ASCII) and `getRuleset()` (cached copy), A6 `Templater::fnBbCode()` (render-cache hit).  For this
+   reason every class extension has `execute_order` 1.  XF applies extensions in ascending
+   `execute_order`, and each one extends the previous, so the lowest order is innermost: it extends
+   the core class directly, and its method runs last, just before core.  Add-ons at the usual 10
+   therefore wrap USS and always run.  Only core and add-ons at order 0 or a tied 1 are skipped.
    *In use:* `curl_share_init_persistent` (Publisher), typed class constants (RenderCache, Publisher),
    `#[\Override]` on every overriding method, first-class callables (Publisher), `hash('xxh128')`
    (RenderCache message part, Session elision hash).  Considered and rejected as no gain on these
@@ -99,7 +106,7 @@ order bands: performance 100–199, SPA 200–299, realtime 300–399.  Every ph
 | `ussAccEnabled` | onoff / 1 (100) | master switch for every feature below and B, C |
 | `ussAccEarlyFlush` | onoff / 1 (110) | `fastcgi_finish_request()` after the response, then run deferred work |
 | `ussAccDeferThreadWrites` | onoff / 1 (120) | member GET: defer `logThreadView` + `markThreadReadByVisitor` to after the flush |
-| `ussAccActivityInterval` | spinbox 0–900 s / 60 (130) | members: write `xf_session_activity` at most once per N s (0 = core behaviour) |
+| `ussAccActivityInterval` | spinbox 0–900 s / 60 (130) | members: write `xf_session_activity` at most once per N s (0 = core behaviour), N capped at `onlineStatusTimeout`×60/10 |
 | `ussAccSessionElision` | onoff / 1 (140) | skip the session SET when the data is unchanged and was written < lifetime/4 ago |
 | `ussAccEmojiFastPath` | onoff / 1 (150) | return ASCII-only text from `EmojiFormatter` without running the emoji regex |
 | `ussAccRenderCache` | onoff / 1 (160) | cache the rendered HTML of post bodies in the XF cache (Valkey) |
@@ -141,14 +148,22 @@ closure that calls a private method which calls `parent::` when `ussAccEnabled`,
 `ussAccDeferThreadWrites`, `Defer::willFlush()` and the request is a GET (memoised per request);
 `markThreadReadByVisitor` then returns `true` (callers in `ThreadController` ignore the value).
 POST / API / job paths stay synchronous.  SV RedisViewCounter, if installed, extends
-`logThreadView` too; deferring the outer call keeps its behaviour.
+`logThreadView` too.  Up to 1.1.1 both used `execute_order` 10 and XF breaks ties by class name, so
+SV was inner and its counter ran inside the deferred closure.  Since 1.1.2 USS is innermost
+(`execute_order` 1): SV wraps it and runs synchronously before the response, and only the chain below
+USS (core's `xf_thread_view` insert) is deferred.  If SV's `logThreadView` does not call `parent::`,
+A2 has no effect on the view count.
 
 ### A3. Session activity throttle (implemented)
 `XF\Repository\SessionActivityRepository::updateSessionActivity()` extension, members only (guests,
 including `PageCache::setSessionActivity`, take the core path).  The session keeps
-`ussAccAct = [user_id, time]` of the last real write; within `ussAccActivityInterval` the call
+`ussAccAct = [user_id, time]` of the last real write; within the effective interval the call
 returns without writing; otherwise the write is pushed to `Defer` (key `ussAccActivity`) and the
-marker set at once.  The marker changes only once per interval, so it does not defeat A4.
+marker set at once.  The effective interval is `min(ussAccActivityInterval,
+intdiv(onlineStatusTimeout × 60, 10))` (no cap when the timeout is 0 or missing), so a member gets
+at least ten writes per online-status window and online status is kept; only `view_date`,
+`last_activity` and the online-list location lag, by at most that interval.  The marker changes
+only once per interval, so it does not defeat A4.
 
 ### A4. Session write elision (implemented)
 `XF\Session\Session` extension.  `start()` stores `hash('xxh128', serialize($data))` and the session
@@ -188,7 +203,10 @@ in `ussAccRenderCacheTags` (default
   records the posts; the first lookup builds every key (options `[]`) and fetches them with one
   `getItems()` (MGET).  Misses are written back with `getItem()`+`set()`+`expiresAfter()`+`save()`
   in one `Defer` closure (key `ussAccRenderCacheWrite`).
-* Epoch: simpleCache `USS/Accelerator` → `renderEpoch` (preloaded).  Bumped once per request
+* Epoch: data-registry key `ussAccRenderEpoch` (its own row since 1.1.2, preloaded through the
+  `app_registry_preload` listener `Listener\Perf::appRegistryPreload`; no stored epoch means the
+  request is not cached).  1.0.0-1.1.1 kept it in the shared simpleCache blob, where a concurrent
+  whole-blob write (such as the frame-region map) could roll it back.  Bumped once per request
   (`\XF::runOnce('ussAccRenderEpoch')`, after commit) by `entity_post_save`/`entity_post_delete`
   listeners hinted for AddOn, BbCode, BbCodeMediaSite, Language, Option (only when `option_value`
   changed), Phrase, Smilie, Style, StyleProperty, Template, TemplateModification, and by Setup
@@ -248,11 +266,13 @@ the body and would replay one request's numbers to every guest.  `admin` = admin
 6. `Frame::build()` (View, Message and Error replies) repeats `Pub\App::renderPageHtml()`'s param
    preparation minus the notices, calls `Pub\App::getNavigation()` (so `navigation_setup` fires),
    adds sidebar widgets per option, fires `app_pub_render_page`, and renders `public:uss_acc_spa_frame`.
-   forceFull reasons: `container` (page set its own `template`, or the style's own PAGE_CONTAINER
-   changes the frame region while `uss_acc_spa_frame` is not customised: `Frame::styleChangesFrameRegion`,
-   cached per style and style last-modified time in the simple cache), `style` (outside
+   forceFull reasons: `container` (page set its own `template`), `style` (outside
    `ussAccSpaStyleIds`), `template` (`<xf:page option="ussAccForceFull" value="1" />`, compiled to
-   `Templater::setPageParam`), `type:<type>`.
+   `Templater::setPageParam`), `type:<type>`. A style whose effective PAGE_CONTAINER changes the
+   frame region while `uss_acc_spa_frame` is not customised gets theme mode instead (C2 item 5):
+   `Frame::styleChangesFrameRegion` compares the master region with the style's own copy or the
+   master, after replaying every other add-on's applied template modification on it (1.1.2), cached
+   per style and style last-modified time in the data-registry key `ussAccFrameRegion`.
 7. Reply: XF's JSON (`status`, `html` with `content` = frame HTML and the CSS/JS/inline lists the
    render added, `visitor` for members) plus a top-level **`uss`** block:
    `{v:1, template, containerKey, contentKey, section, selectedNavId, title, canonical, description,
@@ -363,15 +383,23 @@ HTML.  AdSense auto ads do not refresh on SPA navigation (README).
 |---|---|---|
 | `ussAccRealtime` | onoff / 0 (300) | enable (needs a Centrifugo server) |
 | `ussAccRealtimeWsUrl` | textbox / '' (310) | public `wss://…/connection/websocket`; '' = same origin |
-| `ussAccRealtimeApiUrl` | textbox / `http://127.0.0.1:8000/api` (320) | server API base; validated: http only on loopback, else https |
+| `ussAccRealtimeApiUrl` | textbox / `http://127.0.0.1:8001/api` (320) | server API base on Centrifugo's internal port (WebSocket stays on 8000); validated: http only on loopback, else https |
 | `ussAccRealtimeApiKey` | textbox / '' (330) | API key (prefer config.php) |
-| `ussAccRealtimeSecret` | textbox / '' (340) | HMAC secret for HS256 tokens (prefer config.php) |
-| `ussAccRealtimeTokenTtl` | spinbox 300–86400, advanced / 3600 (344) | connection / subscription token lifetime |
+| `ussAccRealtimeSecret` | textbox / '' (340) | HMAC secret for HS256 tokens (prefer config.php); validated (`Config::verifySecretOption`): empty or at least 32 characters |
+| `ussAccRealtimeTokenTtl` | spinbox 300–86400, advanced / 3600 (344) | connection token lifetime; subscription tokens live `min(option, Config::SUB_TOKEN_TTL_MAX = 900)` |
 | `ussAccRealtimeChannelPrefix` | textbox, advanced / `xf` (346) | Centrifugo namespace; must match `/^[-a-zA-Z0-9_]{2,64}$/` (Centrifugo v6 namespace rule), else `xf` |
 | `ussAccRealtimeThreads` | onoff / 1 (348) | "new replies" notice on thread pages (without live threads, or on earlier pages) |
 
 `$config['ussAccelerator']['realtime'] = ['apiUrl', 'apiKey', 'secret', 'wsUrl', 'audience']` in
 `src/config.php` overrides the options (non-empty values).
+
+Secret length (1.1.2): `Config::build()` treats a secret shorter than `Config::MIN_SECRET_LENGTH`
+(32, after trim) as `''`, from either source (a short config.php value does not fall back to the
+option), so `enabled` is false and no token is signed with a guessable key.  It sets `secretError`
+and, when `ussAccEnabled` and `ussAccRealtime` are on, writes it with `\XF::logError()` (prefix
+`USS Accelerator: `) at most once an hour: key `uss_acc_rt_secret_errlog` in the global cache, or the
+simple-cache value `USS/Accelerator.secretErrLog` without one.  The option itself refuses 1–31
+characters on save (`verifySecretOption`, phrase `uss_acc_rt_secret_too_short`).
 
 * **Members only.**  Guests get no token, no socket, no realtime JS → guest HTML stays cacheable.
 * **Channels.**  Personal: `<prefix>:user_<user_id>`, subscribed **server-side** through the
@@ -468,7 +496,10 @@ Thundering-herd control:
   (XF's permalink from the message's attribution link, `history.replaceState` with the SPA's state), so
   a reload or a shared link opens the right page.
 - **Hidden tabs:** they fetch once, on becoming visible.
-- **Server cap:** at most N live fetches per user per minute, using the existing flood-check style.
+- **Server cap:** at most N (`ussAccLiveFetchPerMinute`) calls to `uss-acc/live/post`,
+  `uss-acc/live/dm-message` and `uss-acc/live/alert` per member per minute, all tabs together, in a fixed
+  one-minute window in the XF cache (HTTP 429 + `retry_after`). Core `threads/<id>/new-posts`, the
+  `direct-messages/` list refresh and Messenger requests are not counted; the browser paces them only.
 
 **Typing indicators cost no PHP.** The connection token gets an `info` claim
 `{"u": user_id, "n": username, "a": small avatar URL or null}` (signed by PHP; plus `d` = XF's
@@ -487,8 +518,10 @@ client publications (`Publication.info.conn_info`) and presence entries (`Client
 - **Display:** receivers read the publisher's name from Centrifugo's trusted `pub.info`, never from the
   data, and show "Name is typing…". It expires 6 s after the last event and ignores the user's own events.
 - **Rate limit:** the client throttle only.  Centrifugo OSS has no per-client publish rate limit
-  (operation rate limits are a Centrifugo PRO feature); `websocket.message_size_limit` (64 KB default)
-  caps one frame.
+  (operation rate limits are a Centrifugo PRO feature); `websocket.message_size_limit` (16384 in the
+  example config, Centrifugo's default is 64 KB) caps one frame.  `sendCommands` splits a batch into
+  frames of at most `MAX_FRAME_CHARS` (8000): a reconnect's reconcile (up to ~140 subscribes of ~360
+  bytes) used to be one ~50 KB frame.
 - **Data checks:** the namespace sets `publication_data_format: "json_object"`, so Centrifugo rejects
   any publication that is not a JSON object (error 107), from browsers and the server API alike.
   Clients honour only `{t:'typing'}`, only on typing channels, from publications that carry client info
@@ -498,8 +531,20 @@ client publications (`Publication.info.conn_info`) and presence entries (`Client
   leaving, or the conversation deleted) the same batch sends a server API `unsubscribe {user, channel}`
   for `<prefix>:dm_<id>`; the client treats it as final (code 2000) and its next token request gets no
   token for the channel.  Limitation: a modified client could resubscribe with its old subscription
-  token until that token expires (`ussAccRealtimeTokenTtl`).  It would see signals only (ids, dates,
-  typing names): message HTML is always re-checked by PHP.
+  token until that token expires (at most 900 s, `Config::SUB_TOKEN_TTL_MAX`).  It would see signals
+  only (ids, dates, typing names): message HTML is always re-checked by PHP.
+- **Revocation (1.1.2):** `XF\Entity\User` and `XF\Entity\UserBan` extensions call
+  `Publisher::queueDisconnect()`, sent as a server API `disconnect {user, disconnect: {code, reason}}`
+  with the revocations at the head of the batch after commit (exempt from MAX_EVENTS, sent while the
+  breaker is open).  Code 4500 (Centrifugo custom range 4500-4999, no reconnect): ban insert,
+  `is_banned` set, `user_state` to `disabled` / `rejected`, user deleted; the leader tab stops and
+  broadcasts `ussAccRtStop` so no follower takes the lock and reconnects with its page's connection
+  token.  Code 4000 (4000-4499, reconnect): `user_group_id`, `secondary_group_ids` or
+  `permission_combination_id` changed through an entity save, or `user_state` left `valid` for another
+  logged-in state; the client marks every channel `recheck`, fetches a fresh connection token and
+  fresh subscription tokens (up to 4 batched requests) before connecting, and drops any channel the
+  endpoint refuses (revokeChannel).  Permission edits that never save the user are bounded by the
+  900 s subscription token lifetime.
 
 **Live notifications:**
 - **Counts:** on a `counts` event with a new `alert_id`, the leader tab updates the badges (exists).
@@ -587,6 +632,10 @@ on). It sits on XF's own conversations with no data changes.
   - the list is not cached server-side (a per-user cache was planned and dropped: rows change on every
     message and the list query is index-backed); live row refreshes are coalesced client-side and ask
     for at most 20 rows (`ids[]`) per request;
+  - Messenger requests are not counted in `ussAccLiveFetchPerMinute` (that cap covers `uss-acc/live/*`
+    only); client jitter (0–1.5 s), per-second coalescing, the visible-tab rule and the per-request
+    limits (20 ids, 50 new messages, 30 per history page) bound them, and replies pass the core flood
+    check;
   - query plans (EXPLAIN on MariaDB, XF 2.3.14): list and keyset pages use
     `xf_conversation_user (owner_user_id, last_message_date)` with no filesort; chat pages use
     `xf_conversation_message (conversation_id, message_date)`; search scans only the member's own
@@ -615,10 +664,11 @@ with no per-theme configuration:
 4. **RTL.** Use logical properties (`margin-inline-start` etc.) or XF's `@ltr`/`@rtl` helpers;
    own-message alignment flips in RTL.
 5. **SPA on themed PAGE_CONTAINERs** (replaces the "copied master excerpt only" approach):
-   - When the active style's PAGE_CONTAINER is unmodified from master, keep the cheap frame (the copied
-     `.p-body-inner` excerpt).
-   - When the active style customises PAGE_CONTAINER (it has its own version, or our frame markers'
-     template modifications did not apply to it), switch to **theme mode**. The SPA request renders the
+   - When the frame region of the PAGE_CONTAINER the active style renders (its own copy or the master,
+     with every other add-on's and the admin's applied template modifications replayed on it, 1.1.2)
+     matches the master region, keep the cheap frame (the copied `.p-body-inner` excerpt).
+   - When it differs (the style's own version, or another add-on's modification inside the region),
+     or our frame markers' template modifications did not apply to it, switch to **theme mode**. The SPA request renders the
      style's own full page, and the client swaps the style's own `.p-body-inner` (or a configurable
      region selector). The CPU saving is lost for that style, but correctness and the client-side speed
      benefits stay.
@@ -654,7 +704,7 @@ Options:
 - `ussAccLiveToast` (default on);
 - `ussAccLiveSound` (default off);
 - `ussAccLiveDesktop` (default off);
-- `ussAccLiveFetchPerMinute` (default 60).
+- `ussAccLiveFetchPerMinute` (default 60): `uss-acc/live/*` calls only.
 
 Everything is under `ussAccRealtime`.
 

@@ -69,7 +69,13 @@
 	const EV_RPC_R = 'ussAccRtRpcR'
 	const EV_STATE = 'ussAccRtState'
 	const EV_ALERT = 'ussAccRtAlert'
-	const MAX_TOKEN_CHANNELS = 20 // RealtimeController::MAX_THREADS (dm: 50)
+	const EV_STOP = 'ussAccRtStop'
+	const MAX_TOKEN_CHANNELS = 20 // RealtimeController::MAX_THREADS: thread ids per token request
+	const MAX_TOKEN_DMS = 50 // RealtimeController::MAX_DMS: dm ids per token request
+	const SUB_TOKEN_TTL_S = 900 // Config::SUB_TOKEN_TTL_MAX: no subscription token lives longer
+	const MAX_FRAME_CHARS = 8000 // one outgoing frame; Centrifugo websocket.message_size_limit is 16384
+	const DISCONNECT_RECHECK = 4000 // Publisher::DISCONNECT_RECHECK: permissions changed, new tokens first
+	const DISCONNECT_REVOKED = 4500 // Publisher::DISCONNECT_REVOKED: banned / disabled / deleted, stop all tabs
 	const THREAD_TOKEN_LEAD_S = 60 // a channel token closer than this to exp is renewed before subscribing
 	const HEARTBEAT_MS = 60000
 	const OWNER_TTL_MS = 150000
@@ -600,6 +606,31 @@
 
 	// ------------------------------------------------------------------ token endpoint
 
+	// the entries of [[channel, info], ...] (in order) that one token request renews: MAX_TOKEN_CHANNELS
+	// thread ids and MAX_TOKEN_DMS dm ids; a typing channel shares its main channel's id
+	const tokenBatch = list =>
+	{
+		const threads = new Set()
+		const dms = new Set()
+		const out = []
+		for (const entry of list)
+		{
+			const info = entry[1]
+			const isDm = info.kind === 'dm'
+			const ids = isDm ? dms : threads
+			if (!ids.has(info.id))
+			{
+				if (ids.size >= (isDm ? MAX_TOKEN_DMS : MAX_TOKEN_CHANNELS))
+				{
+					continue
+				}
+				ids.add(info.id)
+			}
+			out.push(entry)
+		}
+		return out
+	}
+
 	// infos: [{ kind, id }]; thread ids and dm ids go in one request
 	const fetchTokens = async infos =>
 	{
@@ -803,8 +834,21 @@
 			return false
 		}
 
-		// newline-delimited batch; JSON.stringify output is strict RFC 8259
-		ws.send(cmds.map(c => JSON.stringify(c)).join('\n'))
+		// newline-delimited batches; JSON.stringify output is strict RFC 8259.  A long batch (reconcile after
+		// a reconnect: up to ~140 subscribes of ~360 bytes each) goes out as several frames of at most
+		// MAX_FRAME_CHARS, under Centrifugo's websocket.message_size_limit; one command is under 2 KB
+		let frame = ''
+		for (const c of cmds)
+		{
+			const line = JSON.stringify(c)
+			if (frame && frame.length + 1 + line.length > MAX_FRAME_CHARS)
+			{
+				ws.send(frame)
+				frame = ''
+			}
+			frame = frame ? frame + '\n' + line : line
+		}
+		ws.send(frame)
 		return true
 	}
 
@@ -933,21 +977,25 @@
 		clearTimeout(refreshTimer)
 		refreshTimer = null
 
-		let soonest = connExpiresAt
+		// each token is renewed 10% of its own lifetime before it expires: the connection token lives
+		// ussAccRealtimeTokenTtl (cfg.ttlHint), subscription tokens at most SUB_TOKEN_TTL_S (one lead for
+		// both would renew 900 s tokens every 5 s under a long connection lifetime)
+		const connTtl = cfg.ttlHint || 3600
+		const subLead = Math.max(30, Math.floor(Math.min(connTtl, SUB_TOKEN_TTL_S) * 0.1))
+		let due = connExpiresAt ? connExpiresAt - Math.max(30, Math.floor(connTtl * 0.1)) : 0
 		for (const exp of subExpiresAt.values())
 		{
-			if (exp && (!soonest || exp < soonest))
+			if (exp && (!due || exp - subLead < due))
 			{
-				soonest = exp
+				due = exp - subLead
 			}
 		}
-		if (!soonest)
+		if (!due)
 		{
 			return
 		}
 
-		const lead = Math.max(30, Math.floor((cfg.ttlHint || 3600) * 0.1))
-		const inMs = Math.max(5, soonest - now() - lead) * 1000
+		const inMs = Math.max(5, due - now()) * 1000
 		refreshTimer = setTimeout(refreshTokens, inMs)
 	}
 
@@ -962,19 +1010,20 @@
 
 		try
 		{
-			// the endpoint renews at most MAX_TOKEN_CHANNELS per call: the soonest to expire first, the
-			// rest come up again through scheduleRefresh
-			const channels = []
+			// the endpoint renews at most MAX_TOKEN_CHANNELS thread ids and MAX_TOKEN_DMS dm ids per call:
+			// the soonest to expire first, the rest come up again through scheduleRefresh
+			const list = []
 			for (const [ch, state] of subscribed)
 			{
 				if (state === 'ok' && desired.has(ch))
 				{
-					channels.push(ch)
+					list.push([ch, desired.get(ch)])
 				}
 			}
-			channels.sort((a, b) => (subExpiresAt.get(a) || 0) - (subExpiresAt.get(b) || 0))
-			channels.length = Math.min(channels.length, MAX_TOKEN_CHANNELS)
-			const infos = new Map(channels.map(ch => [ch, desired.get(ch)]))
+			list.sort((a, b) => (subExpiresAt.get(a[0]) || 0) - (subExpiresAt.get(b[0]) || 0))
+			const batch = tokenBatch(list)
+			const channels = batch.map(entry => entry[0])
+			const infos = new Map(batch)
 
 			const fresh = await fetchTokens(Array.from(infos.values()))
 			const cmds = []
@@ -1182,6 +1231,7 @@
 			}
 			info.tok = t.token
 			info.exp = t.exp
+			info.recheck = false
 			// on a closed socket `subscribed` is empty and the next connect's reconcile uses the new token
 			if (connected && subscribed.get(ch) === 'failed')
 			{
@@ -1517,21 +1567,22 @@
 
 	let opening = false
 
-	// channels in `desired` whose token is missing its exp or expires within THREAD_TOKEN_LEAD_S,
-	// soonest first, at most one endpoint batch: [[channel, info], ...]
+	// channels in `desired` whose token is missing its exp, expires within THREAD_TOKEN_LEAD_S, or
+	// predates a permission change (recheck, set by a DISCONNECT_RECHECK close), soonest first, at most
+	// one endpoint batch: [[channel, info], ...]
 	const staleChannels = () =>
 	{
 		const t = now()
 		const list = []
 		for (const [ch, info] of desired)
 		{
-			if (!info.exp || info.exp - t < THREAD_TOKEN_LEAD_S)
+			if (info.recheck || !info.exp || info.exp - t < THREAD_TOKEN_LEAD_S)
 			{
 				list.push([ch, info])
 			}
 		}
 		list.sort((a, b) => (a[1].exp || 0) - (b[1].exp || 0))
-		return list.slice(0, MAX_TOKEN_CHANNELS)
+		return tokenBatch(list)
 	}
 
 	const openSocket = async () =>
@@ -1549,29 +1600,40 @@
 		// token missing or about to expire (old tab, long backoff), back from idle / bfcache, or a channel
 		// token in `desired` about to expire: get fresh ones first, in one request (the reply also carries
 		// the current badge counts), instead of one 109 and one token request per channel
-		const stale = staleChannels()
+		let stale = staleChannels()
 		if (catchUp || !cfg.tok || !cfg.exp || cfg.exp - now() < 30 || stale.length)
 		{
 			opening = true
 			try
 			{
-				const fresh = await fetchTokens(stale.map(([, info]) => info))
-				catchUp = false
-				for (const [ch, info] of stale)
+				// after a DISCONNECT_RECHECK every channel is due: one request per endpoint batch, 4 at most
+				// (whatever is left is renewed by the next scheduleRefresh round)
+				for (let round = 0; round < 4; round++)
 				{
-					if (desired.get(ch) !== info)
+					const fresh = await fetchTokens(stale.map(([, info]) => info))
+					catchUp = false
+					for (const [ch, info] of stale)
 					{
-						continue
+						info.recheck = false
+						if (desired.get(ch) !== info)
+						{
+							continue
+						}
+						const t = channelToken(fresh, ch, info)
+						if (t)
+						{
+							info.tok = t.token
+							info.exp = t.exp
+						}
+						else
+						{
+							revokeChannel(ch, info)
+						}
 					}
-					const t = channelToken(fresh, ch, info)
-					if (t)
+					stale = staleChannels()
+					if (!stale.length || !canRun())
 					{
-						info.tok = t.token
-						info.exp = t.exp
-					}
-					else
-					{
-						revokeChannel(ch, info)
+						break
 					}
 				}
 			}
@@ -1659,13 +1721,29 @@
 			// 3500-3999 / 4500-4999: terminal (invalid token, bad request, force disconnect, limits ...)
 			if ((code >= 3500 && code < 4000) || (code >= 4500 && code < 5000))
 			{
+				if (code === DISCONNECT_REVOKED && mode === 'leader' && XF.CrossTab)
+				{
+					// the board revoked this member (ban, account disabled, deleted): no other tab may take
+					// the lock and reconnect with the connection token its page still holds
+					XF.CrossTab.trigger(EV_STOP, { uid: cfg.uid, code })
+				}
 				stop('terminal disconnect ' + code)
 				return
 			}
 
-			if (code === 3005 || code === 3006)
+			if (code === 3005 || code === 3006 || code === DISCONNECT_RECHECK)
 			{
 				cfg.exp = 0 // connection / subscription expired: new tokens before reconnecting
+			}
+			if (code === DISCONNECT_RECHECK)
+			{
+				// permissions changed: every channel token held predates the change (openSocket renews them
+				// all before connecting; the token reply also carries the badge counts)
+				catchUp = true
+				for (const info of desired.values())
+				{
+					info.recheck = true
+				}
 			}
 
 			scheduleReconnect()
@@ -5234,6 +5312,14 @@
 					const exp = parseInt(msg.exp, 10) || 0
 					revoked.set(msg.ch, Math.max(exp, revoked.get(msg.ch) || 0))
 					forgetRevoked(msg.ch)
+				}
+			})
+			XF.CrossTab.on(EV_STOP, msg =>
+			{
+				// the leader was disconnected for good (DISCONNECT_REVOKED): this tab must not lead next
+				if (msg && msg.uid === cfg.uid && !stopped)
+				{
+					stop('terminal disconnect ' + (parseInt(msg.code, 10) || 0) + ' in another tab')
 				}
 			})
 			XF.CrossTab.on(EV_PUB, msg =>

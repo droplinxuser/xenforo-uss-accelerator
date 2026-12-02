@@ -1,6 +1,6 @@
 # USS Accelerator (XenForo 2.3 add-on)
 
-Add-on ID `USS/Accelerator`, version 1.1.1 (`1010170`). Requires XenForo 2.3.0+ (built and checked
+Add-on ID `USS/Accelerator`, version 1.1.2 (`1010270`). Requires XenForo 2.3.0+ (built and checked
 against the 2.3.14 sources) and PHP 8.5+ (8.6 is the rollback series and must also work).
 
 The add-on is built for the `setup.sh` stack: compiled nginx with the guest `fastcgi_cache`
@@ -35,7 +35,7 @@ settings come only from the preloaded options and from `config.php`.
 |---|---|---|
 | A1 Early flush (`Defer`) | After the response is built and the session saved, calls `fastcgi_finish_request()` and only then runs the deferred work. With nothing deferred the request ends exactly as in core. Only for requests that went through XenForo's dispatcher in the public app under PHP-FPM; skipped in debug mode and for file and stream responses. | XenForo never calls `fastcgi_finish_request()`. Shutdown work (read marks, view counts, session activity, cache writes, push) currently delays the bytes the visitor is waiting for. |
 | A2 Deferred thread writes | On a member's thread view (GET only), `logThreadView` and `markThreadReadByVisitor` run after the flush. POST, API and job paths stay synchronous. | Takes 2 to 4 write queries off the critical path of the most common member page. |
-| A3 Activity throttle | Writes a member's `xf_session_activity` row at most once per interval (default 60 s), after the flush. Guests always take the core path. | Removes one `INSERT … ON DUPLICATE KEY UPDATE` from most member page views. The "current location" in the online list can lag by up to the interval. |
+| A3 Activity throttle | Writes a member's `xf_session_activity` row at most once per interval (default 60 s, capped at a tenth of XenForo's "Online status timeout", 90 s with the default 15 minutes), after the flush. Guests always take the core path. | Removes one `INSERT … ON DUPLICATE KEY UPDATE` from most member page views. The "current location" in the online list can lag by up to the interval; online status is kept, because the cap gives at least ten writes per timeout window. |
 | A4 Session write elision | Skips the session SET when the session data has not changed and was written within the last quarter of the session lifetime. Never skips when the session id changed. | Saves one serialize and one Valkey SET per member page. Trade-off: an idle session can expire up to lifetime/4 earlier (1 h with the 4 h default). |
 | A5 Emoji fast path | `EmojiFormatter::formatEmojiToImage()` returns text that has no byte ≥ 0x80 unchanged without running the emoji regex, and builds the rule set once per request. It was checked against the source that the regex cannot change pure-ASCII input. | The unicode emoji regex runs on every formatted string. |
 | A6 Post render cache | Caches the rendered HTML of post bodies (`bb_code` in `post` context) in the XenForo cache (Valkey) and fetches a whole thread page with one multi-get. Assets and page params that the render adds (CSS, JS, inline JS/CSS, `hasLb`, `jsState`) are replayed on a hit. The key covers every viewer-dependent input found in the renderer (attachment permission, ignored quoted members, third-party cookie consent for media, style, language, host and base path, attachments, unfurl state and a global epoch); the message itself is hashed with xxh128. Not cached: requests whose Host header is not the board URL's host (aliases, IPs, random values), posts using tags outside the whitelist, `[EMBED]`, pending unfurls, non-GET requests, renders that contain the CSRF token, renders with template errors, and entries over the size limit. | BB code parsing and rendering is usually the largest PHP cost of a thread page. |
@@ -148,12 +148,15 @@ session and permissions, so nothing leaves PHP without the viewer's own permissi
 without live UI run no extra queries.
 
 - **Live threads** (`ussAccLiveThreads`). On a thread's last page, new replies appear without a
-  reload (core `threads/<id>/new-posts`). Edits, reactions, soft deletes and approvals update the post
-  in place through `POST uss-acc/live/post` (CSRF-checked, `Post::canView()` per post, `{gone:true}`
+  reload: `POST uss-acc/live/post` renders them by the ids the event carries (core
+  `threads/<id>/new-posts` only for catch-up after a reconnect). Edits, reactions, soft deletes and
+  approvals update the post in place through the same `POST uss-acc/live/post` (CSRF-checked, `Post::canView()` per post, `{gone:true}`
   when the viewer may not see it, which fades the post out). Events are merged for 50 ms, several
   changed posts are re-rendered in one request (up to 20), only visible tabs fetch, jitter spreads a
   crowd only above 25 viewers (up to 1.5 s), and `ussAccLiveFetchPerMinute` caps each member's
-  fetches (Valkey counter, HTTP 429). Earlier pages keep XF's own "messages have been posted" notice.
+  `uss-acc/live/*` calls, all tabs together (Valkey counter, HTTP 429). The core `new-posts` fallback
+  (catch-up after a reconnect) is paced by the browser from the same budget but not counted by the
+  server. Earlier pages keep XF's own "messages have been posted" notice.
   Once live posts extend a page, the address follows the post being read.
 - **Typing and Activity** (`ussAccLiveTyping`, `ussAccLivePresence`). "Name is typing…" and a
   "Viewing now" block after the quick reply. Browsers publish `{t:'typing'}` straight to Centrifugo
@@ -181,7 +184,10 @@ without live UI run no extra queries.
   online dots, live list reordering, a one-pane mobile layout with the back gesture. Replies post to
   the core `direct-messages/<id>/add-reply` (core flood check, attachments, drafts). Every action
   starts from the visitor's own `xf_conversation_user` row, as core does. Message bodies use the
-  render cache (`conversation_message` context) on Messenger requests.
+  render cache (`conversation_message` context) on Messenger requests. Messenger requests
+  (`messenger/list`, `messenger/<id>/chat`, `messenger/<id>/messages`) are not counted in
+  `ussAccLiveFetchPerMinute`: the client bounds them (event fetches wait 0–1.5 s, coalesced per
+  second, visible tab only, at most 20 ids or 50 new messages per request).
 - **Style auto-adaptation.** All live UI and the Messenger are built from XF classes (`block`,
   `message`, `bbWrapper`, `avatar`, `button`, `notices`, …) and LESS on XF style properties
   (`uss_acc_live.less`, `uss_acc_messenger.less`): no literal colours, fonts or radii, logical
@@ -197,7 +203,7 @@ Group **USS Accelerator** (ACP → Setup → Options). Display order: performanc
 | `ussAccEnabled` | on/off, on | Master switch for every feature. |
 | `ussAccEarlyFlush` | on/off, on | A1: flush the response, then run deferred work (PHP-FPM only). |
 | `ussAccDeferThreadWrites` | on/off, on | A2: defer thread view count and read marking on member GETs. Needs A1. |
-| `ussAccActivityInterval` | seconds 0–900, 60 | A3: session activity write interval for members; 0 = core behaviour. |
+| `ussAccActivityInterval` | seconds 0–900, 60 | A3: session activity write interval for members; 0 = core behaviour. Capped at `onlineStatusTimeout` × 60 / 10 s (90 s by default). |
 | `ussAccSessionElision` | on/off, on | A4: skip unchanged session writes. |
 | `ussAccEmojiFastPath` | on/off, on | A5: skip the emoji regex for ASCII-only text. |
 | `ussAccRenderCache` | on/off, on | A6: post body HTML cache. |
@@ -213,14 +219,14 @@ Group **USS Accelerator** (ACP → Setup → Options). Display order: performanc
 | `ussAccSpaPageChangeJs` | JS function body (advanced), empty | B: runs after every SPA navigation with `event` = the navigated detail (ad refresh, analytics). Public: put nothing secret in it. |
 | `ussAccSpeculation` | off / conservative / moderate, conservative | B: guest inline speculation rules (link prefetch; only while `ussAccSpa` is not `all`, and only with friendly URLs). |
 | `ussAccSpaAnalytics` | history / gtag / datalayer / off, history | B: page views for SPA navigations. `history` sends nothing (GA4 enhanced measurement and GTM history triggers already count them); `gtag` sends `page_view`; `datalayer` pushes `{event: 'virtualPageView', page_location, page_title}`. |
-| `ussAccSpaRegion` | text (advanced), `.p-body-inner` | B: theme mode only (styles whose PAGE_CONTAINER changes the body region): CSS selector of the swapped region; further lines name extra elements swapped whole. |
+| `ussAccSpaRegion` | text (advanced), `.p-body-inner` | B: theme mode only (styles whose PAGE_CONTAINER, own copy or after other add-ons' template modifications, changes the body region): CSS selector of the swapped region; further lines name extra elements swapped whole. |
 | `ussAccViewTransitions` | off / spa / all, off | B: view transitions around SPA swaps (`spa`), plus cross-document transitions on normal loads (`all`); never under reduced motion. |
 | `ussAccRealtime` | on/off, off | C: enable push (needs Centrifugo and a secret). |
 | `ussAccRealtimeWsUrl` | text, empty | C: public `wss://…/connection/websocket`; empty = same origin. |
-| `ussAccRealtimeApiUrl` | text, `http://127.0.0.1:8000/api` | C: Centrifugo server API; `http://` is accepted only for loopback, otherwise `https://`. |
+| `ussAccRealtimeApiUrl` | text, `http://127.0.0.1:8001/api` | C: Centrifugo server API on its internal port; `http://` is accepted only for loopback, otherwise `https://`. |
 | `ussAccRealtimeApiKey` | text, empty | C: server API key (prefer `config.php`). |
-| `ussAccRealtimeSecret` | text, empty | C: HS256 token secret (prefer `config.php`). |
-| `ussAccRealtimeTokenTtl` | seconds 300–86400, 3600 (advanced) | C: connection and subscription token lifetime. |
+| `ussAccRealtimeSecret` | text, empty | C: HS256 token secret (prefer `config.php`). At least 32 characters; a shorter one (here or in `config.php`) counts as unset, so realtime stays off and the server error log says why. Saving 1–31 characters here is refused. |
+| `ussAccRealtimeTokenTtl` | seconds 300–86400, 3600 (advanced) | C: connection token lifetime. Subscription tokens (threads, direct messages) last at most 900 s (15 min), or this value when it is lower. |
 | `ussAccRealtimeChannelPrefix` | text, `xf` (advanced) | C: Centrifugo namespace (2–64 of `A-Z a-z 0-9 - _`, the v6 namespace rule); invalid values fall back to `xf`. |
 | `ussAccRealtimeThreads` | on/off, on | C: XF's "messages have been posted" notice on thread pages (all pages when live threads are off; earlier pages when they are on). |
 | `ussAccLiveThreads` | on/off, on | C2: new replies, edits, reactions and state changes appear live on thread pages. |
@@ -228,7 +234,7 @@ Group **USS Accelerator** (ACP → Setup → Options). Display order: performanc
 | `ussAccLiveDmSeen` | on/off, on | C2: "Seen" receipts (needs `ussAccLiveDm`). |
 | `ussAccLiveTyping` | on/off, on | C2: typing indicators (threads, direct messages, Messenger). |
 | `ussAccLivePresence` | on/off, on | C2: "Viewing now" Activity block and Messenger online dots (Centrifugo presence). |
-| `ussAccLiveFetchPerMinute` | 0–600, 60 (advanced) | C2: live HTML fetches per member per minute (`uss-acc/live/*`); 0 = no cap. |
+| `ussAccLiveFetchPerMinute` | 0–600, 60 (advanced) | C2: calls to `uss-acc/live/post`, `uss-acc/live/dm-message` and `uss-acc/live/alert` per member per minute, all tabs together; 0 = no cap. Not counted: core `threads/<id>/new-posts`, the `direct-messages/` list refresh, Messenger requests. |
 | `ussAccLiveToast` | on/off, on | C2: toast for a new alert. |
 | `ussAccLiveToastPosition` | top-right / bottom-right / bottom-left, bottom-right | C2: toast corner (mirrored in RTL). |
 | `ussAccLiveToastDuration` | seconds 2–60, 8 | C2: how long a toast stays (paused while hovered or focused). |
@@ -244,9 +250,9 @@ Secrets belong in `src/config.php`, not in the database. Non-empty values here o
 
 ```php
 $config['ussAccelerator']['realtime'] = [
-	'apiUrl'   => 'http://127.0.0.1:8000/api',
+	'apiUrl'   => 'http://127.0.0.1:8001/api',  // http_server.internal_port
 	'apiKey'   => 'REPLACE_WITH_THE_CENTRIFUGO_HTTP_API_KEY',
-	'secret'   => 'REPLACE_WITH_THE_CENTRIFUGO_HMAC_SECRET',
+	'secret'   => 'REPLACE_WITH_THE_CENTRIFUGO_HMAC_SECRET',  // 32+ characters (64+ random advised)
 	'wsUrl'    => '',  // '' = wss://<forum host>/connection/websocket
 	'audience' => '',  // optional; must equal client.token.audience when that is set
 ];
@@ -275,7 +281,7 @@ XF_DEV_ROOT=/var/www/xf-dev XF_AS=www-data tools/build-xf-addon.sh
 # PAGE_CONTAINER drift check: ok (84 lines, 40d26d2e…)
 # build-xf-addon: xf-addon:upgrade USS/Accelerator ...
 # build-xf-addon: xf-addon:build-release USS/Accelerator
-# -> dist/USS-Accelerator-1.1.1.zip
+# -> dist/USS-Accelerator-1.1.2.zip
 ```
 
 The script:
@@ -314,7 +320,7 @@ To install or upgrade a board, use ACP → Add-ons → Install/upgrade from arch
 From the command line:
 
 ```sh
-unzip USS-Accelerator-1.1.1.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
+unzip USS-Accelerator-1.1.2.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
 php cmd.php xf:addon-upgrade USS/Accelerator    # or xf:addon-install on a new board
 ```
 
@@ -322,7 +328,7 @@ The repository's bench harness (`tests/bench-php-matrix/install-addons.sh`) pick
 `/root/work/pkg/xenforo_addon_*.zip`. Copy the zip there under that name:
 
 ```sh
-scp dist/USS-Accelerator-1.1.1.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.1.1.zip
+scp dist/USS-Accelerator-1.1.2.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.1.2.zip
 ssh root@203.0.113.10 'tests/bench-php-matrix/install-addons.sh USS/Accelerator'
 ```
 
@@ -341,8 +347,9 @@ PAGE_CONTAINER, `helper_js_global`, `thread_view`, `conversation_view` or `accou
 need the same edits by hand.
 
 The SPA frame is rendered from `uss_acc_spa_frame`, a copy of the master PAGE_CONTAINER region
-between the `container_breadcrumb_top_above` and `container_breadcrumb_bottom_below` ads. When a
-style's own PAGE_CONTAINER changes that region (whitespace aside), or the frame marker
+between the `container_breadcrumb_top_above` and `container_breadcrumb_bottom_below` ads. When the
+PAGE_CONTAINER a style renders changes that region (whitespace aside), either in the style's own
+copy or through another add-on's (or an admin's) template modification, or the frame marker
 modifications did not apply to it, and `uss_acc_spa_frame` is not customised, SPA requests in that
 style use **theme mode**: the style's own full page is rendered (`uss.mode: "theme"`) and the
 browser swaps the element matching the first line of `ussAccSpaRegion` (default `.p-body-inner`;
@@ -351,7 +358,7 @@ plus the title, head tags, navigation and quick-search row taken from that page.
 the client-side speed but not the server saving of the frame; a style that customises
 `uss_acc_spa_frame` to match its region gets the cheap frame back. If a region selector matches on
 only one of the two pages, that click loads normally. The check runs once per style after each
-template change (cached in the simple cache).
+template change (cached in its own data-registry entry).
 
 ## nginx
 
@@ -389,9 +396,11 @@ set them again in the location: duplicate Host headers break the handshake.
 ### Token route rate limit
 
 `POST uss-acc/realtime-token/` is members-only and CSRF-checked, but each call is a PHP request. A
-normal browser calls it about once per token lifetime (one batched request renews the connection
-and every thread channel), plus once per wake from idle, back/forward restore or reconnect, and
-backs off on any failure. Limit it **per member session, not per IP**: behind a reverse proxy
+normal browser calls it about once every 13.5 minutes while it holds thread or direct-message
+channels (subscription tokens last 15 minutes; one batched request renews the connection and up to
+20 threads and 50 conversations), plus once per wake from idle, back/forward restore or reconnect
+(up to four requests in a row after a permission change), and backs off on any failure. The limit
+below leaves room for all of that. Limit it **per member session, not per IP**: behind a reverse proxy
 without `real_ip`, or on mobile carrier NAT, one address covers thousands of members, and a per-IP
 bucket would starve all of them at once. With friendly URLs (the route is then a real path nginx
 can match):
@@ -432,8 +441,11 @@ per-address backstop, add a second, much higher limit (for example a `$binary_re
 1. Install the Centrifugo **v6** binary as `/usr/local/bin/centrifugo`, under a dedicated system user.
 2. Copy [`centrifugo/config.json.example`](centrifugo/config.json.example) to
    `/etc/centrifugo/config.json` (mode 0640, owner `root:centrifugo`). Generate the HMAC secret and
-   the API key (for example `openssl rand -hex 48`), put the same values in `config.php` (above),
-   and set `client.allowed_origins` to the forum origin, for example `https://site-a.example`.
+   the API key (for example `openssl rand -hex 48`, 96 characters), put the same values in
+   `config.php` (above), and set `client.allowed_origins` to the forum origin, for example
+   `https://site-a.example`. A secret under 32 characters counts as unset: realtime stays off and
+   the server error log (Admin control panel > Logs > Server error log) shows
+   `USS Accelerator: Realtime: the token secret is shorter than 32 characters ...` at most once an hour.
 3. Namespaces: the channel names are `<prefix>:user_<user_id>` (personal, joined server-side through
    the connection token's `channels` claim), `<prefix>:thread_<thread_id>` and
    `<prefix>:dm_<conversation_id>` (joined with subscription tokens). The namespace `name` must equal
@@ -457,10 +469,15 @@ per-address backstop, add a second, much higher limit (for example a `$binary_re
    off in both, so no client can join a channel without a token the board signed. Without live
    presence you can also drop `presence` and `allow_presence_for_subscriber`. Centrifugo OSS has no
    per-client publish rate limit; the client throttles typing to one publish per 4 s and
-   `websocket.message_size_limit` (64 KB) caps a frame. With typing on, each open thread or
+   `websocket.message_size_limit` caps a frame: set it to `16384` as in the example config (the
+   client splits long command batches into frames of at most 8000 characters since 1.1.2; raise it
+   only for older clients). With typing on, each open thread or
    conversation takes two subscriptions; the Messenger's 50 conversations stay under Centrifugo's
    default `client.channel_limit` (128).
-4. The server API and WebSocket share `127.0.0.1:8000`. Nothing listens on a public address.
+4. The WebSocket listens on `127.0.0.1:8000` (`http_server.port`, proxied by nginx). The server API
+   (and `/health`, if enabled) listens on the internal port `127.0.0.1:8001`
+   (`http_server.internal_address` / `internal_port`), which only PHP calls. This is the same layout as
+   ubuntu-setup-script's `--centrifugo`. Nothing listens on a public address.
 5. Several boards on one Centrifugo: give each board its own prefix and add its two namespaces
    (`<prefix>`, `<prefix>_typing`). Pick prefixes so that no `<prefix>_typing` equals another board's
    prefix.
@@ -490,7 +507,7 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
-Firewall: **never open the Centrifugo port (8000) or its API.** UFW needs no rule, because
+Firewall: **never open the Centrifugo ports (8000 WebSocket, 8001 API).** UFW needs no rule, because
 traffic arrives through nginx on 443. With Cloudflare in front, WebSockets must be enabled for
 the zone.
 
@@ -578,7 +595,14 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
   `zlib.output_compression`.
 - **Session elision.** An idle member session can expire up to a quarter of the session lifetime
   earlier than in core.
-- **Activity throttle.** The online list's location can lag by up to the activity interval.
+- **Activity throttle.** The online list's location and the last activity time can lag by up to the
+  activity interval, which is capped at a tenth of the "Online status timeout" option (90 s by
+  default). A very short timeout therefore brings back more of the core writes.
+- **Extension order.** Four features skip core when they apply: the activity throttle, session
+  elision, the emoji fast path and render-cache hits. All USS class extensions use
+  `execute_order` 1, so add-ons that extend the same methods at the usual order (10) wrap USS and
+  always run. An add-on that extends them with order 0 or 1 can sit inside USS and is then skipped
+  together with core. Turn the matching USS option off if such an add-on must see every call.
 - **SPA:**
   - Pages whose scripts assume a fresh document can misbehave after a swap. Add those routes to
     `ussAccSpaExclude`, or set `<xf:page option="ussAccForceFull" value="1" />` in the template.
@@ -590,6 +614,13 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
   - Add-ons that listen to `app_pub_render_page` or `navigation_setup` and assume a full HTML page
     run on SPA frames too.
   - Off-canvas navigation badges can be stale until the next full load.
+  - A template modification by another add-on (or by an admin) that changes the PAGE_CONTAINER body
+    region, between the `container_breadcrumb_top_above` and `container_breadcrumb_bottom_below`
+    ads, puts every style it applies to in theme mode, the default style included, even when its
+    markup sits behind a condition that is off. Those styles lose the frame's server saving. To get
+    the frame back, customise `uss_acc_spa_frame` in the style to include that markup; it then no
+    longer follows add-on updates. Modifications outside that region do not change the mode, and
+    the SPA does not refresh what they add.
   - **AdSense auto ads do not refresh** on SPA navigation (Google places them once per document).
     Use ad units in the `data-uss-ad` slots and refresh them from `uss-acc:navigated` /
     `ussAccSpaPageChangeJs` (for example `googletag.pubads().refresh()` for Google Ad Manager), or
@@ -605,15 +636,27 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
   - Back/forward-cache eligibility with an open socket and Web Locks is not verified in every
     browser.
 - **Live threads, direct messages, Messenger (1.1.0):**
-  - A subscription token stays valid until it expires (`ussAccRealtimeTokenTtl`). A member who loses
-    access to a thread keeps receiving its signals (ids, dates, typing names) until then; content is
-    always re-checked by PHP. A member who leaves a direct message is unsubscribed at once, but a
-    modified client could resubscribe with its old token until it expires.
+  - A subscription token stays valid until it expires (at most 15 minutes). A member who is banned,
+    disabled, rejected or deleted is disconnected at once in every tab; a member whose user groups
+    change is disconnected and reconnects with tokens issued under the new permissions. Other
+    permission edits (group, node or per-member permissions) take effect at the next subscription
+    refresh, within 15 minutes; until then a member who lost a thread keeps receiving its signals
+    (ids, dates, typing names); content is always re-checked by PHP. A member who leaves a direct
+    message is unsubscribed at once. Centrifugo OSS cannot revoke a token: a modified client could
+    still reconnect with its connection token (its own personal channel only, until
+    `ussAccRealtimeTokenTtl` runs out) or resubscribe with a subscription token until it expires.
   - Read receipts ("Seen") are visible to every participant of a direct message, as are typing and
     presence; there is no per-member opt-out except hiding the online status (presence only).
   - Thread "Viewing now" lists members whose browser holds the thread's channel (the thread open in
     any tab, until the 30-minute all-tabs-hidden disconnect), not XF's online list; guests never see
     it and are never listed.
+  - `ussAccLiveFetchPerMinute` counts only `uss-acc/live/*` calls. The core `threads/<id>/new-posts`
+    catch-up, the core `direct-messages/` list refresh and every Messenger request have no server-side
+    per-minute cap: browsers coalesce, jitter and pace them, which does not bind a modified client. For
+    a hard bound add an nginx `limit_req` on `location /messenger/` (and `/uss-acc/live/`), keeping the
+    site's front-controller `try_files` line as in the token snippet above. This needs friendly URLs
+    (`index.php?messenger/` does not match), and it also counts Messenger page loads. Messenger replies
+    go through the core reply action and its flood check.
   - XF has no per-message delete or search for direct messages; the Messenger has neither.
   - The Messenger search matches non-ASCII participant names case-sensitively (it searches XF's
     recipients cache, which stores them JSON-escaped).

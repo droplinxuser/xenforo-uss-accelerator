@@ -12,7 +12,8 @@ use XF\Entity\User;
  *
  * Connection token: sub = user id as a string, exp, iat, channels = [personal channel] (server-side
  * subscription: the only way onto that channel, see Config::personalChannel()), info (+ aud when configured).
- * Subscription token: sub (must equal the connection sub), channel, exp, iat (+ aud).
+ * Subscription token: sub (must equal the connection sub), channel, exp, iat (+ aud); it lives
+ * Config::$subTokenTtl (at most Config::SUB_TOKEN_TTL_MAX = 900 s), the connection token the full option.
  *
  * `info` = {u: user id, n: username, a: small avatar URL or null, d: [background, colour, letter] of XF's
  * dynamic default avatar when a is null and the board uses dynamic default avatars}.  Centrifugo attaches it, as signed by
@@ -31,7 +32,10 @@ final class Tokens
 	public static function connection(User $user, ?Config $config = null): ?array
 	{
 		$config = $config ?: Config::get();
-		if (!$config->enabled || !$user->user_id)
+		// banned / disabled / rejected members get no token (their 4500 disconnect stays final across page
+		// loads, since XF still renders the page container for the error page)
+		if (!$config->enabled || !$user->user_id || $user->is_banned
+			|| \in_array($user->user_state, ['disabled', 'rejected'], true))
 		{
 			return null;
 		}
@@ -171,7 +175,7 @@ final class Tokens
 
 		$channel = $config->threadChannel((int) $thread->thread_id);
 		$now = \XF::$time;
-		$exp = $now + $config->tokenTtl;
+		$exp = $now + $config->subTokenTtl;
 		$claims = [
 			'sub' => (string) $user->user_id,
 			'channel' => $channel,
@@ -245,7 +249,7 @@ final class Tokens
 
 		$channel = $config->dmChannel($conversationId);
 		$now = \XF::$time;
-		$exp = $now + $config->tokenTtl;
+		$exp = $now + $config->subTokenTtl;
 		$claims = [
 			'sub' => (string) $userId,
 			'channel' => $channel,

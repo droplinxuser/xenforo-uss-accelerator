@@ -99,14 +99,14 @@ off={{ phrase('uss_acc_messenger_mode_off') }}</edit_format_params>
     <relation group_id="ussAccelerator" display_order="330"/>
   </option>
   <option option_id="ussAccRealtimeApiUrl" edit_format="textbox" data_type="string" validation_class="USS\Accelerator\Realtime\Config" validation_method="verifyApiUrlOption" advanced="0">
-    <default_value>http://127.0.0.1:8000/api</default_value>
+    <default_value>http://127.0.0.1:8001/api</default_value>
     <relation group_id="ussAccelerator" display_order="320"/>
   </option>
   <option option_id="ussAccRealtimeChannelPrefix" edit_format="textbox" data_type="string" advanced="1">
     <default_value>xf</default_value>
     <relation group_id="ussAccelerator" display_order="346"/>
   </option>
-  <option option_id="ussAccRealtimeSecret" edit_format="textbox" data_type="string" advanced="0">
+  <option option_id="ussAccRealtimeSecret" edit_format="textbox" data_type="string" validation_class="USS\Accelerator\Realtime\Config" validation_method="verifySecretOption" advanced="0">
     <default_value></default_value>
     <relation group_id="ussAccelerator" display_order="340"/>
   </option>

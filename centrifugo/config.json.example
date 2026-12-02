@@ -4,7 +4,9 @@
   },
   "http_server": {
     "address": "127.0.0.1",
-    "port": 8000
+    "port": 8000,
+    "internal_address": "127.0.0.1",
+    "internal_port": "8001"
   },
   "client": {
     "token": {
@@ -37,6 +39,9 @@
         "force_push_join_leave": false
       }
     ]
+  },
+  "websocket": {
+    "message_size_limit": 16384
   },
   "http_api": {
     "key": "REPLACE_WITH_RANDOM_API_KEY_SAME_AS_ussAccelerator_realtime_apiKey"

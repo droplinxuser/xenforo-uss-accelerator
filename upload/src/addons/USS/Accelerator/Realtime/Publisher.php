@@ -19,8 +19,9 @@ use function count;
  * their own permissions and get nothing back), and an unsubscribe ends a subscription whose recipient row
  * still exists (live updates for that direct message stop in the member's open tabs until a reload).
  *
- * Unsubscribes are revocations: they are exempt from MAX_EVENTS, sent first in the batch, and still
- * attempted while the breaker is open (they are rare; everything else is dropped then).
+ * Unsubscribes and disconnects (queueDisconnect) are revocations: they are exempt from MAX_EVENTS, sent
+ * first in the batch, and still attempted while the breaker is open (they are rare; everything else is
+ * dropped then).
  *
  * Never throws into the request; failures are logged at most once per minute.
  */
@@ -38,7 +39,7 @@ final class Publisher
 	 * Coalesced channel events, keyed so that repeated changes to one item in one request publish once
 	 * (the last state wins, e.g. 'post_state:12' or 'react:post:12').
 	 *
-	 * @var array<string, array{channel: string, data?: array, unsubscribe?: int}>
+	 * @var array<string, array{channel: string, data?: array, unsubscribe?: int, disconnect?: array{user: int, code: int, reason: string}}>
 	 */
 	private static $events = [];
 
@@ -171,21 +172,77 @@ final class Publisher
 		}
 	}
 
+	/** Centrifugo v6 custom disconnect code: the client may reconnect (4000-4499). realtime.js DISCONNECT_RECHECK */
+	public const int DISCONNECT_RECHECK = 4000;
+
+	/** Centrifugo v6 custom disconnect code: the client must not reconnect (4500-4999). realtime.js DISCONNECT_REVOKED */
+	public const int DISCONNECT_REVOKED = 4500;
+
+	/**
+	 * Queue a server-side disconnect of every connection of $userId (Centrifugo server API `disconnect`,
+	 * sent with the revocations at the head of the batch after commit).
+	 *
+	 * $terminal (banned, account disabled or rejected, deleted): code 4500; the client stops in every tab
+	 * and does not reconnect before a page load.  Otherwise (user groups or permission combination
+	 * changed, or a state other than 'valid' that keeps the member logged in): code 4000; the client
+	 * reconnects at once and first fetches fresh connection and subscription tokens, which the token
+	 * endpoint issues under the member's new permissions.  A terminal disconnect queued for the same member
+	 * in the same request wins over a reconnecting one.
+	 */
+	public static function queueDisconnect(int $userId, bool $terminal): void
+	{
+		try
+		{
+			if ($userId <= 0 || !self::isPublishable(Config::get()))
+			{
+				return;
+			}
+
+			$key = 'disc:' . $userId;
+			if (!$terminal && (self::$events[$key]['disconnect']['code'] ?? 0) === self::DISCONNECT_REVOKED)
+			{
+				return;
+			}
+
+			self::put($key, [
+				'channel' => '',
+				'disconnect' => [
+					'user' => $userId,
+					'code' => $terminal ? self::DISCONNECT_REVOKED : self::DISCONNECT_RECHECK,
+					'reason' => $terminal ? 'access revoked' : 'permissions changed',
+				],
+			]);
+		}
+		catch (\Throwable $e)
+		{
+			self::logFailure($e);
+		}
+	}
+
 	private static function add(string $key, string $channel, array $data, int $unsubscribeUser = 0): void
 	{
+		self::put($key, $unsubscribeUser
+			? ['channel' => $channel, 'unsubscribe' => $unsubscribeUser]
+			: ['channel' => $channel, 'data' => $data]);
+	}
+
+	/**
+	 * @param array{channel: string, data?: array, unsubscribe?: int, disconnect?: array{user: int, code: int, reason: string}} $event
+	 */
+	private static function put(string $key, array $event): void
+	{
+		$revocation = !empty($event['unsubscribe']) || !empty($event['disconnect']);
 		if (isset(self::$events[$key]))
 		{
 			unset(self::$events[$key]);
 		}
-		else if (!$unsubscribeUser && count(self::$events) >= self::MAX_EVENTS)
+		else if (!$revocation && count(self::$events) >= self::MAX_EVENTS)
 		{
 			// a revocation is never dropped by the cap
 			return;
 		}
 
-		self::$events[$key] = $unsubscribeUser
-			? ['channel' => $channel, 'unsubscribe' => $unsubscribeUser]
-			: ['channel' => $channel, 'data' => $data];
+		self::$events[$key] = $event;
 
 		self::schedule();
 	}
@@ -240,13 +297,24 @@ final class Publisher
 				return;
 			}
 
-			// Unsubscribes first: they are the only revocation, so a failing later chunk must not
-			// take them with it.
+			// Revocations (unsubscribes, disconnects) first, so a failing later chunk must not take them
+			// with it.
 			$commands = [];
 			$publishes = [];
 			foreach ($events AS $event)
 			{
-				if (!empty($event['unsubscribe']))
+				if (!empty($event['disconnect']))
+				{
+					// https://centrifugal.dev/docs/server/server_api#disconnect
+					$commands[] = ['disconnect' => [
+						'user' => (string) $event['disconnect']['user'],
+						'disconnect' => [
+							'code' => $event['disconnect']['code'],
+							'reason' => $event['disconnect']['reason'],
+						],
+					]];
+				}
+				else if (!empty($event['unsubscribe']))
 				{
 					$commands[] = ['unsubscribe' => [
 						'user' => (string) $event['unsubscribe'],
