@@ -1,6 +1,6 @@
-# USS Accelerator — XenForo 2.3 add-on design (v1.0.0)
+# USS Accelerator — XenForo 2.3 add-on design (v1.1.0)
 
-Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.0.0` (`version_id` 1000070),
+Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.1.0` (`version_id` 1010070),
 requires XenForo 2.3.0 (`2030070`) and PHP 8.5+.  Built for the `setup.sh` stack: compiled nginx with
 the guest `fastcgi_cache` (server-configs-nginx `h5bp/php_xf.conf`), source PHP-FPM 8.5 (static pool,
 OPcache JIT, `validate_timestamps=1`), MariaDB, Valkey on `/run/valkey/valkey.sock` used by
@@ -9,9 +9,10 @@ SV RedisCache for the XF cache **and sessions** (maxmemory-policy `allkeys-lru`)
 Guests on cacheable URLs never reach PHP.  This add-on targets everything else: logged-in members,
 guest cache bypasses, cache misses, and the page container work behind them.
 
-This document describes what **is implemented** in 1.0.0 (sections A, B, C, request lifecycle) and
-keeps the design history (B2, B3) with a status on every item.  Nothing has been installed, linted
-with `php -l` or benchmarked yet (no PHP on the workstation); see "Verification" at the end.
+This document describes what **is implemented** in 1.1.0 (sections A, B, C, C2, request lifecycle)
+and keeps the design history (B2, B3) with a status on every item.  1.0.x and 1.1.0 were installed,
+linted with `php -l` and tested end to end on a XenForo 2.3.14 test forum; see "Verification" at
+the end.
 
 ## Layout
 
@@ -364,9 +365,9 @@ HTML.  AdSense auto ads do not refresh on SPA navigation (README).
 | `ussAccRealtimeApiUrl` | textbox / `http://127.0.0.1:8000/api` (320) | server API base; validated: http only on loopback, else https |
 | `ussAccRealtimeApiKey` | textbox / '' (330) | API key (prefer config.php) |
 | `ussAccRealtimeSecret` | textbox / '' (340) | HMAC secret for HS256 tokens (prefer config.php) |
-| `ussAccRealtimeTokenTtl` | spinbox 300–86400, advanced / 3600 (350) | connection / subscription token lifetime |
-| `ussAccRealtimeChannelPrefix` | textbox, advanced / `xf` (360) | Centrifugo namespace; must match `/^[-a-zA-Z0-9_.]{2,64}$/`, else `xf` |
-| `ussAccRealtimeThreads` | onoff / 1 (370) | live "new replies" notice on thread pages |
+| `ussAccRealtimeTokenTtl` | spinbox 300–86400, advanced / 3600 (344) | connection / subscription token lifetime |
+| `ussAccRealtimeChannelPrefix` | textbox, advanced / `xf` (346) | Centrifugo namespace; must match `/^[-a-zA-Z0-9_]{2,64}$/` (Centrifugo v6 namespace rule), else `xf` |
+| `ussAccRealtimeThreads` | onoff / 1 (348) | "new replies" notice on thread pages (without live threads, or on earlier pages) |
 
 `$config['ussAccelerator']['realtime'] = ['apiUrl', 'apiKey', 'secret', 'wsUrl', 'audience']` in
 `src/config.php` overrides the options (non-empty values).
@@ -379,7 +380,8 @@ HTML.  AdSense auto ads do not refresh on SPA navigation (README).
 * **Tokens** (`Tokens`, HS256 via `hash_hmac`): connection `{sub: "<user_id>", iat, exp, channels:
   [personal]}` (+ `aud` when configured); subscription `{sub, channel, iat, exp}` (+ `aud`), only when
   the visitor can view the thread.  Connection token rendered into `XF.config.ussAccRt`; thread token
-  into the `thread_view` marker (latest page of a date-ordered thread only).  Refresh:
+  into the `thread_view` marker (latest page of a date-ordered thread only; with live threads (C2) on
+  every page, `data-uss-rt-latest` tells the client whether new replies are inserted or announced).  Refresh:
   `POST uss-acc/realtime-token/` (members, CSRF-checked); rate-limit it in nginx (README).
 * **Publishing** (`Publisher`, one `POST <api>/batch` per request after the flush via
   `Defer::push(…, 'ussAccRealtimeFlush')`): timeout 500 ms / connect 200 ms (250 / 100 when it must run
@@ -395,7 +397,8 @@ HTML.  AdSense auto ads do not refresh on SPA navigation (README).
 * **Client** (`realtime.js`): minimal Centrifugo JSON-protocol client, one socket per browser (leader
   via `navigator.locks`, followers relay through `XF.CrossTab`; fallback every tab connects); listeners
   registered once.  Counts → `XF.updateVisitorCounts(payload, true)`.  Post events → XF's own
-  "messages have been posted" indicator, never an automatic fetch; own posts and posts already on the
+  "messages have been posted" indicator when live threads (C2) are off or the page is not the last
+  one, never an automatic fetch there; own posts and posts already on the
   page or not newer than `last_date` ignored; `(N) ` title prefix while unfocused.  One thread
   subscription per page, dropped on `uss-acc:cleanup`, re-scanned on `uss-acc:navigated`.  Identity:
   `XF.config.userId` = `cfg.uid` = JWT `sub` at start, and every refreshed token's `sub` must match,
@@ -403,6 +406,251 @@ HTML.  AdSense auto ads do not refresh on SPA navigation (README).
   refreshes stop, lock kept; a visible tab wakes it with a token fetch.  bfcache: `pagehide`
   persisted closes the socket and gives up the lock; `pageshow` rejoins; away > 60 s → token fetch and
   `XF.KeepAlive.refresh()` (shared 5 s stamp `XF.UssAcc.keepAliveRefreshAt`).
+
+## C2. Live threads, live direct messages, live notifications (1.1.0)
+
+Feature parity target: the [MMO] Live Threads / Live Conversations add-ons (Centrifugo-based):
+- new posts and messages appear without a reload;
+- edits, reactions and deletes update in place;
+- "X is typing…" indicators;
+- live alerts.
+
+Our constraints:
+- server CPU stays flat;
+- no content leaves PHP without the viewer's own permission check;
+- members only (guests stay on the nginx cache).
+
+**Event model.** Events are signals, not content. PHP publishes small events after commit through
+`Realtime\Publisher` (one batched call after the flush). Every event carries `user_id` of the actor so
+clients can skip their own.
+
+| Event (channel) | Payload | Published from |
+|---|---|---|
+| `post` (thread) | thread_id, post_id, post_date, user_id | Post postInsertedVisible / postMadeVisible (exists) |
+| `post_edit` (thread) | thread_id, post_id, user_id, last_edit_date | Post _postSave when message / attachments changed and visible |
+| `post_state` (thread) | thread_id, post_id, state (visible/deleted/moderated) | Post _postSave on message_state change, _postDelete |
+| `react` (thread / dm) | content type, id, reaction_score | ReactionContent save/delete for post and conversation_message |
+| `dm` (dm_<conversation_id>) | conversation_id, message_id, message_date, user_id | ConversationMessage insert |
+| `dm_edit` (dm) | conversation_id, message_id | ConversationMessage edit |
+| `dm_read` (dm) | conversation_id, user_id, last_read_date | ConversationUser read-state change (optional "seen") |
+| `counts` (personal) | existing, plus `alert_id` of the newest unviewed alert | UserAlertRepository (exists) |
+
+Channels:
+- **Thread:** `<prefix>:thread_<id>` (exists), subscription token issued only when the visitor can view the thread.
+- **Direct messages:** `<prefix>:dm_<conversation_id>`, subscription token issued on the conversation view only to a current recipient.
+- **Personal:** `<prefix>:user_<id>` (exists, server-side subscription).
+
+**Rendering stays per viewer.** On a `post`, `post_edit` or `react` event the client fetches HTML from
+XenForo with its own session:
+- **New posts:** the existing `threads/{id}/new-posts?after=<last_date>` endpoint.
+- **One post** (edit, reaction, state change): a new route `uss-acc/live/post` (POST, CSRF, `post_id`)
+  returns `message_macros` output for that post after `canView()`. The render cache makes repeat renders
+  cheap, and a CSRF-checked POST keeps it out of every cache.
+- **Direct messages:** the core conversation endpoint for new messages, if one exists (verify), otherwise
+  `uss-acc/live/dm-message`, checked with the same recipient test as the core conversation view.
+
+Thundering-herd control:
+- **Who fetches:** only tabs whose thread page is the last page, or a conversation view at the bottom,
+  fetch new posts.
+- **When:** events are coalesced for 50 ms (one write publishes its events in one batch). Jitter only
+  spreads a crowd: none for up to 25 viewers in Centrifugo presence, then 20 ms per further viewer, at
+  most 1500 ms (300 ms when presence is off and the audience is unknown). Measured on the test forum:
+  a reply, reaction or edit shows on another member's page about 0.14 s after the server responds
+  (1.2–2.5 s with the earlier 1 s window plus 0–1.5 s jitter).
+- **Batching:** edits, reactions and state changes queued in one window are re-rendered in one request
+  (`post_ids`, up to 20 posts of one thread), so a burst costs one fetch per viewer.
+- **Pacing:** past half the per-minute budget a tab spaces its fetches evenly (60 s / budget) instead
+  of running into the cap and waiting for the minute window.
+- **Earlier pages:** a page that is no longer the thread's last one keeps its posts and shows XF's own
+  "messages have been posted" notice, linked to the new posts.
+- **URL:** once live posts or messages extend a page, the address follows the message being read
+  (XF's permalink from the message's attribution link, `history.replaceState` with the SPA's state), so
+  a reload or a shared link opens the right page.
+- **Hidden tabs:** they fetch once, on becoming visible.
+- **Server cap:** at most N live fetches per user per minute, using the existing flood-check style.
+
+**Typing indicators cost no PHP.** The connection token gets an `info` claim
+`{"u": user_id, "n": username, "a": small avatar URL or null}` (signed by PHP; plus `d` = XF's
+dynamic default avatar `[background, colour, letter]` when there is no avatar, and `h: 1` when the
+member hides their online status, which keeps them out of presence lists).  Centrifugo attaches it to
+client publications (`Publication.info.conn_info`) and presence entries (`ClientInfo.conn_info`).
+- **Sending:** while a member types in a thread's or conversation's quick reply, the client publishes
+  `{t:'typing'}` to that channel at most once every 4 s. This needs `allow_publish_for_subscriber` in the
+  `xf` namespace.
+- **Display:** receivers read the publisher's name from Centrifugo's trusted `pub.info`, never from the
+  data, and show "Name is typing…". It expires 6 s after the last event and ignores the user's own events.
+- **Rate limit:** the client throttle only.  Centrifugo OSS has no per-client publish rate limit
+  (operation rate limits are a Centrifugo PRO feature); `websocket.message_size_limit` (64 KB default)
+  caps one frame.
+- **Data checks:** the namespace sets `publication_data_format: "json_object"`, so Centrifugo rejects
+  any publication that is not a JSON object (error 107), from browsers and the server API alike.
+  Clients honour only `{t:'typing'}` from publications that carry client info (browser publishes) and
+  every other event type only from publications without it (the server API), so a subscriber cannot
+  forge posts, counts or state changes.
+- **Removal:** when a member stops being a recipient (their `xf_conversation_user` row is deleted:
+  leaving, or the conversation deleted) the same batch sends a server API `unsubscribe {user, channel}`
+  for `<prefix>:dm_<id>`; the client treats it as final (code 2000) and its next token request gets no
+  token for the channel.  Limitation: a modified client could resubscribe with its old subscription
+  token until that token expires (`ussAccRealtimeTokenTtl`).  It would see signals only (ids, dates,
+  typing names): message HTML is always re-checked by PHP.
+
+**Live notifications:**
+- **Counts:** on a `counts` event with a new `alert_id`, the leader tab updates the badges (exists).
+- **Toast:** the leader tab fetches the newest unviewed alerts through `POST uss-acc/live/alert` (core
+  `account_alerts_popup` template; unlike XF's `account/alerts-popup` it marks nothing viewed or read, so
+  the alerts badge keeps its count), once per burst and at most once every 10 s, and shows an XF
+  flash-style toast with the newest alert (`ussAccLiveToast`, default on).
+- **Optional extras:**
+  - a sound (`ussAccLiveSound`, default off);
+  - a desktop Notification when the tab is hidden and the user has granted permission
+    (`ussAccLiveDesktop`, default off; asked only after a user gesture).
+
+**Additions from the Genesis Studio survey** (gnz.is: Real-Time Threads, XenForo Messenger, Real-Time Alerts):
+- **Thread "Activity" block.** A small block at the top of the thread's quick-reply area (and in the
+  sidebar position if the style has one) that lists:
+  - who is typing, from the typing events above;
+  - who is viewing now, from Centrifugo presence on the thread channel (`presence` enabled in the `xf`
+    namespace and `allow_presence_for_subscriber`). Names come from the trusted connection `info`; the
+    block shows up to 10 avatars or names plus "+N".
+
+  No PHP per update. Option `ussAccLivePresence` (default on).
+- **Smart post management.** On a `post_state` event the post fades out (deleted or moderated for
+  viewers who cannot see it) or is re-fetched (made visible, or the viewer can see soft-deleted posts).
+  The single-post route decides by the viewer's permissions: it returns HTML or `{gone:true}`.
+- **Messenger-like DMs on the core conversation system.** No new tables and no data import.
+  - **Live list:** the conversation list (`conversations/`) updates live. On a `dm` event for a
+    conversation in the list, that row is re-fetched with the viewer's session, moved to the top and
+    marked unread. A new conversation the user was added to, or a new last message in one of theirs
+    (personal-channel event `dm_new`, published when the member's `xf_conversation_user` row is inserted
+    or gets a new `last_message_id`), inserts or moves the row.
+  - **Read receipts:** "Seen" under the last own message, from `dm_read` events: recipients'
+    `last_read_date` is at least the message date. Option `ussAccLiveDmSeen` (default on).
+  - Message deletion and conversation search are out of scope (XF has no per-message delete; would need
+    data changes).
+- **Messenger: a two-pane, Telegram-like layout** (option `ussAccMessenger`, default on when realtime is
+on). It sits on XF's own conversations with no data changes.
+
+- **Route.** `messenger/` (public route, members only; guests and members without
+  `conversation.start`/view permission get XF's normal no-permission reply). `messenger/<conversation_id>`
+  deep-links. The core `conversations/` pages keep working, and a "Messenger" link is added to the
+  conversations menu and the visitor menu.
+- **Left pane, conversation list:**
+  - each row shows avatar(s), title or participant names, a last-message snippet, time and an unread
+    badge;
+  - newest first, with infinite scroll (keyset paging on `last_message_date`);
+  - a search box filters loaded rows instantly and queries the server (title and participant username,
+    using the core `XF:ConversationUser` finder; no new index);
+  - live reordering and unread updates from `dm`/`dm_new` events.
+- **Right pane, chat:**
+  - message bubbles: own messages right-aligned with an accent colour, others left with avatar and
+    name, consecutive messages from one sender grouped, date separators ("Today", "Yesterday", dates),
+    times inside bubbles;
+  - attachments and BB code rendered by XF's own renderer (context `conversation_message`);
+  - reactions shown under bubbles with XF's reaction bar;
+  - history loads upward on scroll (older pages through a messages endpoint with `before=message_id`),
+    keeping the scroll position;
+  - "new messages" jump button when scrolled up;
+  - ticks: ✓ sent, ✓✓ seen (from `dm_read`);
+  - typing indicator in the header ("Name is typing…");
+  - header shows the conversation title, participants, and an "online" dot from Centrifugo presence on
+    the personal channels it can see (or last activity).
+- **Composer:**
+  - pinned at the bottom: XF's editor in its quick-reply form posting to the core
+    `conversations/<id>/add-reply` (core permission checks, flood check, attachments and drafts all
+    apply);
+  - Enter to send, Shift+Enter for a newline (configurable), with an optimistic pending bubble replaced
+    by the server-rendered one;
+  - starting a new conversation uses the core `conversations/add` overlay.
+- **Mobile (< 900 px):** one pane at a time. The list slides to the chat with a back button, and it uses
+  the SPA history so the back gesture returns to the list.
+- **Rendering stays server-side and per viewer:**
+  - list rows and bubbles come from new templates (`uss_acc_messenger`, `uss_acc_messenger_row`,
+    `uss_acc_messenger_message`) served by `USS\Accelerator\Pub\Controller\MessengerController`;
+  - every action checks the core `ConversationMaster::canView()` / recipient state, and `canReply()` to
+    post;
+  - the render cache gains the `conversation_message` context with the same safety rules as `post`
+    (recipients-only content, never shared across conversations).
+- **Styling:**
+  - LESS template `uss_acc_messenger.less` built on XF style properties (`@xf-contentBg`,
+    `@xf-paletteAccent2`, borders, radii), so it follows the active style and dark variations;
+  - bubble colours come from style properties, so admins can retheme without editing CSS.
+- **Performance:**
+  - opening a chat costs one PHP request for the latest 30 messages; everything after that is
+    incremental (new message: 1 small fetch per recipient, typing and presence: 0);
+  - the list is not cached server-side (a per-user cache was planned and dropped: rows change on every
+    message and the list query is index-backed); live row refreshes are coalesced client-side and ask
+    for at most 20 rows (`ids[]`) per request;
+  - query plans (EXPLAIN on MariaDB, XF 2.3.14): list and keyset pages use
+    `xf_conversation_user (owner_user_id, last_message_date)` with no filesort; chat pages use
+    `xf_conversation_message (conversation_id, message_date)`; search scans only the member's own
+    `xf_conversation_user` rows (LIKE on the joined master's title, starter and recipients cache).
+- **SPA teardown.** Leaving a page through the SPA, or switching chats in the Messenger, destroys the
+  XF editors (Froala) of the removed content: Froala binds about twenty window / document listeners
+  per instance and removes them only in `destroy()`.  XF's own editor wrapper and a few core handlers
+  (h-scroller, lightbox, selection watcher) still add a handful of anonymous listeners per page that
+  cannot be removed from outside; `ussAccSpaReloadAfter` bounds that growth.
+
+**Style auto-adaptation (hard requirement, applies to the SPA, the live UI, the Activity block, the
+toasts and the Messenger).** Every feature must look native and keep working on any custom style a
+live board uses (third-party themes rewrite PAGE_CONTAINER, change palettes and add dark variations),
+with no per-theme configuration:
+
+1. **No hard-coded design values.** Colours, fonts, sizes, radii, borders, shadows and spacing come
+   only from XF style properties in the LESS templates (`@xf-*` / `xf-intrinsic`/`property()` mixins,
+   verified against XF 2.3's LESS API), and from the CSS custom properties XF 2.3 emits, if it does
+   (verify). No literal colours.
+2. **Reuse XF building blocks** so themes restyle us automatically:
+   - `block`, `block-container`, `block-row`, `button`, `avatar`, `menu`, `tooltip`, `notices`,
+     `structItem`, `message`, `bbWrapper`;
+   - the bubble look is a thin layer on `message`/`bbWrapper`.
+3. **Dark mode and variations.** Every colour is derived from style properties, so style variations
+   (light/dark, `data-color-scheme`) switch automatically. Verify on a style with a dark variation.
+4. **RTL.** Use logical properties (`margin-inline-start` etc.) or XF's `@ltr`/`@rtl` helpers;
+   own-message alignment flips in RTL.
+5. **SPA on themed PAGE_CONTAINERs** (replaces the "copied master excerpt only" approach):
+   - When the active style's PAGE_CONTAINER is unmodified from master, keep the cheap frame (the copied
+     `.p-body-inner` excerpt).
+   - When the active style customises PAGE_CONTAINER (it has its own version, or our frame markers'
+     template modifications did not apply to it), switch to **theme mode**. The SPA request renders the
+     style's own full page, and the client swaps the style's own `.p-body-inner` (or a configurable
+     region selector). The CPU saving is lost for that style, but correctness and the client-side speed
+     benefits stay.
+   - Decide per style, cached per style id: the template's modification state and the style's
+     `last_modified` key.
+   - Option `ussAccSpaRegion` (default `.p-body-inner`) for themes that rename the body region.
+   - Client side: if the region selector, or a required element is missing, in either the current DOM or
+     the response, fall back to a full page load. Never a broken page.
+6. **Placement adapts.** Toasts anchor to the viewport and avoid fixed headers and footers by measuring
+   them (`.p-navSticky`, cookie notice), and never cover a composer's submit buttons (quick reply,
+   Messenger composer, focused form; re-measured while shown). No toast for an alert about a post the
+   page is inserting live. The Activity block is inserted after the theme's quick-reply
+   block wherever it is (located by the `.js-quickReply` hook, not by layout position).
+7. **Verification (E2E):** run the SPA, live and Messenger tests on:
+   - (a) the default style;
+   - (b) a child style with a heavily customised PAGE_CONTAINER (renamed and wrapped regions, moved
+     sidebar);
+   - (c) a style with a dark variation and different palette, fonts and radii;
+   - (d) an RTL language.
+
+   Take screenshots of each, and make sure no element shows a hard-coded colour (computed styles must
+   track the style properties).
+
+**Alert toast style.** Options for the toast position (`ussAccLiveToastPosition`: top-right,
+  bottom-right, bottom-left), the display duration, and whether it shows the alert's avatar. It uses XF's
+  own `.notices`/flash styling so themes inherit it; CSS lives in a `uss_acc_live.less` template the
+  admin can edit.
+
+Options:
+- `ussAccLiveThreads` (default on);
+- `ussAccLiveDm` (default on);
+- `ussAccLiveTyping` (default on);
+- `ussAccLiveToast` (default on);
+- `ussAccLiveSound` (default off);
+- `ussAccLiveDesktop` (default off);
+- `ussAccLiveFetchPerMinute` (default 60).
+
+Everything is under `ussAccRealtime`.
+
 
 ## B2. Refinements from a field survey (2026-12-02) — history with status
 Survey of a commercial XenForo 2.3 SPA add-on on a large live board (its ~250 KB client read in a
@@ -480,6 +728,17 @@ Navigation API rewrite for 1.0.
   a diff and fails).  Without `XF_TEMPLATES_XML` the upstream check is skipped with a warning.
 
 ## Verification
+
+1.1.0 (2026-12-02, XenForo 2.3.14 test forum, Centrifugo v6.10): the E2E suites for SPA, live threads,
+live direct messages, toasts and the Messenger on the default style, a heavily customised
+PAGE_CONTAINER child style (theme mode), a dark variation and an RTL language; the final review
+additionally checked: identical query counts on forum, thread, direct message and member pages with
+realtime + live on and off (Server-Timing `db`), forged subscriber publications ignored and non-object
+ones rejected (107), dm tokens and live HTML only for recipients / viewers, CSRF on the live routes,
+guests refused on `messenger/` with no realtime config in guest HTML, server unsubscribe on leaving a
+direct message, Messenger EXPLAIN plans (C2 "Performance"), and SPA listener growth (editor teardown).
+
+1.0.x history:
 
 Done on the workstation: `xmllint --noout` on every `_data/*.xml`; JSON rule files through
 `python3 -m json.tool`; JS parsed with JavaScriptCore (`new Function`); XML cross-check (both phrases

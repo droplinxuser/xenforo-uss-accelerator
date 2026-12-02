@@ -3,17 +3,20 @@
 namespace USS\Accelerator\Listener;
 
 use USS\Accelerator\Realtime\Config;
+use USS\Accelerator\Realtime\Publisher;
 use USS\Accelerator\Realtime\Tokens;
 use XF\Container;
 use XF\Entity\Thread;
+use XF\Entity\UserAlert;
+use XF\Mvc\Entity\Entity;
 use XF\Template\Templater;
 
 /**
  * Feature C listeners.
  *
  * templater_setup (App.php:2237, args (\XF\Container $container, \XF\Template\Templater &$templater))
- * registers two template functions.  Templater::func() calls them as fn($templater, &$escape, ...$args)
- * (Templater.php:1213-1243).  Both are only reached from template code that is already wrapped in
+ * registers three template functions.  Templater::func() calls them as fn($templater, &$escape, ...$args)
+ * (Templater.php:1213-1243).  All are only reached from template code that is already wrapped in
  * <xf:if is="$xf.visitor.user_id ..."> so guest output never contains a token.
  */
 class Realtime
@@ -22,6 +25,36 @@ class Realtime
 	{
 		$templater->addFunction('uss_acc_rt_config', [self::class, 'fnConfig']);
 		$templater->addFunction('uss_acc_rt_thread_token', [self::class, 'fnThreadToken']);
+		$templater->addFunction('uss_acc_rt_dm_token', [self::class, 'fnDmToken']);
+	}
+
+	/**
+	 * entity_post_save, hint XF\Entity\UserAlert (code_events.xml: fn(\XF\Mvc\Entity\Entity $entity)).
+	 * A new unviewed alert: remember its id for the `counts` publish (`alert_id`), so the leader tab knows
+	 * a toast is due.  UserAlertRepository::insertAlert() already queues the counts; insertAlert()
+	 * returns true only, so the id is taken here.
+	 */
+	public static function alertPostSave(Entity $entity)
+	{
+		try
+		{
+			if (!($entity instanceof UserAlert) || !$entity->isInsert() || $entity->view_date)
+			{
+				return;
+			}
+
+			$config = Config::get();
+			if (!$config->canPublish())
+			{
+				return;
+			}
+
+			Publisher::queueCounts((int) $entity->alerted_user_id, (int) $entity->alert_id);
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+		}
 	}
 
 	/**
@@ -59,6 +92,17 @@ class Realtime
 				'now' => \XF::$time,
 				'tokenUrl' => $templater->getRouter()->buildLink('uss-acc/realtime-token'),
 				'ts' => $language ? (string) $language['thousands_separator'] : ',',
+				// C2 (1.1.0): what the live client may do; all from options, no query
+				'live' => [
+					'threads' => $config->liveThreads,
+					'dm' => $config->liveDm,
+					'seen' => $config->dmSeen,
+					'typing' => $config->typing,
+					'presence' => $config->presence,
+					'perMin' => $config->fetchPerMinute,
+					'postUrl' => $templater->getRouter()->buildLink('uss-acc/live/post'),
+					'dmUrl' => $templater->getRouter()->buildLink('uss-acc/live/dm-message'),
+				],
 			];
 
 			// JSON_HEX_* keep '</script>' and quotes harmless inside the inline <script>.
@@ -91,6 +135,37 @@ class Realtime
 			}
 
 			$sub = Tokens::thread($thread);
+			if (!$sub)
+			{
+				return [];
+			}
+
+			return [
+				'channel' => $sub['channel'],
+				'token' => $sub['token'],
+				'exp' => $sub['exp'],
+			];
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+
+			return [];
+		}
+	}
+
+	/**
+	 * <xf:set var="$x" value="{{ uss_acc_rt_dm_token($userConv) }}" /> in conversation_view (or with a
+	 * ConversationMaster).  Returns ['channel', 'token', 'exp'] or [] (not a current recipient / feature
+	 * off / guest).  See Tokens::dm().
+	 */
+	public static function fnDmToken($templater, &$escape, $conversation = null)
+	{
+		$escape = false;
+
+		try
+		{
+			$sub = Tokens::dm($conversation);
 			if (!$sub)
 			{
 				return [];

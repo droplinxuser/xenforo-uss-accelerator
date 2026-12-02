@@ -13,9 +13,9 @@ $0]]></replace>
     <find><![CDATA[<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">]]></find>
     <replace><![CDATA[$0
 	<xf:if is="$xf.options.ussAccEnabled AND $xf.options.ussAccViewTransitions == 'all'">
-		<style>@media (prefers-reduced-motion: no-preference) { @view-transition { navigation: auto; } .p-header { view-transition-name: ussacc-header; } .p-nav { view-transition-name: ussacc-nav; } }</style>
+		<style>@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}.p-header{view-transition-name:ussacc-header}.p-nav{view-transition-name:ussacc-nav}}</style>
 	<xf:elseif is="$xf.options.ussAccEnabled AND $xf.options.ussAccViewTransitions == 'spa'" />
-		<style>@media (prefers-reduced-motion: no-preference) { .p-header { view-transition-name: ussacc-header; } .p-nav { view-transition-name: ussacc-nav; } }</style>
+		<style>@media (prefers-reduced-motion:no-preference){.p-header{view-transition-name:ussacc-header}.p-nav{view-transition-name:ussacc-nav}}</style>
 	</xf:if>]]></replace>
   </modification>
   <modification type="public" template="PAGE_CONTAINER" modification_key="uss_acc_spa_frame_end" description="USS Accelerator: mark the end of the SPA frame region" execution_order="10" enabled="1" action="str_replace">
@@ -36,6 +36,7 @@ $0]]></replace>
 					spaExclude: '{{ $xf.options.ussAccSpaExclude|escape("js") }}',
 					reloadAfter: {{ $xf.options.ussAccSpaReloadAfter ?: 0 }},
 					spaStyleIds: '{{ $xf.options.ussAccSpaStyleIds|escape("js") }}',
+					spaRegion: '{{ $xf.options.ussAccSpaRegion|escape("js") }}',
 					pageChangeJs: '{{ $xf.options.ussAccSpaPageChangeJs|escape("js") }}',
 					styleId: {{ $xf.style.getId() ?: 0 }},
 					languageId: {{ $xf.language.getId() ?: 0 }},
@@ -58,22 +59,92 @@ $0]]></replace>
 				ussAccRt: {{ uss_acc_rt_config()|raw ?: 'null' }},<xf:include template="uss_acc_realtime_js" />
 				</xf:if>]]></replace>
   </modification>
-  <modification type="public" template="thread_view" modification_key="uss_acc_rt_thread_marker" description="USS Accelerator realtime: thread channel marker (subscription token) for the live new-replies indicator" execution_order="20" enabled="1" action="str_replace">
+  <modification type="public" template="helper_js_global" modification_key="uss_acc_live_js_config" description="USS Accelerator live notifications: members-only XF.config.ussAccLiveUi (alert toast, sound, desktop options; options only, no query)" execution_order="21" enabled="1" action="str_replace">
+    <find><![CDATA[// <!--[XF:js_global:xf_extend_start]-->]]></find>
+    <replace><![CDATA[$0
+				<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
+				ussAccLiveUi: {
+					toast: {{ $xf.options.ussAccLiveToast ? 'true' : 'false' }},
+					toastPos: '{{ $xf.options.ussAccLiveToastPosition|escape("js") }}',
+					toastMs: {{ $xf.options.ussAccLiveToastDuration ? $xf.options.ussAccLiveToastDuration * 1000 : 8000 }},
+					toastAvatar: {{ $xf.options.ussAccLiveToastAvatar ? 'true' : 'false' }},
+					sound: {{ $xf.options.ussAccLiveSound ? 'true' : 'false' }},
+					desktop: {{ $xf.options.ussAccLiveDesktop ? 'true' : 'false' }},
+					alertsUrl: '{{ link("uss-acc/live/alert")|escape("js") }}',
+					memberUrl: '{{ link("members", {"user_id": 2147483647})|escape("js") }}'
+				},
+				</xf:if>]]></replace>
+  </modification>
+  <modification type="public" template="helper_js_global" modification_key="uss_acc_live_js_phrases" description="USS Accelerator live threads / direct messages / notifications: members-only phrases for realtime.js" execution_order="20" enabled="1" action="str_replace">
+    <find><![CDATA[// <!--[XF:js_global:xf_phrase_start]-->]]></find>
+    <replace><![CDATA[$0
+				<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
+				uss_acc_live_viewing_now: "{{ phrase('uss_acc_live_viewing_now')|escape('js') }}",
+				uss_acc_live_x_more: "{{ phrase('uss_acc_live_x_more')|escape('js') }}",
+				uss_acc_live_x_is_typing: "{{ phrase('uss_acc_live_x_is_typing')|escape('js') }}",
+				uss_acc_live_x_are_typing: "{{ phrase('uss_acc_live_x_are_typing')|escape('js') }}",
+				uss_acc_live_several_typing: "{{ phrase('uss_acc_live_several_typing')|escape('js') }}",
+				uss_acc_live_seen: "{{ phrase('uss_acc_live_seen')|escape('js') }}",
+				uss_acc_live_new_alert: "{{ phrase('uss_acc_live_new_alert')|escape('js') }}",
+				uss_acc_live_enable_desktop: "{{ phrase('uss_acc_live_enable_desktop')|escape('js') }}",
+				uss_acc_live_close: "{{ phrase('close')|escape('js') }}",
+				</xf:if>]]></replace>
+  </modification>
+  <modification type="public" template="thread_view" modification_key="uss_acc_rt_thread_marker" description="USS Accelerator realtime: thread channel marker (subscription token) for the live new-replies indicator and live threads" execution_order="20" enabled="1" action="str_replace">
     <find><![CDATA[<xf:widgetpos id="thread_view_below_messages" context-thread="{$thread}" />]]></find>
     <replace><![CDATA[$0
-<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime AND $xf.options.ussAccRealtimeThreads AND $isSimpleDateDisplay AND $lastPost AND $lastPost.post_date >= $thread.last_post_date">
-	<xf:set var="$ussAccRtThread" value="{{ uss_acc_rt_thread_token($thread) }}" />
-	<xf:if is="$ussAccRtThread">
-		<div class="ussAcc-rtThread" hidden
-			data-uss-rt-thread="{$thread.thread_id}"
-			data-uss-rt-channel="{$ussAccRtThread.channel}"
-			data-uss-rt-token="{$ussAccRtThread.token}"
-			data-uss-rt-exp="{$ussAccRtThread.exp}"
-			data-uss-rt-last="{$lastPost.post_date}"
-			data-uss-rt-href="{{ link('threads/new-posts', $thread) }}"
-			data-uss-rt-text="{{ phrase('messages_have_been_posted_since_you_loaded_this_page')|for_attr }}"
-			data-uss-rt-view="{{ phrase('view_them')|for_attr }}"></div>
+<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
+	<xf:set var="$ussAccRtLatest" value="{{ ($isSimpleDateDisplay AND $lastPost AND $lastPost.post_date >= $thread.last_post_date) ? 1 : 0 }}" />
+	<xf:if is="$xf.options.ussAccLiveThreads OR ($xf.options.ussAccRealtimeThreads AND $ussAccRtLatest)">
+		<xf:set var="$ussAccRtThread" value="{{ uss_acc_rt_thread_token($thread) }}" />
+		<xf:if is="$ussAccRtThread">
+			<div class="ussAcc-rtThread" hidden
+				data-uss-rt-thread="{$thread.thread_id}"
+				data-uss-rt-channel="{$ussAccRtThread.channel}"
+				data-uss-rt-token="{$ussAccRtThread.token}"
+				data-uss-rt-exp="{$ussAccRtThread.exp}"
+				data-uss-rt-last="{{ $lastPost ? $lastPost.post_date : 0 }}"
+				data-uss-rt-latest="{$ussAccRtLatest}"
+				data-uss-rt-live="{{ $xf.options.ussAccLiveThreads ? 1 : 0 }}"
+				data-uss-rt-href="{{ link('threads/new-posts', $thread) }}"
+				data-uss-rt-post-url="{{ link('uss-acc/live/post') }}"
+				data-uss-rt-text="{{ phrase('messages_have_been_posted_since_you_loaded_this_page')|for_attr }}"
+				data-uss-rt-view="{{ phrase('view_them')|for_attr }}"></div>
+		</xf:if>
 	</xf:if>
 </xf:if>]]></replace>
+  </modification>
+  <modification type="public" template="conversation_view" modification_key="uss_acc_rt_dm_marker" description="USS Accelerator live direct messages: dm channel marker (subscription token, current recipients only)" execution_order="20" enabled="1" action="str_replace">
+    <find><![CDATA[<xf:widgetpos id="conversation_view_sidebar" context-conversation="{$conversation}" position="sidebar" />]]></find>
+    <replace><![CDATA[<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime AND $xf.options.ussAccLiveDm">
+	<xf:set var="$ussAccRtDm" value="{{ uss_acc_rt_dm_token($userConv) }}" />
+	<xf:if is="$ussAccRtDm">
+		<div class="ussAcc-rtDm" hidden
+			data-uss-rt-dm="{$conversation.conversation_id}"
+			data-uss-rt-channel="{$ussAccRtDm.channel}"
+			data-uss-rt-token="{$ussAccRtDm.token}"
+			data-uss-rt-exp="{$ussAccRtDm.exp}"
+			data-uss-rt-last="{{ $lastMessage ? $lastMessage.message_date : 0 }}"
+			data-uss-rt-last-id="{{ $lastMessage ? $lastMessage.message_id : 0 }}"
+			data-uss-rt-latest="{{ ($lastMessage AND $lastMessage.message_date >= $conversation.last_message_date) ? 1 : 0 }}"
+			data-uss-rt-seen="{{ $xf.options.ussAccLiveDmSeen ? 1 : 0 }}"
+			data-uss-rt-msg-url="{{ link('uss-acc/live/dm-message') }}"></div>
+	</xf:if>
+</xf:if>
+$0]]></replace>
+  </modification>
+  <modification type="public" template="PAGE_CONTAINER" modification_key="uss_acc_messenger_conv_menu" description="USS Accelerator Messenger: link in the direct messages menu footer" execution_order="40" enabled="1" action="str_replace">
+    <find><![CDATA[<li><a href="{{ link('direct-messages') }}">{{ phrase('show_all') }}</a></li>]]></find>
+    <replace><![CDATA[$0
+													<xf:if is="$xf.options.ussAccEnabled AND ($xf.options.ussAccMessenger == 'always' OR ($xf.options.ussAccMessenger == 'realtime' AND $xf.options.ussAccRealtime))">
+														<li><a href="{{ link('messenger') }}">{{ phrase('uss_acc_messenger') }}</a></li>
+													</xf:if>]]></replace>
+  </modification>
+  <modification type="public" template="account_visitor_menu" modification_key="uss_acc_messenger_visitor_menu" description="USS Accelerator Messenger: link in the account (visitor) menu" execution_order="40" enabled="1" action="str_replace">
+    <find><![CDATA[<!--[XF:content_links:bottom]-->]]></find>
+    <replace><![CDATA[<xf:if is="$xf.options.ussAccEnabled AND ($xf.options.ussAccMessenger == 'always' OR ($xf.options.ussAccMessenger == 'realtime' AND $xf.options.ussAccRealtime)) AND ($xf.visitor.canStartConversation() OR $xf.visitor.canReceiveConversation())">
+			<li><a href="{{ link('messenger') }}" class="menu-linkRow">{{ phrase('uss_acc_messenger') }}</a></li>
+		</xf:if>
+		$0]]></replace>
   </modification>
 </template_modifications>

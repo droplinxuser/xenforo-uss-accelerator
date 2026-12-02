@@ -9,7 +9,7 @@
 # archive" page expect:
 #
 #   upload/src/addons/USS/Accelerator/...   (PHP, _data, addon.json, hashes.json)
-#   upload/js/uss/accelerator/...           (spa.js, realtime.js)
+#   upload/js/uss/accelerator/...           (spa, realtime, messenger: .js + .min.js)
 #
 # hashes.json is generated exactly like XF\Service\AddOn\HashGeneratorService
 # (XenForo 2.3.14): every file under upload/ except dot files and hashes.json,
@@ -45,6 +45,9 @@ VERSION=$(sed -n 's/^[[:space:]]*"version_string"[[:space:]]*:[[:space:]]*"\([^"
   "$UPLOAD/$ADDON_REL/addon.json" | head -n 1)
 [[ $VERSION =~ ^[0-9A-Za-z.\ -]+$ ]] || die "cannot read version_string from addon.json"
 VERSION=${VERSION// /-}
+VERSION_ID=$(sed -n 's/^[[:space:]]*"version_id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+  "$UPLOAD/$ADDON_REL/addon.json" | head -n 1)
+[[ $VERSION_ID =~ ^[0-9]+$ ]] || die "cannot read version_id from addon.json"
 OUT=$DIST/xenforo_addon_USS-Accelerator-$VERSION.zip
 
 if command -v sha256sum >/dev/null 2>&1; then
@@ -55,6 +58,20 @@ else
   die "need sha256sum or shasum"
 fi
 sha256_stdin() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d ' ' -f 1; }
+
+# --- minified JS must match its source ---------------------------------------
+# Pages load <name>.min.js (<xf:js ... min="1">; XF loads <name>.js only with
+# the fullJs development setting).  tools/minify-js.sh writes each .min.js with
+# the header "minified from source sha256:<first 16 hex of the source>"; a
+# stale or missing .min.js fails the build so the two never drift apart.
+for src in "$UPLOAD/$JS_REL"/*.js; do
+  case $src in *.min.js) continue ;; esac
+  min=${src%.js}.min.js
+  [[ -f $min ]] || die "missing ${min#$ROOT/}: run tools/minify-js.sh"
+  want=$(sha256 "$src" | cut -c1-16)
+  got=$(head -n 1 "$min" | sed -n 's/.*minified from source sha256:\([0-9a-f]*\).*/\1/p')
+  [[ $got == "$want" ]] || die "${min#$ROOT/} is stale (source changed): run tools/minify-js.sh"
+done
 
 # --- PAGE_CONTAINER drift check (DESIGN.md B3.13) ---------------------------
 # The SPA frame template uss_acc_spa_frame is a copy of PAGE_CONTAINER's
@@ -163,8 +180,14 @@ HASHES=$STAGE/$ADDON_REL/hashes.json
   printf '\n}'
 } > "$HASHES"
 
-# Stable timestamps and order: the same sources give the same archive.
-find "$STAGE" -exec touch -t 202001010000 {} +
+# Stable timestamps and order: the same sources give the same archive.  The timestamp is derived from
+# version_id (2020-01-01 UTC + version_id minutes), so it differs between releases: unzip and cp -a keep
+# it, and PHP's opcache (validate_timestamps) only recompiles a file whose mtime changed.  A fixed stamp
+# left the previous release's classes running after an upgrade.
+STAMP_EPOCH=$((1577836800 + VERSION_ID * 60))
+STAMP=$(date -u -r "$STAMP_EPOCH" +%Y%m%d%H%M.%S 2>/dev/null || date -u -d "@$STAMP_EPOCH" +%Y%m%d%H%M.%S) \
+  || die "cannot format the archive timestamp"
+find "$STAGE" -exec env TZ=UTC touch -t "$STAMP" {} +
 
 mkdir -p "$DIST"
 rm -f "$OUT"

@@ -5,20 +5,39 @@ namespace USS\Accelerator;
 use Psr\Cache\CacheItemInterface;
 use Symfony\Component\Cache\Adapter\AdapterInterface;
 use USS\Accelerator\XF\Template\Templater as AccTemplater;
+use XF\Entity\ConversationMessage;
 use XF\Entity\Post;
 use XF\Mvc\Entity\Entity;
 use XF\Mvc\Reply\AbstractReply;
 use XF\Mvc\Reply\View;
 use XF\Pub\App as PubApp;
 
-use function array_flip, array_intersect_key, array_keys, count, explode, get_class, hash, is_array, is_bool, is_float, is_int, is_iterable, is_string, json_encode, ksort, preg_match_all, sha1, sort, strlen, strpos, strtolower, substr, substr_count, trim;
+use function array_flip, array_intersect_key, array_keys, array_values, count, explode, get_class, hash, is_array, is_bool, is_float, is_int, is_iterable, is_string, json_encode, ksort, preg_match_all, sha1, sort, strlen, strpos, strtolower, substr, substr_count, trim;
 
 /**
- * Post body HTML cache (DESIGN.md A6).
+ * Post body HTML cache (DESIGN.md A6), extended in 1.1.0 to direct message bodies (C2 Messenger).
  *
  * The Templater class extension (XF/Template/Templater.php) calls lookup() for every
- * bb_code(..., 'post', $post) in the public app on a GET. On a hit it replays the stored side
- * effects and returns the stored HTML; on a miss it renders through core and calls store().
+ * bb_code(..., 'post', $post) and bb_code(..., 'conversation_message', $message) in the public app
+ * on a GET. On a hit it replays the stored side effects and returns the stored HTML; on a miss it
+ * renders through core and calls store().
+ *
+ * Direct messages (context 'conversation_message', buildMessageKey()): the same viewer-dependent
+ * inputs as below apply, with these differences, read from src/XF/Entity/ConversationMessage.php
+ * getBbCodeRenderOptions (206-220) and src/XF/Attachment/ConversationMessageHandler.php canView:
+ *  - viewAttachments is always true (no "va" part);
+ *  - Attachment::canView() = ConversationMessage::canView() = the visitor is a recipient
+ *    (ConversationMaster::canView) -> "cv" when the message contains "[attach", as for posts;
+ *  - there is no edit date column: the message hash, the attachment rows and embed_metadata cover
+ *    edits;
+ *  - the key carries the content type ("ct" = "cm") and the conversation id ("cid") next to the
+ *    message id, so an entry can never be shared across conversations or with a post of the same
+ *    id. Bodies are only rendered after the caller's own recipient check (core conversation view,
+ *    Messenger), and the stored HTML holds nothing a non-recipient renderer would see differently
+ *    except what "cv" covers;
+ *  - the tag whitelist is checked against the 'conversation_message' rule set;
+ *  - only in requests whose controller recorded its messages with recordMessages() (the Messenger,
+ *    one batched fetch); the core conversation view renders through core as before.
  *
  * ======================================================================================
  * Viewer-dependent inputs of the core HTML BB code render, and how the key covers each
@@ -148,15 +167,30 @@ final class RenderCache
 	 */
 	private static array $batchPosts = [];
 
+	/**
+	 * Direct messages recorded by the Messenger controller (recordMessages()), same batch.
+	 *
+	 * @var array<int, ConversationMessage>
+	 */
+	private static array $batchMessages = [];
+
+	/**
+	 * Direct message bodies are only cached in requests that called recordMessages() (the
+	 * Messenger, which batches them): the core conversation view would otherwise add one cache
+	 * round trip per message.
+	 */
+	private static bool $messagesActive = false;
+
 	private static bool $batchDone = false;
 
 	/** @var array<string, CacheItemInterface> */
 	private static array $prefetched = [];
 
 	/**
-	 * Key memo per post id, so the batch and the render do not hash the same message twice.
+	 * Key memo per post id (int) or direct message id ('m' . id), so the batch and the render do
+	 * not hash the same message twice.
 	 *
-	 * @var array<int, array{0: string, 1: array, 2: string|null}>
+	 * @var array<int|string, array{0: string, 1: array, 2: string|null}>
 	 */
 	private static array $keyMemo = [];
 
@@ -250,9 +284,48 @@ final class RenderCache
 	}
 
 	/**
+	 * Messenger (MessengerController): remember the direct messages about to be rendered so the
+	 * first body render fetches every entry with one getItems().
+	 *
+	 * @param iterable<ConversationMessage> $messages
+	 */
+	public static function recordMessages(iterable $messages): void
+	{
+		if (!self::isEnabled())
+		{
+			return;
+		}
+
+		self::$messagesActive = true;
+
+		foreach ($messages AS $message)
+		{
+			if ($message instanceof ConversationMessage && $message->message_id)
+			{
+				self::$batchMessages[$message->message_id] = $message;
+			}
+		}
+
+		if (self::$batchMessages)
+		{
+			self::$batchDone = false;
+		}
+	}
+
+	/**
+	 * True once the Messenger recorded its messages in this request (see $messagesActive).
+	 */
+	public static function messagesActive(): bool
+	{
+		return self::$messagesActive;
+	}
+
+	/**
+	 * @param Post|ConversationMessage $content
+	 *
 	 * @return array{key: string, entry: array|null}|null null = not cacheable, render through core
 	 */
-	public static function lookup(AccTemplater $templater, $bbCode, Post $post, array $options): ?array
+	public static function lookup(AccTemplater $templater, $bbCode, Entity $content, array $options): ?array
 	{
 		if (!is_string($bbCode))
 		{
@@ -261,7 +334,7 @@ final class RenderCache
 			return null;
 		}
 
-		$key = self::keyFor($templater, $post, $bbCode, $options);
+		$key = self::keyFor($templater, $content, $bbCode, $options);
 		if ($key === null)
 		{
 			self::$skips++;
@@ -269,7 +342,7 @@ final class RenderCache
 			return null;
 		}
 
-		if (!self::$batchDone && self::$batchPosts)
+		if (!self::$batchDone && (self::$batchPosts || self::$batchMessages))
 		{
 			self::prefetchBatch($templater);
 		}
@@ -449,6 +522,12 @@ final class RenderCache
 		self::$batchDone = true;
 		$posts = self::$batchPosts;
 		self::$batchPosts = [];
+		if (self::$batchMessages)
+		{
+			// separate arrays: a post and a direct message may share an id
+			$posts = [...array_values($posts), ...array_values(self::$batchMessages)];
+			self::$batchMessages = [];
+		}
 
 		$keys = [];
 		foreach ($posts AS $post)
@@ -528,10 +607,38 @@ final class RenderCache
 	}
 
 	/**
+	 * @param Post|ConversationMessage $post
+	 *
 	 * @return string|null null = this call is not cacheable
 	 */
-	private static function keyFor(AccTemplater $templater, Post $post, string $bbCode, array $options): ?string
+	private static function keyFor(AccTemplater $templater, Entity $post, string $bbCode, array $options): ?string
 	{
+		if ($post instanceof ConversationMessage)
+		{
+			$messageId = (int) $post->message_id;
+			if (!$messageId || !$post->exists() || trim($bbCode) === '')
+			{
+				return null;
+			}
+
+			$memoKey = 'm' . $messageId;
+			$memo = self::$keyMemo[$memoKey] ?? null;
+			if ($memo !== null && $memo[0] === $bbCode && $memo[1] === $options)
+			{
+				return $memo[2];
+			}
+
+			$key = self::buildMessageKey($templater, $post, $bbCode, $options);
+			self::$keyMemo[$memoKey] = [$bbCode, $options, $key];
+
+			return $key;
+		}
+
+		if (!$post instanceof Post)
+		{
+			return null;
+		}
+
 		$postId = (int) $post->post_id;
 		if (!$postId || !$post->exists() || trim($bbCode) === '')
 		{
@@ -548,6 +655,119 @@ final class RenderCache
 		self::$keyMemo[$postId] = [$bbCode, $options, $key];
 
 		return $key;
+	}
+
+	/**
+	 * Key for a direct message body (see the class docblock for how it differs from a post).
+	 */
+	private static function buildMessageKey(AccTemplater $templater, ConversationMessage $message, string $bbCode, array $options): ?string
+	{
+		if (!self::tagsAllowed($bbCode, 'conversation_message'))
+		{
+			return null;
+		}
+
+		$optionsPart = self::normalise($options);
+		if ($optionsPart === false)
+		{
+			return null;
+		}
+
+		$parts = [
+			'g' => self::globalKey($templater),
+			'ct' => 'cm',
+			'cid' => (int) $message->conversation_id,
+			'id' => (int) $message->message_id,
+			'm' => hash('xxh128', $bbCode),
+			'ac' => (int) $message->attach_count,
+			'em' => $message->embed_metadata ? json_encode($message->embed_metadata) : '',
+			'op' => $optionsPart,
+		];
+
+		$author = $message->User;
+		$parts['lt'] = ($author && $author->isLinkTrusted()) ? 1 : 0;
+
+		$lower = strtolower($bbCode);
+
+		if ($message->attach_count)
+		{
+			$attachments = [];
+			foreach ($message->Attachments AS $attachment)
+			{
+				$data = $attachment->Data;
+				$attachments[] = $attachment->attachment_id . ':' . $attachment->data_id . ':' . $attachment->temp_hash
+					. ($data
+						? ':' . $data->file_hash . ':' . $data->width . 'x' . $data->height
+							. ':' . $data->thumbnail_width . 'x' . $data->thumbnail_height . ':' . ($data->thumbnail_retina ? 1 : 0)
+							. ':' . $data->filename . ':' . $data->file_path
+						: ''
+					);
+			}
+			sort($attachments);
+			$parts['at'] = $attachments;
+		}
+
+		if (strpos($lower, '[attach') !== false)
+		{
+			$parts['cv'] = $message->canView() ? 1 : 0;
+		}
+
+		if (strpos($lower, 'unfurl=') !== false)
+		{
+			$unfurls = $message->Unfurls;
+			if (!is_iterable($unfurls))
+			{
+				return null;
+			}
+
+			$signature = [];
+			foreach ($unfurls AS $unfurl)
+			{
+				if ($unfurl->pending)
+				{
+					return null;
+				}
+
+				$signature[] = $unfurl->result_id . ':' . $unfurl->last_request_date . ':' . $unfurl->error_count;
+			}
+
+			if (count($signature) < substr_count($lower, 'unfurl='))
+			{
+				return null;
+			}
+
+			sort($signature);
+			$parts['uf'] = $signature;
+		}
+
+		if (strpos($lower, '[media') !== false)
+		{
+			$parts['tp'] = self::thirdPartyConsent() ? 1 : 0;
+		}
+
+		if (strpos($lower, '[quote') !== false)
+		{
+			$ignored = self::visitorIgnored();
+			if ($ignored)
+			{
+				// same reasoning as buildKey()
+				$hits = [];
+				if (preg_match_all('/\d+/', $bbCode, $matches))
+				{
+					$hits = array_keys(array_intersect_key($ignored, array_flip($matches[0])));
+					sort($hits);
+				}
+				$parts['ig'] = $hits;
+			}
+		}
+
+		$json = json_encode($parts);
+		if ($json === false)
+		{
+			return null;
+		}
+
+		return self::KEY_PREFIX . sha1($json);
 	}
 
 	private static function buildKey(AccTemplater $templater, Post $post, string $bbCode, array $options): ?string
@@ -758,9 +978,10 @@ final class RenderCache
 	}
 
 	/**
-	 * Every BB code tag the 'post' rule set knows must be in the whitelist.
+	 * Every BB code tag the context's rule set ('post' or 'conversation_message') knows must be in
+	 * the whitelist.
 	 */
-	private static function tagsAllowed(string $bbCode): bool
+	private static function tagsAllowed(string $bbCode, string $context = 'post'): bool
 	{
 		if (strpos($bbCode, '[') === false)
 		{
@@ -773,7 +994,7 @@ final class RenderCache
 		}
 
 		$whitelist = self::whitelist();
-		$rules = \XF::app()->bbCode()->rules('post');
+		$rules = \XF::app()->bbCode()->rules($context);
 
 		$seen = [];
 		foreach ($matches[1] AS $name)

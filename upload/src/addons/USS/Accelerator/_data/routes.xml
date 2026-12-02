@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <routes>
+  <route route_type="public" route_prefix="messenger" format=":int&lt;conversation_id&gt;/" controller="USS\Accelerator:MessengerController" context="conversations"/>
+  <route route_type="public" route_prefix="uss-acc" sub_name="live" format="live/" controller="USS\Accelerator:LiveController"/>
   <route route_type="public" route_prefix="uss-acc" sub_name="realtime-token" format="realtime-token/" controller="USS\Accelerator:RealtimeController" action_prefix="token"/>
 </routes>

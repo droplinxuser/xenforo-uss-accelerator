@@ -101,3 +101,38 @@ Cookie consent is disabled on this forum, so the `[MEDIA]` posts are cacheable. 
 - In the reported run, the bench waited for the host to go idle before each tier (up to 5 min). Even so, the other workflow's browser tests overlapped part of 12 of the 27 tiers. In 11 of them a Chrome process was present only when wrk finished; in one (off, heavy, round 3) one was present at the start. Those tiers fall inside the ranges of the uncontended ones, and the results match the two other runs.
 - The full-page byte counts drift by about 1–3 % between runs, because of member-specific page chrome (alerts, session data changed by other tests). Every check confirmed the 20 posts and the thread.
 - Saturation throughput only. CPU per request was not sampled separately.
+
+## 2026-12-02 — 1.1.0, live updates and download size
+
+**Host and stack:** same Xeon E-2236 test host as above (PHP 8.5.13, MariaDB 11.8, Valkey 9.2.1, XenForo 2.3.14), Centrifugo v6 on loopback, USS Accelerator 1.1.0 with every live feature on.
+
+**Live-update latency.** A probe times each action from the moment XenForo answers the acting member's request to the moment the change is visible in another member's open thread page (headless Chrome, MutationObserver), 6 actions per kind:
+
+| Action | 1.1.0 draft (1 s window + 0–1.5 s jitter) | 1.1.0 final (50 ms window, batched) |
+|---|---|---|
+| new reply | 1326–2404 ms | 67–71 ms |
+| reaction | 1381–2216 ms | 63–66 ms |
+| edit | 1238–2496 ms | 65–66 ms |
+| 6 reactions on 6 posts at once | 1744 ms | 67 ms (one request) |
+
+Three members replying in the same second, three times: every post appeared exactly once in the other member's page.
+
+**Simulated activity.** 10 members (9 over HTTP through XenForo's own routes, 1 posting through the quick reply in Chrome) for 10 minutes on one thread: 97 replies, 210 reactions, 30 reaction removals, 75 edits and 32 deletes, all accepted. Three observers (desktop and phone on the latest page, the posting member) ended with no missing post, no stale text or reaction bar and no deleted post left on screen; a reader on page 1 got XenForo's "messages have been posted" notice. A reader stopped part-way through a post kept their place (0 px drift, desktop and phone) through reactions, edits and deletes above, on and below it.
+
+**JavaScript size** (bytes; gzip −9 measured with gzip, "nginx" = what the test server's nginx sent):
+
+| File | raw | gzip −9 | nginx gzip | nginx brotli |
+|---|---|---|---|---|
+| spa.js | 91,986 | 27,549 | 28,601 | 32,102 |
+| spa.min.js | 33,758 | 12,154 | 12,470 | 14,152 |
+| realtime.js | 113,486 | 33,160 | 34,379 | 38,339 |
+| realtime.min.js | 45,181 | 15,544 | 15,937 | 17,975 |
+| messenger.js | 64,756 | 17,199 | 18,003 | 20,589 |
+| messenger.min.js | 34,566 | 10,127 | 10,497 | 12,065 |
+
+The test server's brotli output is larger than its gzip output, so its nginx brotli level is set low; that is a server setting, not the add-on.
+
+**Not measured for 1.1.0:**
+- The full 1.0.2 vs 1.1.0 throughput A/B (member pages, 3 rotated rounds) was started but not completed: XenForo refuses to rebuild an add-on over a newer installed version, so the 1.0.2 arm ran mixed code and was discarded, and the test host was handed back before a corrected run.
+- What was measured: the 1.1.0 E2E suite's realtime + live on vs `ussAccRealtime` off on the member thread page, 3 rotated rounds, three times: 0.7–1.1 % below off, with an A/A spread of about 1.2 % (within noise). A query-count check showed the same number of queries with realtime and live on and off on the forum index, a forum, the thread's last page, a conversation and the member list.
+- No AMD run (the AMD test host no longer exists).

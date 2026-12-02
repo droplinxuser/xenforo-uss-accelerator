@@ -24,11 +24,19 @@ final class Publisher
 	/** Users per SELECT / publishes per HTTP call. */
 	private const int CHUNK = 500;
 
-	/** @var array<int, true> */
+	/** @var array<int, int> user id => newest alert id inserted in this request (0 = none) */
 	private static $countUsers = [];
 
-	/** @var array<int, array{thread_id: int, post_id: int, user_id: int, post_date: int}> keyed by post id */
-	private static $posts = [];
+	/**
+	 * Coalesced channel events, keyed so that repeated changes to one item in one request publish once
+	 * (the last state wins, e.g. 'post_state:12' or 'react:post:12').
+	 *
+	 * @var array<string, array{channel: string, data?: array, unsubscribe?: int}>
+	 */
+	private static $events = [];
+
+	/** Most events one request may queue (a mass moderation action publishes the first N only). */
+	private const int MAX_EVENTS = 2000;
 
 	/** @var bool */
 	private static $queued = false;
@@ -46,11 +54,13 @@ final class Publisher
 	private static $downUntil = 0;
 
 	/**
-	 * Queue a badge-count publish for these users (alerts or conversations changed).
+	 * Queue a badge-count publish for these users (alerts or conversations changed).  $alertId is the
+	 * id of an unviewed alert just inserted for them (sent as `alert_id`, so the leader tab knows a toast
+	 * is due); the newest one per user wins.
 	 *
 	 * @param int|int[] $userIds
 	 */
-	public static function queueCounts($userIds): void
+	public static function queueCounts($userIds, int $alertId = 0): void
 	{
 		try
 		{
@@ -64,7 +74,7 @@ final class Publisher
 				$userId = (int) $userId;
 				if ($userId > 0)
 				{
-					self::$countUsers[$userId] = true;
+					self::$countUsers[$userId] = max(self::$countUsers[$userId] ?? 0, max(0, $alertId));
 				}
 			}
 
@@ -92,19 +102,84 @@ final class Publisher
 				return;
 			}
 
-			self::$posts[$postId] = [
+			self::add('post:' . $postId, $config->threadChannel($threadId), [
+				't' => 'post',
 				'thread_id' => $threadId,
 				'post_id' => $postId,
 				'user_id' => max(0, $userId),
 				'post_date' => $postDate,
-			];
-
-			self::schedule();
+			]);
 		}
 		catch (\Throwable $e)
 		{
 			self::logFailure($e);
 		}
+	}
+
+	/**
+	 * Queue one signal (1.1.0 live events).  The caller has checked the feature option; $data must hold
+	 * ids, dates and states only, never content: every viewer fetches HTML with their own permissions.
+	 * $key coalesces repeated changes of one item within the request (the last call wins and moves to
+	 * the end, so the published order follows the last change).
+	 */
+	public static function queue(string $key, string $channel, array $data): void
+	{
+		try
+		{
+			if (!self::isPublishable(Config::get()))
+			{
+				return;
+			}
+
+			self::add($key, $channel, $data);
+		}
+		catch (\Throwable $e)
+		{
+			self::logFailure($e);
+		}
+	}
+
+	/**
+	 * Queue a server-side unsubscribe of every connection of $userId from $channel (Centrifugo server
+	 * API `unsubscribe`, sent in the same batch after commit).  Used when a member stops being a
+	 * recipient of a direct message: their open subscription would otherwise keep receiving the
+	 * conversation's signals (and its typing / presence) until the subscription token expires.  The
+	 * client treats the push (code 2000, final) as the end of that channel; its next token request no
+	 * longer gets a token for it (Tokens::dm), so the channel is revoked in every tab.
+	 */
+	public static function queueUnsubscribe(int $userId, string $channel): void
+	{
+		try
+		{
+			if ($userId <= 0 || $channel === '' || !self::isPublishable(Config::get()))
+			{
+				return;
+			}
+
+			self::add('unsub:' . $userId . ':' . $channel, $channel, [], $userId);
+		}
+		catch (\Throwable $e)
+		{
+			self::logFailure($e);
+		}
+	}
+
+	private static function add(string $key, string $channel, array $data, int $unsubscribeUser = 0): void
+	{
+		if (isset(self::$events[$key]))
+		{
+			unset(self::$events[$key]);
+		}
+		else if (count(self::$events) >= self::MAX_EVENTS)
+		{
+			return;
+		}
+
+		self::$events[$key] = $unsubscribeUser
+			? ['channel' => $channel, 'unsubscribe' => $unsubscribeUser]
+			: ['channel' => $channel, 'data' => $data];
+
+		self::schedule();
 	}
 
 	private static function isPublishable(Config $config): bool
@@ -146,13 +221,14 @@ final class Publisher
 	 */
 	public static function flush(): void
 	{
-		$userIds = array_keys(self::$countUsers);
-		$posts = array_values(self::$posts);
+		$alertIds = self::$countUsers;
+		$userIds = array_keys($alertIds);
+		$events = array_values(self::$events);
 		self::$countUsers = [];
-		self::$posts = [];
+		self::$events = [];
 		self::$queued = false;
 
-		if (!$userIds && !$posts)
+		if (!$userIds && !$events)
 		{
 			return;
 		}
@@ -187,30 +263,41 @@ final class Publisher
 						// Same keys as Mvc\Renderer\Json::addDefaultJsonParams() 'visitor'.  Raw integers:
 						// the client formats them with the page language's thousands separator (the
 						// receiver's language is not the publishing request's language).
+						$userId = (int) $row['user_id'];
+						$data = [
+							't' => 'counts',
+							'conversations_unread' => $conversations,
+							'alerts_unviewed' => $alerts,
+							'total_unread' => $conversations + $alerts,
+						];
+						if (!empty($alertIds[$userId]) && $alerts > 0)
+						{
+							// a new unviewed alert (still unviewed after commit): the leader tab may toast it
+							$data['alert_id'] = $alertIds[$userId];
+						}
+
 						$commands[] = ['publish' => [
-							'channel' => $config->personalChannel((int) $row['user_id']),
-							'data' => [
-								't' => 'counts',
-								'conversations_unread' => $conversations,
-								'alerts_unviewed' => $alerts,
-								'total_unread' => $conversations + $alerts,
-							],
+							'channel' => $config->personalChannel($userId),
+							'data' => $data,
 						]];
 					}
 				}
 			}
 
-			foreach ($posts AS $post)
+			foreach ($events AS $event)
 			{
+				if (!empty($event['unsubscribe']))
+				{
+					$commands[] = ['unsubscribe' => [
+						'user' => (string) $event['unsubscribe'],
+						'channel' => $event['channel'],
+					]];
+					continue;
+				}
+
 				$commands[] = ['publish' => [
-					'channel' => $config->threadChannel($post['thread_id']),
-					'data' => [
-						't' => 'post',
-						'thread_id' => $post['thread_id'],
-						'post_id' => $post['post_id'],
-						'user_id' => $post['user_id'],
-						'post_date' => $post['post_date'],
-					],
+					'channel' => $event['channel'],
+					'data' => $event['data'],
 				]];
 			}
 

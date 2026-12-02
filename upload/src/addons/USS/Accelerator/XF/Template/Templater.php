@@ -3,14 +3,16 @@
 namespace USS\Accelerator\XF\Template;
 
 use USS\Accelerator\RenderCache;
+use XF\Entity\ConversationMessage;
 use XF\Entity\Post;
 use XF\Util\Arr;
 
-use function array_diff_key, array_key_exists, array_keys, array_merge, array_replace, array_slice, count, is_array, is_scalar, is_string;
+use function array_diff_key, array_key_exists, array_keys, array_merge, array_replace, array_slice, count, html_entity_decode, is_array, is_scalar, is_string;
 
 /**
- * DESIGN.md A6: post body render cache hook. See USS\Accelerator\RenderCache for the key recipe and
- * the list of viewer-dependent inputs.
+ * DESIGN.md A6: post body render cache hook (and, since 1.1.0, direct message bodies in the
+ * 'conversation_message' context, C2). See USS\Accelerator\RenderCache for the key recipe and the
+ * list of viewer-dependent inputs.
  *
  * Side effects are captured as everything the render requested, not as the change against what was
  * already on the page: includeCss/includeJs are cleared for the render and merged back afterwards,
@@ -33,9 +35,15 @@ class Templater extends XFCP_Templater
 	public function fnBbCode($templater, &$escape, $bbCode, $context, $content, array $options = [], $type = 'html')
 	{
 		if (
-			$context !== 'post'
+			!(
+				($context === 'post' && $content instanceof Post)
+				|| (
+					$context === 'conversation_message'
+					&& $content instanceof ConversationMessage
+					&& RenderCache::messagesActive()
+				)
+			)
 			|| $type !== 'html'
-			|| !($content instanceof Post)
 			|| !RenderCache::isEnabled()
 		)
 		{
@@ -133,6 +141,29 @@ class Templater extends XFCP_Templater
 		{
 			$this->ussAccPageWrites[] = [(string) $name, $value];
 		}
+	}
+
+	/**
+	 * XF's dynamic default avatar for a member without one (getDefaultAvatarStyling(): letter and the
+	 * colour pair derived from the username), or null when the board uses the static fallback.  Used by
+	 * the realtime connection `info` claim (key `d`) so live avatars match core.  CPU only, no query.
+	 *
+	 * @return array{0: string, 1: string, 2: string}|null [background, colour, letter]
+	 */
+	public function ussAccDefaultAvatar(string $username): ?array
+	{
+		if ($username === '' || !$this->dynamicDefaultAvatars)
+		{
+			return null;
+		}
+
+		$styling = $this->getDefaultAvatarStyling($username);
+
+		return [
+			(string) $styling['bgColor'],
+			(string) $styling['color'],
+			html_entity_decode((string) $styling['innerContent'], ENT_QUOTES | ENT_HTML5, 'UTF-8'),
+		];
 	}
 
 	/**

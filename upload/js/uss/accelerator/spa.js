@@ -7,6 +7,13 @@
  * plus a `uss` block with the page chrome data.  The region is swapped through XF.setupHtmlInsert,
  * so CSS, JS, inline scripts and jsState go through XenForo's normal loader.
  *
+ * Theme mode (uss.mode = "theme", DESIGN.md C2 "Style auto-adaptation" item 5): for a style whose own
+ * PAGE_CONTAINER changes the body region, html.content is the style's own full page.  The client cuts
+ * the ussAccSpaRegion region (XF.config.ussAcc.spaRegion, first line, default .p-body-inner; further
+ * lines are extra elements swapped whole), the title, the head tags, the navigation and the
+ * quick-search row out of it and then swaps exactly like a frame.  A selector found in only one of
+ * the two pages makes that navigation a normal page load.
+ *
  * Every failure (unexpected status, non-JSON, unexpected shape, other user / style / language /
  * asset revision, exception, timeout) falls back to a normal navigation, so the worst case is the
  * page load the click would have caused anyway.  Error pages (404, 403 ...) are shown in place, a
@@ -55,7 +62,7 @@
 		const CACHE_MAX_CHARS = 4 * 1024 * 1024
 		// frames that are never kept for back / forward (private, change often); XF 2.3 links direct
 		// messages as direct-messages/ (routes.xml keeps conversations/ as the older prefix)
-		const NO_CACHE_ROUTE = /^(?:conversations|direct-messages|account)(?:\/|$)/
+		const NO_CACHE_ROUTE = /^(?:conversations|direct-messages|messenger|account)(?:\/|$)/
 		const WARM_MAX_IN_FLIGHT = 2
 		const WARM_MAX_ENTRIES = 6
 		const HOVER_DELAY = 75
@@ -76,6 +83,9 @@
 		const LATE_LISTENER_WINDOW = 10000
 		const FRAME_START = 'ussAcc:frame'
 		const FRAME_END = '/ussAcc:frame'
+		// theme mode: the standard body region, and the separators of the extra regions in html.content
+		const DEFAULT_REGION = '.p-body-inner'
+		const EXTRA_MARKER = /^ussAcc:extra:(\d+)$/
 		const SCRIPT_PLACEHOLDER = /^ussAcc:script:(\d+)$/
 		// same tokenisation as XF.scriptMatchRegex (core.js:2337)
 		const SCRIPT_TAG = /<script([^>]*)>([\s\S]*?)<\/script>/gi
@@ -185,6 +195,31 @@
 
 			return found
 		}
+
+		/** querySelector that answers null for an invalid (admin-written) selector. */
+		const safeQuery = (root, selector) =>
+		{
+			try
+			{
+				return root.querySelector(selector)
+			}
+			catch (e)
+			{
+				return null
+			}
+		}
+
+		/** ussAccSpaRegion: one selector per line; the first is the theme-mode body region. */
+		const regionSelectors = () =>
+		{
+			const list = String(config.spaRegion || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+			return list.length ? list : [DEFAULT_REGION]
+		}
+
+		/** The page body: .p-body-inner, or the theme-mode region of a style that renamed it. */
+		const pageBody = () => document.querySelector(DEFAULT_REGION) || safeQuery(document, regionSelectors()[0])
+
+		const isThemeFrame = json => !!(json && json.uss && json.uss.mode === 'theme')
 
 		const parseExcludes = text =>
 		{
@@ -377,7 +412,7 @@
 		 */
 		const isPageDirty = () =>
 		{
-			const scope = document.querySelector('.p-body-inner') || document.body
+			const scope = pageBody() || document.body
 			if (!scope)
 			{
 				return false
@@ -439,7 +474,7 @@
 		/** Runs XF.Draft.triggerSave() (action.js:659) for every draft form in the page body. */
 		const saveDrafts = () =>
 		{
-			const scope = document.querySelector('.p-body-inner') || document.body
+			const scope = pageBody() || document.body
 			if (!scope || !XF.DataStore)
 			{
 				return
@@ -998,6 +1033,16 @@
 			if (!isRenderable(json))
 			{
 				return url
+			}
+
+			if (isThemeFrame(json) && !json.uss.themeRegion)
+			{
+				json = prepareThemeFrame(json)
+				if (!json)
+				{
+					return url // the region is missing from the style's page: a normal load
+				}
+				size = json.html.content.length
 			}
 
 			const isError = isErrorFrame(json)
@@ -1572,6 +1617,114 @@
 			return { nodes, before: null }
 		}
 
+		const serializeNodes = (doc, nodes) =>
+		{
+			const holder = doc.createElement('div')
+			nodes.forEach(node => holder.appendChild(node.cloneNode(true)))
+			return holder.innerHTML
+		}
+
+		/**
+		 * Theme mode (DESIGN.md C2 "Style auto-adaptation" item 5): html.content is the style's own full
+		 * page.  Returns a frame-shaped copy of the reply: html.content becomes the region's content (the
+		 * nodes between the frame markers when the style kept them, else every child but the notices,
+		 * the same cut findFrameRegion() makes in the open page) followed by each extra region's element
+		 * after an <!--ussAcc:extra:N--> separator, and the chrome pieces the frame macros would give
+		 * (title, head tags, navigation, section links, quick-search row) are taken from the page.
+		 * The parsed document is inert (DOMParser): no script in it runs and nothing loads.  css, js,
+		 * jsInline and jsState are the server's lists.  null when the region is missing or empty.
+		 */
+		const prepareThemeFrame = json =>
+		{
+			const doc = new DOMParser().parseFromString(String(json.html.content || ''), 'text/html')
+			const selectors = regionSelectors()
+			const region = safeQuery(doc, selectors[0])
+			if (!region)
+			{
+				return null
+			}
+
+			let content = serializeNodes(doc, findFrameRegion(region).nodes)
+			if (!content.trim())
+			{
+				return null
+			}
+
+			const extras = []
+			selectors.slice(1).forEach(selector =>
+			{
+				const element = safeQuery(doc, selector)
+				if (element && (region.contains(element) || element.contains(region)))
+				{
+					return // swapped with the region, or encloses it: not an extra region
+				}
+
+				extras.push({ selector, present: !!element })
+				if (element)
+				{
+					content += '<!--ussAcc:extra:' + (extras.length - 1) + '-->' + element.outerHTML
+				}
+			})
+
+			const head = doc.head
+				? Array.from(doc.head.querySelectorAll(HEAD_SELECTOR)).map(el => el.outerHTML).join('\n')
+				: ''
+			const navList = doc.querySelector('.p-nav-list')
+			const sectionLinks = doc.querySelector('.p-sectionLinks')
+			const keywords = doc.querySelector('form[data-xf-init~="quick-search"] [name="keywords"]')
+			const searchRow = keywords ? keywords.closest('.menu-row') : null
+
+			return XF.extendObject({}, json, {
+				html: XF.extendObject({}, json.html, { content }),
+				uss: XF.extendObject({}, json.uss, {
+					title: (doc.title || '').trim() || json.uss.title,
+					headHtml: head,
+					navHtml: navList ? navList.innerHTML.trim() : '',
+					subNavHtml: sectionLinks ? sectionLinks.outerHTML : '',
+					searchHtml: searchRow ? searchRow.outerHTML : '',
+					themeRegion: {
+						extras,
+						className: region.getAttribute('class'),
+					},
+				}),
+			})
+		}
+
+		/**
+		 * The extra regions of a theme frame: the first-level nodes after <!--ussAcc:extra:N--> belong
+		 * to extra region N (its one element); the nodes before the first separator are the region.
+		 */
+		const splitExtras = nodes =>
+		{
+			const main = []
+			const extras = []
+			let current = -1
+
+			nodes.forEach(node =>
+			{
+				if (node.nodeType === 8)
+				{
+					const match = EXTRA_MARKER.exec((node.nodeValue || '').trim())
+					if (match)
+					{
+						current = Number(match[1])
+						return
+					}
+				}
+
+				if (current < 0)
+				{
+					main.push(node)
+				}
+				else if (node.nodeType === 1 && !extras[current])
+				{
+					extras[current] = node
+				}
+			})
+
+			return { main, extras }
+		}
+
 		const collectOrphanMenus = nodes =>
 		{
 			const menus = []
@@ -1594,7 +1747,7 @@
 
 		const beforeSwap = oldNodes =>
 		{
-			const inner = document.querySelector('.p-body-inner')
+			const inner = pageBody()
 
 			try
 			{
@@ -1660,6 +1813,35 @@
 					{
 						handler.addToMultiQuote = () => {}
 						handler.removeFromMultiQuote = () => {}
+					}
+				})
+
+				// XF.Editor (Froala) binds about twenty window / document listeners per instance
+				// (events.$on) and removes them only in destroy() (XF's own reInit() calls it too):
+				// without this every visit to a page with an editor (quick reply, direct message,
+				// Messenger composer) leaks them and keeps the old editor and its page alive.  Drafts
+				// are blocked above; uss-acc:cleanup listeners (the Messenger) have saved theirs.
+				selfAndDescendants(node, '[data-xf-init~="editor"]').forEach(el =>
+				{
+					try
+					{
+						const handler = XF.Element.getHandler(el, 'editor')
+						const ed = handler ? handler.ed : null
+						if (!ed || typeof ed.destroy !== 'function' || ed.destrying)
+						{
+							return
+						}
+						const active = document.activeElement
+						if (active && ed.$box && ed.$box[0] && ed.$box[0].contains(active))
+						{
+							// the editor's blur handlers run first (XF's selection watcher stops tracking)
+							active.blur()
+						}
+						ed.destroy()
+					}
+					catch (e)
+					{
+						// a half-initialised editor: nothing to release
 					}
 				})
 			})
@@ -2006,7 +2188,7 @@
 		 */
 		const computeAnchor = () =>
 		{
-			const inner = document.querySelector('.p-body-inner')
+			const inner = pageBody()
 			if (!inner)
 			{
 				return null
@@ -2032,7 +2214,7 @@
 				return null
 			}
 
-			const inner = document.querySelector('.p-body-inner')
+			const inner = pageBody()
 			return inner ? inner.querySelector('.message[data-content="' + CSS.escape(String(id)) + '"]') : null
 		}
 
@@ -2166,7 +2348,8 @@
 
 			if (typeof options.lastRow === 'string' && /^js-[A-Za-z]+ListItem-\d+$/.test(options.lastRow))
 			{
-				const row = document.querySelector('.p-body-inner .structItem.' + options.lastRow)
+				const body = pageBody()
+				const row = body ? body.querySelector('.structItem.' + options.lastRow) : null
 				if (row)
 				{
 					const rect = row.getBoundingClientRect()
@@ -2508,7 +2691,7 @@
 
 				// move focus to the new page heading for keyboard and screen reader users
 				const heading = document.querySelector('.p-body-header .p-title-value')
-					|| document.querySelector('.p-body-inner h1')
+					|| (pageBody() ? pageBody().querySelector('h1') : null)
 				if (heading && !anchor)
 				{
 					if (!heading.hasAttribute('tabindex'))
@@ -2528,7 +2711,7 @@
 
 			setTimeout(() =>
 			{
-				const inner = document.querySelector('.p-body-inner')
+				const inner = pageBody()
 				const autoClick = inner ? inner.querySelector('[data-load-auto-click]') : null
 				if (autoClick)
 				{
@@ -2581,11 +2764,37 @@
 
 		const render = (json, url, mode, options, fromCache, token) => new Promise((resolve, reject) =>
 		{
-			const inner = document.querySelector('.p-body-inner')
+			const theme = isThemeFrame(json) ? json.uss.themeRegion : null
+			const inner = theme ? safeQuery(document, regionSelectors()[0]) : document.querySelector(DEFAULT_REGION)
 			if (!inner)
 			{
-				reject(new Error('.p-body-inner not found'))
+				reject(new Error((theme ? regionSelectors()[0] : DEFAULT_REGION) + ' not found'))
 				return
+			}
+			if (!theme && !document.querySelector('.p-nav-list'))
+			{
+				reject(new Error('.p-nav-list not found')) // a frame patches the standard navigation
+				return
+			}
+
+			// theme mode: each extra region must be on both pages or on neither
+			const extraTargets = []
+			if (theme)
+			{
+				for (const extra of theme.extras || [])
+				{
+					let target = safeQuery(document, extra.selector)
+					if (target && (inner.contains(target) || target.contains(inner)))
+					{
+						target = null
+					}
+					if (!!target !== !!extra.present)
+					{
+						reject(new Error('region ' + extra.selector + ' is on one page only'))
+						return
+					}
+					extraTargets.push(target)
+				}
 			}
 
 			let settled = false
@@ -2673,13 +2882,23 @@
 							rememberScroll(options.lastRow ? { lastRow: options.lastRow } : null)
 						}
 
+						const oldExtras = extraTargets.filter(Boolean)
+						const oldNodes = region.nodes.concat(oldExtras)
+
 						// listeners added with onPage() still receive this cleanup event
-						fire('uss-acc:cleanup', { url, nodes: region.nodes.slice() })
+						fire('uss-acc:cleanup', { url, nodes: oldNodes.slice() })
 						removePageListeners()
-						const orphanMenus = beforeSwap(region.nodes)
+						const orphanMenus = beforeSwap(oldNodes)
 
 						const isWrapper = element.nodeType === 1 && element.classList.contains('js-createdContainer')
-						const newNodes = isWrapper ? Array.from(element.childNodes) : [element]
+						let regionNodes = isWrapper ? Array.from(element.childNodes) : [element]
+						let freshExtras = []
+						if (theme && extraTargets.length)
+						{
+							const split = splitExtras(regionNodes)
+							regionNodes = split.main
+							freshExtras = split.extras
+						}
 
 						region.nodes.forEach(node =>
 						{
@@ -2691,13 +2910,33 @@
 						orphanMenus.forEach(menu => menu.remove())
 
 						const fragment = document.createDocumentFragment()
-						newNodes.forEach(node => fragment.appendChild(node))
+						regionNodes.forEach(node => fragment.appendChild(node))
 						inner.insertBefore(fragment, region.before)
+
+						// theme mode: the region element takes the new page's classes, extra regions are
+						// replaced whole (a target without a fresh element stays as it is)
+						const newNodes = regionNodes.slice()
+						if (theme)
+						{
+							if (typeof theme.className === 'string' && inner.getAttribute('class') !== theme.className)
+							{
+								inner.setAttribute('class', theme.className)
+							}
+							extraTargets.forEach((target, index) =>
+							{
+								const fresh = freshExtras[index]
+								if (target && fresh && target.parentNode)
+								{
+									target.replaceWith(fresh)
+									newNodes.push(fresh)
+								}
+							})
+						}
 						const swappedPage = ++pageSeq
 
 						refreshTokens(newNodes)
 
-						const removed = region.nodes.concat(orphanMenus)
+						const removed = region.nodes.concat(oldExtras.filter(node => !node.isConnected), orphanMenus)
 						const previousCounter = applyPageState(json.uss, removed)
 
 						updateHistory(url, mode)
@@ -2818,7 +3057,7 @@
 				return null
 			}
 
-			const inner = document.querySelector('.p-body-inner')
+			const inner = pageBody()
 			const post = document.getElementById('js-post-' + postId)
 			if (!inner || !post || !inner.contains(post))
 			{
@@ -3157,8 +3396,10 @@
 				return
 			}
 
-			// a style without the standard page structure cannot be patched: stay on full loads
-			if (!document.querySelector('.p-body-inner') || !document.querySelector('.p-nav-list'))
+			// a page without a body region cannot be patched: stay on full loads (a style that renamed
+			// .p-body-inner works through theme mode and ussAccSpaRegion; a standard frame also needs
+			// .p-nav-list, checked per navigation in render())
+			if (!pageBody())
 			{
 				return
 			}

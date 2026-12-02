@@ -2,6 +2,8 @@
 
 namespace USS\Accelerator\Realtime;
 
+use XF\Entity\ConversationMaster;
+use XF\Entity\ConversationUser;
 use XF\Entity\Thread;
 use XF\Entity\User;
 
@@ -9,8 +11,17 @@ use XF\Entity\User;
  * Centrifugo v6 tokens (https://centrifugal.dev/docs/server/authentication and channel_token_auth).
  *
  * Connection token: sub = user id as a string, exp, iat, channels = [personal channel] (server-side
- * subscription: the only way onto that channel, see Config::personalChannel()) (+ aud when configured).
+ * subscription: the only way onto that channel, see Config::personalChannel()), info (+ aud when configured).
  * Subscription token: sub (must equal the connection sub), channel, exp, iat (+ aud).
+ *
+ * `info` = {u: user id, n: username, a: small avatar URL or null, d: [background, colour, letter] of XF's
+ * dynamic default avatar when a is null and the board uses dynamic default avatars}.  Centrifugo attaches it, as signed by
+ * this board, to every client-side publication (Publication.info.conn_info) and presence entry
+ * (PresenceResult.presence[client].conn_info) of the connection (centrifugal/protocol client.proto:
+ * ClientInfo {user, client, conn_info, chan_info}).  Receivers take the typing / viewing identity from
+ * there and never from publication data.  It is visible to every subscriber of a channel the member
+ * joins, so it holds public profile data only.  Server API publications carry no `info`: clients honour
+ * non-typing events only from publications without `info`, so a subscriber cannot forge them.
  *
  * Tokens are only ever built for a member (user_id > 0); guests never get one, so guest HTML stays
  * identical for every guest and cacheable.
@@ -33,6 +44,7 @@ final class Tokens
 			'exp' => $exp,
 			// read on connect only; a refresh keeps the existing server-side subscription
 			'channels' => [$config->personalChannel((int) $user->user_id)],
+			'info' => self::info($user),
 		];
 		if ($config->audience !== '')
 		{
@@ -43,6 +55,60 @@ final class Tokens
 			'token' => Jwt::hs256($claims, $config->secret),
 			'exp' => $exp,
 		];
+	}
+
+	/**
+	 * Public identity shown by typing indicators and the Activity block.  Reads columns of the visitor
+	 * row only (avatar_date / gravatar): no query.
+	 *
+	 * @return array{u: int, n: string, a: string|null, d?: array{0: string, 1: string, 2: string}, h?: int}
+	 */
+	public static function info(User $user): array
+	{
+		$avatar = null;
+		try
+		{
+			$url = $user->getAvatarUrl('s', null, true);
+			$avatar = is_string($url) && $url !== '' ? $url : null;
+		}
+		catch (\Throwable $e)
+		{
+			$avatar = null;
+		}
+
+		$info = [
+			'u' => (int) $user->user_id,
+			'n' => (string) $user->username,
+			'a' => $avatar,
+		];
+		if ($avatar === null)
+		{
+			// XF's letter avatar ([background, colour, letter]), as core renders it for this member
+			try
+			{
+				$templater = \XF::app()->templater();
+				if (method_exists($templater, 'ussAccDefaultAvatar'))
+				{
+					$default = $templater->ussAccDefaultAvatar((string) $user->username);
+					if ($default)
+					{
+						$info['d'] = $default;
+					}
+				}
+			}
+			catch (\Throwable $e)
+			{
+				// the static fallback avatar
+			}
+		}
+		if (!$user->visible)
+		{
+			// "show online status" off: clients leave this member out of presence lists (Activity block,
+			// Messenger online dot); typing indicators still show, like a posted reply would
+			$info['h'] = 1;
+		}
+
+		return $info;
 	}
 
 	/**
@@ -68,6 +134,78 @@ final class Tokens
 		$exp = $now + $config->tokenTtl;
 		$claims = [
 			'sub' => (string) $user->user_id,
+			'channel' => $channel,
+			'iat' => $now,
+			'exp' => $exp,
+		];
+		if ($config->audience !== '')
+		{
+			$claims['aud'] = $config->audience;
+		}
+
+		return [
+			'channel' => $channel,
+			'token' => Jwt::hs256($claims, $config->secret),
+			'exp' => $exp,
+		];
+	}
+
+	/**
+	 * Subscription token for a direct-message channel, only for a CURRENT recipient (the visitor).
+	 *
+	 * Accepts the visitor's own ConversationUser row (what conversation_view already has as $userConv:
+	 * the core loads it with ConversationUserFinder::forUser($visitor), so it proves current
+	 * participation with no extra query) or a ConversationMaster, checked with the core
+	 * ConversationMaster::canView() (= the visitor has a ConversationUser row, which exists exactly while
+	 * the recipient_state is 'active': ConversationRecipient::_postSave).  When the Recipients relation
+	 * for the visitor is already loaded, its state must also be 'active'.
+	 *
+	 * @param ConversationMaster|ConversationUser|mixed $conversation
+	 */
+	public static function dm($conversation, ?Config $config = null): ?array
+	{
+		$config = $config ?: Config::get();
+		$user = \XF::visitor();
+		$userId = (int) $user->user_id;
+		if (!$config->liveDm || !$userId)
+		{
+			return null;
+		}
+
+		if ($conversation instanceof ConversationUser)
+		{
+			if ((int) $conversation->owner_user_id !== $userId || !$conversation->conversation_id || !$conversation->exists())
+			{
+				return null;
+			}
+			$conversationId = (int) $conversation->conversation_id;
+		}
+		else if ($conversation instanceof ConversationMaster)
+		{
+			if (!$conversation->conversation_id || !$conversation->canView())
+			{
+				return null;
+			}
+			if ($conversation->isRelationHydrated('Recipients'))
+			{
+				$recipient = $conversation->Recipients[$userId] ?? null;
+				if ($recipient && $recipient->recipient_state !== 'active')
+				{
+					return null;
+				}
+			}
+			$conversationId = (int) $conversation->conversation_id;
+		}
+		else
+		{
+			return null;
+		}
+
+		$channel = $config->dmChannel($conversationId);
+		$now = \XF::$time;
+		$exp = $now + $config->tokenTtl;
+		$claims = [
+			'sub' => (string) $userId,
 			'channel' => $channel,
 			'iat' => $now,
 			'exp' => $exp,

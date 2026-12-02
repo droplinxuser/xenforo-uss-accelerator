@@ -23,6 +23,73 @@ units={{ phrase('units_seconds') }}</edit_format_params>
     <default_value>1</default_value>
     <relation group_id="ussAccelerator" display_order="100"/>
   </option>
+  <option option_id="ussAccLiveDm" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="355"/>
+  </option>
+  <option option_id="ussAccLiveDmSeen" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="357"/>
+  </option>
+  <option option_id="ussAccLiveFetchPerMinute" edit_format="spinbox" data_type="unsigned_integer" advanced="1">
+    <default_value>60</default_value>
+    <edit_format_params>min=0
+max=600</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="370"/>
+  </option>
+  <option option_id="ussAccLivePresence" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="365"/>
+  </option>
+  <option option_id="ussAccLiveThreads" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="350"/>
+  </option>
+  <option option_id="ussAccLiveTyping" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="360"/>
+  </option>
+  <option option_id="ussAccLiveDesktop" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>0</default_value>
+    <relation group_id="ussAccelerator" display_order="392"/>
+  </option>
+  <option option_id="ussAccLiveSound" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>0</default_value>
+    <relation group_id="ussAccelerator" display_order="390"/>
+  </option>
+  <option option_id="ussAccLiveToast" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="380"/>
+  </option>
+  <option option_id="ussAccLiveToastAvatar" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="386"/>
+  </option>
+  <option option_id="ussAccLiveToastDuration" edit_format="spinbox" data_type="positive_integer" advanced="0">
+    <default_value>8</default_value>
+    <edit_format_params>min=2
+max=60
+units={{ phrase('units_seconds') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="384"/>
+  </option>
+  <option option_id="ussAccLiveToastPosition" edit_format="radio" data_type="string" advanced="0">
+    <default_value>bottom-right</default_value>
+    <edit_format_params>top-right={{ phrase('uss_acc_live_toast_top_right') }}
+bottom-right={{ phrase('uss_acc_live_toast_bottom_right') }}
+bottom-left={{ phrase('uss_acc_live_toast_bottom_left') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="382"/>
+  </option>
+  <option option_id="ussAccMessenger" edit_format="radio" data_type="string" advanced="0">
+    <default_value>realtime</default_value>
+    <edit_format_params>realtime={{ phrase('uss_acc_messenger_mode_realtime') }}
+always={{ phrase('uss_acc_messenger_mode_always') }}
+off={{ phrase('uss_acc_messenger_mode_off') }}</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="400"/>
+  </option>
+  <option option_id="ussAccMessengerEnterSend" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>1</default_value>
+    <relation group_id="ussAccelerator" display_order="410"/>
+  </option>
   <option option_id="ussAccRealtime" edit_format="onoff" data_type="boolean" advanced="0">
     <default_value>0</default_value>
     <relation group_id="ussAccelerator" display_order="300"/>
@@ -37,7 +104,7 @@ units={{ phrase('units_seconds') }}</edit_format_params>
   </option>
   <option option_id="ussAccRealtimeChannelPrefix" edit_format="textbox" data_type="string" advanced="1">
     <default_value>xf</default_value>
-    <relation group_id="ussAccelerator" display_order="360"/>
+    <relation group_id="ussAccelerator" display_order="346"/>
   </option>
   <option option_id="ussAccRealtimeSecret" edit_format="textbox" data_type="string" advanced="0">
     <default_value></default_value>
@@ -45,7 +112,7 @@ units={{ phrase('units_seconds') }}</edit_format_params>
   </option>
   <option option_id="ussAccRealtimeThreads" edit_format="onoff" data_type="boolean" advanced="0">
     <default_value>1</default_value>
-    <relation group_id="ussAccelerator" display_order="370"/>
+    <relation group_id="ussAccelerator" display_order="348"/>
   </option>
   <option option_id="ussAccRealtimeTokenTtl" edit_format="spinbox" data_type="positive_integer" advanced="1">
     <default_value>3600</default_value>
@@ -53,7 +120,7 @@ units={{ phrase('units_seconds') }}</edit_format_params>
 max=86400
 step=60
 units={{ phrase('units_seconds') }}</edit_format_params>
-    <relation group_id="ussAccelerator" display_order="350"/>
+    <relation group_id="ussAccelerator" display_order="344"/>
   </option>
   <option option_id="ussAccRealtimeWsUrl" edit_format="textbox" data_type="string" advanced="0">
     <default_value></default_value>
@@ -117,6 +184,11 @@ max=1000</edit_format_params>
   <option option_id="ussAccSpaStyleIds" edit_format="textbox" data_type="string" advanced="0">
     <default_value></default_value>
     <relation group_id="ussAccelerator" display_order="240"/>
+  </option>
+  <option option_id="ussAccSpaRegion" edit_format="textbox" data_type="string" advanced="1">
+    <default_value>.p-body-inner</default_value>
+    <edit_format_params>rows=3</edit_format_params>
+    <relation group_id="ussAccelerator" display_order="245"/>
   </option>
   <option option_id="ussAccSpaPageChangeJs" edit_format="textbox" data_type="string" advanced="1">
     <default_value></default_value>

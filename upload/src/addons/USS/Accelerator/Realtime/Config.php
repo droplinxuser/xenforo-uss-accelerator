@@ -23,8 +23,31 @@ final class Config
 	/** @var bool */
 	public $enabled = false;
 
-	/** @var bool */
+	/**
+	 * Thread channel in use at all: the new-replies notice (ussAccRealtimeThreads) or live threads
+	 * (ussAccLiveThreads).  Gates thread subscription tokens and the `post` event.
+	 *
+	 * @var bool
+	 */
 	public $threads = false;
+
+	/** @var bool live threads (1.1.0): post_edit, post_state and react events, the live/post route */
+	public $liveThreads = false;
+
+	/** @var bool live direct messages (1.1.0): dm channel tokens, dm / dm_edit / react / dm_new events */
+	public $liveDm = false;
+
+	/** @var bool dm_read events ("Seen" receipts); only with $liveDm */
+	public $dmSeen = false;
+
+	/** @var bool clients may publish {t:'typing'} (client-side only, no PHP) */
+	public $typing = false;
+
+	/** @var bool the Activity block reads Centrifugo presence (client-side only, no PHP) */
+	public $presence = false;
+
+	/** @var int live HTML fetches per member per minute (uss-acc/live/*); 0 = no limit */
+	public $fetchPerMinute = 60;
 
 	/** @var string */
 	public $wsUrl = '';
@@ -108,19 +131,32 @@ final class Config
 			$c->tokenTtl = max(300, min(86400, $ttl ?: 3600));
 
 			$prefix = isset($options->ussAccRealtimeChannelPrefix) ? trim((string) $options->ussAccRealtimeChannelPrefix) : '';
-			// Centrifugo namespace names: ^[-a-zA-Z0-9_.]{2,}$
-			$c->prefix = preg_match('/^[-a-zA-Z0-9_.]{2,64}$/', $prefix) ? $prefix : 'xf';
+			// Centrifugo v6 namespace names: ^[-a-zA-Z0-9_]{2,}$ (no dot, docs: server/channels)
+			$c->prefix = preg_match('/^[-a-zA-Z0-9_]{2,64}$/', $prefix) ? $prefix : 'xf';
 
 			$master = !isset($options->ussAccEnabled) || !empty($options->ussAccEnabled);
 			$c->enabled = $master
 				&& !empty($options->ussAccRealtime)
 				&& $c->secret !== '';
-			$c->threads = $c->enabled && !empty($options->ussAccRealtimeThreads);
+			$c->liveThreads = $c->enabled && !empty($options->ussAccLiveThreads);
+			$c->threads = $c->enabled && (!empty($options->ussAccRealtimeThreads) || $c->liveThreads);
+			$c->liveDm = $c->enabled && !empty($options->ussAccLiveDm);
+			// options added in 1.1.0 default to on when the option row is missing (upgrade in progress)
+			$c->dmSeen = $c->liveDm && (!isset($options->ussAccLiveDmSeen) || !empty($options->ussAccLiveDmSeen));
+			$c->typing = $c->enabled && (!isset($options->ussAccLiveTyping) || !empty($options->ussAccLiveTyping));
+			$c->presence = $c->enabled && (!isset($options->ussAccLivePresence) || !empty($options->ussAccLivePresence));
+			$perMinute = isset($options->ussAccLiveFetchPerMinute) ? (int) $options->ussAccLiveFetchPerMinute : 60;
+			$c->fetchPerMinute = max(0, min(600, $perMinute));
 		}
 		catch (\Throwable $e)
 		{
 			$c->enabled = false;
 			$c->threads = false;
+			$c->liveThreads = false;
+			$c->liveDm = false;
+			$c->dmSeen = false;
+			$c->typing = false;
+			$c->presence = false;
 			\XF::logException($e, false, 'USS Accelerator: ');
 		}
 
@@ -193,5 +229,14 @@ final class Config
 	{
 		// Needs a subscription token (no allow_subscribe_* option on the namespace).
 		return $this->prefix . ':thread_' . $threadId;
+	}
+
+	/**
+	 * Direct-message channel.  Needs a subscription token, issued only to a current recipient
+	 * (Tokens::dm); every subscriber can see the others' read state and typing on it.
+	 */
+	public function dmChannel(int $conversationId): string
+	{
+		return $this->prefix . ':dm_' . $conversationId;
 	}
 }

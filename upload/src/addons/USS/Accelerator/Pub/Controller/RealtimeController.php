@@ -4,6 +4,7 @@ namespace USS\Accelerator\Pub\Controller;
 
 use USS\Accelerator\Realtime\Config;
 use USS\Accelerator\Realtime\Tokens;
+use XF\Entity\ConversationMaster;
 use XF\Entity\Thread;
 use XF\Mvc\ParameterBag;
 use XF\Mvc\Reply\AbstractReply;
@@ -17,8 +18,11 @@ use function array_slice, count;
  * Members only.  CSRF is enforced by Mvc\Controller::preDispatch() -> checkCsrfIfNeeded() for every
  * non-GET request (Controller.php:137-166); the client sends _xfToken through XF.ajax.
  *
- * Input:  thread_ids[] (optional, max 20) - threads whose subscription token should be renewed.
- * Output: {status:'ok', ussRt:{tok, exp, now, threads:{<id>:{channel, token, exp}}}} (+ XF's visitor counts,
+ * Input:  thread_ids[] (optional, max 20) - threads whose subscription token should be renewed;
+ *         dm_ids[] (optional, max 50) - conversations whose dm channel token should be renewed or issued
+ *         (only for current recipients, Tokens::dm).
+ * Output: {status:'ok', ussRt:{tok, exp, now, threads:{<id>:{channel, token, exp}}, dms:{<id>:{channel, token, exp}}}}
+ *         (+ XF's visitor counts,
  * Mvc\Renderer\Json::addDefaultJsonParams; the client applies them as a catch-up after a reconnect).
  *
  * Rate limit (DESIGN.md B3.17): done in nginx with limit_req before PHP, keyed per session cookie
@@ -29,7 +33,10 @@ use function array_slice, count;
  */
 class RealtimeController extends AbstractController
 {
-	private const MAX_THREADS = 20;
+	private const int MAX_THREADS = 20;
+
+	/** The Messenger list subscribes to the dm channels of its loaded rows. */
+	private const int MAX_DMS = 50;
 
 	public function actionToken(ParameterBag $params)
 	{
@@ -84,6 +91,38 @@ class RealtimeController extends AbstractController
 			}
 		}
 
+		$dms = [];
+		if ($config->liveDm)
+		{
+			$dmIds = $this->filter('dm_ids', 'array-uint');
+			$dmIds = array_slice(array_values(array_unique(array_filter($dmIds))), 0, self::MAX_DMS);
+
+			if (count($dmIds))
+			{
+				// One query: the masters with the visitor's own ConversationUser and recipient rows, so
+				// ConversationMaster::canView() (isset(Users[visitor])) needs no further query.
+				$with = [
+					'Users|' . $visitor->user_id,
+					'Recipients|' . $visitor->user_id,
+				];
+
+				/** @var \XF\Mvc\Entity\AbstractCollection<ConversationMaster> $found */
+				$found = $this->em()->findByIds(ConversationMaster::class, $dmIds, $with);
+				foreach ($found AS $conversation)
+				{
+					$sub = Tokens::dm($conversation, $config);
+					if ($sub)
+					{
+						$dms[(string) $conversation->conversation_id] = [
+							'channel' => $sub['channel'],
+							'token' => $sub['token'],
+							'exp' => $sub['exp'],
+						];
+					}
+				}
+			}
+		}
+
 		$reply = $this->message('');
 		$reply->setJsonParam('ussRt', [
 			'tok' => $conn['token'],
@@ -91,6 +130,7 @@ class RealtimeController extends AbstractController
 			'now' => \XF::$time,
 			// a JSON object even when empty, so the client can always index it
 			'threads' => $threads ?: new \stdClass(),
+			'dms' => $dms ?: new \stdClass(),
 		]);
 
 		return $reply;

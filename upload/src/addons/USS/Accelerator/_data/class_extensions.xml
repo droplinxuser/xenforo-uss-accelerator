@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <class_extensions>
+  <extension from_class="XF\Entity\ConversationMessage" to_class="USS\Accelerator\XF\Entity\ConversationMessage" execute_order="10" active="1"/>
+  <extension from_class="XF\Entity\ConversationRecipient" to_class="USS\Accelerator\XF\Entity\ConversationRecipient" execute_order="10" active="1"/>
   <extension from_class="XF\Entity\ConversationUser" to_class="USS\Accelerator\XF\Entity\ConversationUser" execute_order="10" active="1"/>
   <extension from_class="XF\Entity\Post" to_class="USS\Accelerator\XF\Entity\Post" execute_order="10" active="1"/>
   <extension from_class="XF\Repository\SessionActivityRepository" to_class="USS\Accelerator\XF\Repository\SessionActivityRepository" execute_order="10" active="1"/>
