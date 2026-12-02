@@ -290,6 +290,8 @@
 		const RETRY_MIN = 300
 		const RETRY_MAX = 800
 		const ANCHOR_THROTTLE = 1500 // WebKit limits history.replaceState() calls per 30 s
+		// back / forward: how long the restored message / row is kept in place while the page settles
+		const ANCHOR_HOLD = 5000
 		const MAX_REDIRECTS = 3
 		const REQUEST_TIMEOUT = 20000
 		// CSS / JS loading before the swap; XF.Loader never reports a failed css.php fetch
@@ -312,6 +314,7 @@
 		const JS_TYPE = /^(?:text\/javascript|text\/ecmascript|application\/javascript|application\/ecmascript|module)$/i
 		const OPT_OUT = '[data-uss-spa="false"], [data-uss-spa="off"]'
 		const AD_SLOT = '[data-uss-ad]'
+		const PAGE_CSS = 'data-uss-page-css'
 
 		// route prefixes (relative to the board root) that are never SPA navigations: auth, state
 		// changes, the ACP, choosers that need a full reload, payments and non-page resources
@@ -1289,7 +1292,7 @@
 		{
 			try
 			{
-				XF.flashMessage(XF.phrase('uss_acc_offline', null, 'You appear to be offline.'), 3000)
+				XF.flashMessage(XF.phrase('uss_acc_offline'), 3000)
 			}
 			catch (e)
 			{
@@ -1571,6 +1574,7 @@
 					Array.from(record.addedNodes).forEach(node =>
 					{
 						if (node !== extra && node.parentNode === head && isStylesheet(node)
+							&& !node.hasAttribute(PAGE_CSS)
 							&& (extra.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING))
 						{
 							head.insertBefore(node, extra)
@@ -1587,6 +1591,60 @@
 				fix(observer.takeRecords())
 				observer.disconnect()
 			}
+		}
+
+		/**
+		 * A page's inline CSS (<xf:css> bodies) belongs to that page only.  A full load puts it in
+		 * <style> elements right after the last CSS link (Mvc/Renderer/Html.php:128-135); setupHtmlInsert
+		 * would append a frame's cssInline to <head> for good (core.js:2385-2393), so one page's
+		 * overrides (e.g. a page node hiding .p-description) applied to every later SPA page.  The cold
+		 * page's run is marked here, a frame's is added marked, and the swap removes the page left's.
+		 */
+		const lastCssLink = () =>
+		{
+			const links = document.head ? document.head.querySelectorAll('link[rel="stylesheet"][href*="css.php"]') : []
+			return links.length ? links[links.length - 1] : null
+		}
+
+		const markColdPageCss = () =>
+		{
+			const link = lastCssLink()
+			let node = link ? link.nextElementSibling : null
+			while (node && node.nodeName === 'STYLE' && !node.attributes.length)
+			{
+				node.setAttribute(PAGE_CSS, '')
+				node = node.nextElementSibling
+			}
+		}
+
+		const addPageCss = cssInline =>
+		{
+			if (!Array.isArray(cssInline) || !cssInline.length || !document.head)
+			{
+				return []
+			}
+
+			let after = lastCssLink()
+			return cssInline.map(css =>
+			{
+				const style = document.createElement('style')
+				style.setAttribute(PAGE_CSS, '')
+				style.textContent = css
+				document.head.insertBefore(style, after ? after.nextSibling : null)
+				after = style
+				return style
+			})
+		}
+
+		const removeStalePageCss = keep =>
+		{
+			document.head.querySelectorAll('style[' + PAGE_CSS + ']').forEach(style =>
+			{
+				if (keep.indexOf(style) === -1)
+				{
+					style.remove()
+				}
+			})
 		}
 
 		/**
@@ -1801,6 +1859,28 @@
 				{
 					lateUninstall()
 					lateUninstall = null
+				}
+			}
+		}
+
+		/**
+		 * XF.setupHtmlInsert runs a frame's inline scripts with a direct eval() inside strict-mode
+		 * core.js, so sloppy page code throws there: AdSense's `(adsbygoogle = window.adsbygoogle ||
+		 * []).push({})` is a ReferenceError until adsbygoogle.js has loaded, and that error, after
+		 * the swap, ended the navigation in a full reload.  As on a full load, run each one as a
+		 * non-strict global script (indirect eval) and do not let an error in one stop the others.
+		 */
+		const runInlineScripts = scripts =>
+		{
+			for (const code of scripts)
+			{
+				try
+				{
+					(0, eval)(String(code)) // eslint-disable-line no-eval
+				}
+				catch (e)
+				{
+					console.error(e)
 				}
 			}
 		}
@@ -2648,6 +2728,91 @@
 		}
 
 		/**
+		 * Keeps a back / forward position on its saved message / row while the page settles.  Ad
+		 * slots (AdSense opens a slot to ~280 px, then collapses it when unfilled), widgets, images
+		 * and embeds above it change its offset after the swap, and the browser's own scroll
+		 * anchoring moves scrollY by itself, choosing its own node (often inside the message above),
+		 * so a scrollY that moved is no sign that the visitor scrolled.  Applies the position again
+		 * after every size change of the page for ANCHOR_HOLD ms (in the same frame as the change,
+		 * before paint); stops at the visitor's first wheel / touch / key / mouse press (a scrollbar
+		 * drag starts with mousedown) or once another page is swapped in.
+		 */
+		const holdAnchor = options =>
+		{
+			const page = pageSeq
+			const inputs = ['wheel', 'touchstart', 'keydown', 'mousedown']
+			let stopped = false
+			let observer = null
+			let timer = null
+
+			const apply = () =>
+			{
+				if (stopped)
+				{
+					return
+				}
+				if (page !== pageSeq)
+				{
+					stop()
+					return
+				}
+				restoreScroll(options)
+			}
+
+			const stop = () =>
+			{
+				if (stopped)
+				{
+					return
+				}
+				stopped = true
+				clearTimeout(timer)
+				if (observer)
+				{
+					observer.disconnect()
+				}
+				inputs.forEach(name => window.removeEventListener(name, stop, true))
+				document.body.removeEventListener('xf:layout', apply)
+				window.removeEventListener('load', onLoad)
+			}
+
+			// a document still loading (restoreOnLoad) is held until ANCHOR_HOLD after its load event
+			const onLoad = () =>
+			{
+				apply()
+				if (!stopped)
+				{
+					clearTimeout(timer)
+					timer = setTimeout(stop, ANCHOR_HOLD)
+				}
+			}
+
+			inputs.forEach(name => window.addEventListener(name, stop, { capture: true, passive: true }))
+			document.body.addEventListener('xf:layout', apply)
+			if (typeof ResizeObserver === 'function')
+			{
+				observer = new ResizeObserver(apply)
+				observer.observe(document.documentElement)
+				const body = pageBody()
+				if (body)
+				{
+					observer.observe(body)
+				}
+			}
+			if (document.readyState === 'complete')
+			{
+				timer = setTimeout(stop, ANCHOR_HOLD)
+			}
+			else
+			{
+				window.addEventListener('load', onLoad, { once: true })
+				timer = setTimeout(stop, REQUEST_TIMEOUT)
+			}
+
+			return { apply, stop }
+		}
+
+		/**
 		 * rememberScroll() sets history.scrollRestoration to "manual" (per entry, and copied to every
 		 * entry pushed from it).  When the document goes away (reload, a normal link, closing the tab)
 		 * the entry on screen gets "auto" back, so a reload or a cross-document back / forward to it
@@ -2800,20 +2965,10 @@
 				return
 			}
 
-			const page = pageSeq
+			// holdAnchor() also re-applies at the load event (images above the anchor) unless the
+			// visitor scrolled; a scrollY compare would mistake the browser's scroll anchoring for that
 			restoreScroll(options)
-
-			if (document.readyState !== 'complete')
-			{
-				const y = window.scrollY
-				window.addEventListener('load', () =>
-				{
-					if (page === pageSeq && Math.abs(window.scrollY - y) < 2)
-					{
-						restoreScroll(options)
-					}
-				}, { once: true })
-			}
+			holdAnchor(options)
 		}
 
 		/**
@@ -2933,14 +3088,17 @@
 		/**
 		 * Puts the new page at its position in the same task as the swap, so the browser never paints
 		 * it at the old page's offset: the saved position on back / forward, else the #hash target,
-		 * else the top.  Returns {target, y} for afterSwap().
+		 * else the top.  Returns {target, y, hold} for afterSwap(); on back / forward, hold keeps the
+		 * position (holdAnchor) from here on, so a visitor's scroll while page scripts load counts.
 		 */
 		const placeScroll = (url, mode, options) =>
 		{
 			let target = null
+			let hold = null
 			if (mode === 'pop')
 			{
 				restoreScroll(options)
+				hold = holdAnchor(options)
 			}
 			else
 			{
@@ -2956,7 +3114,7 @@
 				}
 			}
 
-			return { target, y: window.scrollY }
+			return { target, y: window.scrollY, hold }
 		}
 
 		const afterSwap = (json, url, mode, options, fromCache, newNodes, previousCounter, previousUrl, placed) =>
@@ -3017,12 +3175,13 @@
 			}
 			if (mode === 'pop')
 			{
-				if (untouched)
+				// scrollY alone cannot tell (the browser's scroll anchoring moves it): holdAnchor()
+				// re-applies until the visitor's own input, also when the page still grows (editor,
+				// lazy handlers, ad slots) and a target near the end was clamped
+				if (placed.hold)
 				{
-					restoreScroll(options)
+					placed.hold.apply()
 				}
-				// the page may still grow (editor, lazy handlers): a target near the end was clamped
-				rescrollAfterLayout(() => restoreScroll(options))
 			}
 			else if (anchor)
 			{
@@ -3195,6 +3354,9 @@
 			// so a cached frame can be rendered again
 			const container = XF.extendObject({}, json.html)
 			container.jsInline = Array.isArray(json.html.jsInline) ? json.html.jsInline.slice() : []
+			// marked here rather than by setupHtmlInsert, so the swap can remove the page left's
+			const pageCss = addPageCss(container.cssInline)
+			container.cssInline = []
 
 			const external = extractExternalScripts(container.content)
 			container.content = external.content
@@ -3291,6 +3453,7 @@
 
 						const removed = region.nodes.concat(oldExtras.filter(node => !node.isConnected), orphanMenus)
 						const previousCounter = applyPageState(json.uss, removed)
+						removeStalePageCss(pageCss)
 
 						updateHistory(url, mode)
 						currentUrl = stripHash(url)
@@ -3314,7 +3477,12 @@
 								if (swappedPage === pageSeq)
 								{
 									// inline scripts + jsState, without activating the wrapper
-									withoutDocumentWrite(() => onComplete(true))
+									// (container.jsInline is the array onComplete would eval: empty it first)
+									withoutDocumentWrite(() =>
+									{
+										runInlineScripts(container.jsInline.splice(0))
+										onComplete(true)
+									})
 
 									newNodes.forEach(node =>
 									{
@@ -3833,6 +4001,7 @@
 
 			enabled = true
 
+			markColdPageCss()
 			fireColdNavigated()
 		}
 

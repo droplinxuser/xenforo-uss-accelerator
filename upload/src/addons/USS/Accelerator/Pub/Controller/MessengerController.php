@@ -20,7 +20,7 @@ use XF\Repository\EmbedResolverRepository;
 use XF\Repository\UnfurlRepository;
 use XF\Repository\UserAlertRepository;
 
-use function array_filter, array_keys, array_map, implode, array_slice, array_unique, array_values, count, in_array, is_array, is_string, json_encode, max, mb_strlen, mb_substr, strlen, strtolower, substr, trim;
+use function array_filter, array_keys, array_map, array_slice, array_unique, array_values, count, implode, in_array, is_array, is_string, json_encode, max, mb_strlen, mb_substr, strlen, strtolower, substr, trim;
 
 /**
  * DESIGN.md C2 "Messenger": a two-pane, Telegram-like view over XenForo's own direct messages

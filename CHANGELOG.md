@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.2.0 (unreleased)
+
+Work in progress: not built or released yet. The native shoutbox and the Telegram-style Messenger are still
+to come in this version.
+
+Compatibility with other add-ons and styles (each fix is inert without that product):
+- [XenConcept] Hide BBCode: `xf/action.js` is loaded before its `check-reaction.js`, which extends
+  `XF.Reaction` and threw "Cannot read properties of undefined (reading 'prototype')" for members who
+  cannot react.
+- Styles with cross-document view transitions (`@view-transition { navigation: auto; }`): the transition is
+  switched off for navigations to feeds, attachments, media and downloads, which Chromium aborts with an
+  InvalidStateError page error. The inline script carries `data-cfasync="false"` when Rocket Loader is off.
+- XenFocus: the sticky navigation bar no longer grows by 4px when it sticks, which moved the whole page
+  (new `uss_acc_compat.less`).
+
+GUI fixes:
+- SPA: a page's inline CSS (`<xf:css>` blocks in the head) no longer stays active after navigating away.
+  Before this, visiting a page node with inline CSS hid thread bylines, bookmark links and share buttons on
+  every later page, and the blocks piled up with each visit.
+- SPA: Back near the end of a thread returns to the saved post again instead of about 42px off, when ads or
+  widgets above open during the restore.
+- Live toasts no longer cover the quick reply, the Messenger composer, the focused field or a style's bottom
+  navigation bar. They step aside when there is no clear spot and follow scrolling without lagging.
+- Messenger: opening a chat no longer flashes the global loading bar; it shows only after a delay.
+
+XenForo 2.3 standards:
+- Built-in functions imported with `use function`, `foreach (... AS ...)`, `::class` identifiers.
+- The Post Mover and Thread Merger extensions renamed to MoverService / MergerService, after the classes
+  they extend, and marked `#[\Override]`.
+- Cache access through the PSR-6 adapter used by XF 2.3 core.
+- "Conversation" wording replaced with "direct message" in phrases.
+- Typing names joined with the language's comma separator; core's `close` phrase reused.
+- Buttons use `<xf:button>`; attribute phrases pass through `|for_attr`.
+- Messenger teardown reads the stored editor handler instead of `XF.Element.getHandler()`, which could
+  initialise an editor on a pane being removed.
+- addon.json icon set.
+
 ## 1.1.3 (2026-12-03)
 
 Realtime privacy and permissions:

@@ -2,6 +2,8 @@
 
 namespace USS\Accelerator\Realtime;
 
+use function is_array, is_string, strlen;
+
 /**
  * Feature C settings.  src/config.php wins over the options so secrets can stay out of the database:
  *
@@ -196,15 +198,18 @@ final class Config
 		try
 		{
 			$now = time();
-			$cache = \XF::app()->cache();
+			$cache = \XF::app()->cache('', true, false);
 			if ($cache)
 			{
 				$key = 'uss_acc_rt_secret_errlog';
-				if ($cache->contains($key))
+				if ($cache->hasItem($key))
 				{
 					return;
 				}
-				$cache->save($key, $now, self::SECRET_LOG_SECONDS);
+				$item = $cache->getItem($key);
+				$item->set($now);
+				$item->expiresAfter(self::SECRET_LOG_SECONDS);
+				$cache->save($item);
 			}
 			else
 			{

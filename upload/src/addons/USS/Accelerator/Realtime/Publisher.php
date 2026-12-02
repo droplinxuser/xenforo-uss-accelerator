@@ -4,7 +4,7 @@ namespace USS\Accelerator\Realtime;
 
 use USS\Accelerator\Defer;
 
-use function count;
+use function count, defined, is_array;
 
 /**
  * Collects realtime events during the request and publishes them with ONE Centrifugo server API call
@@ -642,8 +642,8 @@ final class Publisher
 
 		try
 		{
-			$cache = \XF::app()->cache();
-			if ($cache && $cache->contains(self::BREAKER_CACHE_KEY))
+			$cache = \XF::app()->cache('', true, false);
+			if ($cache && $cache->hasItem(self::BREAKER_CACHE_KEY))
 			{
 				self::$downUntil = $now + self::BREAKER_SECONDS;
 				return true;
@@ -663,10 +663,13 @@ final class Publisher
 
 		try
 		{
-			$cache = \XF::app()->cache();
+			$cache = \XF::app()->cache('', true, false);
 			if ($cache)
 			{
-				$cache->save(self::BREAKER_CACHE_KEY, $now, self::BREAKER_SECONDS);
+				$item = $cache->getItem(self::BREAKER_CACHE_KEY);
+				$item->set($now);
+				$item->expiresAfter(self::BREAKER_SECONDS);
+				$cache->save($item);
 			}
 		}
 		catch (\Throwable $ignored)
@@ -689,15 +692,18 @@ final class Publisher
 			}
 			self::$lastLogTime = $now;
 
-			$cache = \XF::app()->cache();
+			$cache = \XF::app()->cache('', true, false);
 			if ($cache)
 			{
 				$key = 'uss_acc_rt_errlog';
-				if ($cache->contains($key))
+				if ($cache->hasItem($key))
 				{
 					return;
 				}
-				$cache->save($key, $now, 60);
+				$item = $cache->getItem($key);
+				$item->set($now);
+				$item->expiresAfter(60);
+				$cache->save($item);
 			}
 
 			\XF::logException($e, false, 'USS Accelerator: ');

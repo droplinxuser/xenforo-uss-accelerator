@@ -145,7 +145,7 @@ final class RenderCache
 	/** Cache context an operator may configure in config.php; falls back to the global cache. */
 	public const string CACHE_CONTEXT = 'ussAccRender';
 
-	public const string DEFAULT_TAGS ='b,i,u,s,color,font,size,url,email,img,quote,code,icode,php,html,plain,list,*,left,center,right,justify,indent,user,attach,media,spoiler,ispoiler,heading,table,tr,th,td,hr';
+	public const string DEFAULT_TAGS = 'b,i,u,s,color,font,size,url,email,img,quote,code,icode,php,html,plain,list,*,left,center,right,justify,indent,user,attach,media,spoiler,ispoiler,heading,table,tr,th,td,hr';
 
 	private static int $hits = 0;
 

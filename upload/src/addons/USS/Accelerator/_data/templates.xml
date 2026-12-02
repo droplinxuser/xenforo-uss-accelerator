@@ -1,5 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <templates>
+  <template type="public" title="uss_acc_compat.less" version_id="1020070" version_string="1.2.0"><![CDATA[// USS Accelerator: compatibility fixes for third-party styles and add-ons, each scoped to that product's own
+// class names, so they do nothing anywhere else.
+
+// XenFocus: the account group shown in the sticky navigation bar is 44px tall and grows the bar from 56px to
+// 60px, moving all content below it by 4px each time the bar sticks or unsticks (layout shift on scroll and
+// on SPA navigation).  The group keeps its height; the extra 2px above and below sit in .p-nav's padding.
+.p-navSticky--primary.is-sticky .focus-wrap-user
+{
+	margin-block: -2px;
+}]]></template>
   <template type="public" title="uss_acc_live.less" version_id="1010370" version_string="1.1.3"><![CDATA[// USS Accelerator live UI (DESIGN.md C2): Activity block, "Seen" receipts, alert toasts.
 // Style auto-adaptation: every colour, font, size, radius, border, shadow and spacing comes from
 // style properties or XF's own mixins; the markup reuses block / block-row / listHeap / avatar /
@@ -154,11 +164,30 @@
 	pointer-events: none;
 	// clear of a sticky header or bottom bar by a transform, not by its inset: the stack glides when
 	// that offset changes (the header sticking while scrolling) instead of jumping and relaying out
-	transition: transform @ussAcc-slide ease-out;
+	transition: transform @ussAcc-slide ease-out, opacity @ussAcc-fade ease-out, visibility @ussAcc-fade;
+
+	// placed by a composer (realtime.js measure): follows it frame by frame, no glide trailing over it
+	&.is-tracking
+	{
+		transition: opacity @ussAcc-fade ease-out, visibility @ussAcc-fade;
+	}
+
+	// no room clear of the field the member is typing in: steps aside at once (no fade over the field)
+	// until there is, then fades back in
+	&.is-yielding
+	{
+		opacity: 0;
+		visibility: hidden;
+		transition: none;
+	}
 
 	@media (prefers-reduced-motion: reduce)
 	{
-		transition: none;
+		&,
+		&.is-tracking
+		{
+			transition: none;
+		}
 	}
 
 	&.ussAcc-toasts--top-right
@@ -486,7 +515,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 						<div class="blockMessage ussAccMsgr-emptyList">{{ phrase('uss_acc_messenger_no_conversations') }}</div>
 					</xf:if>
 					<div class="ussAccMsgr-more js-ussMsgrMore"{{ $list.hasMore ? '' : ' hidden' }}>
-						<button type="button" class="button button--link js-ussMsgrMoreButton">{{ phrase('uss_acc_messenger_load_more') }}</button>
+						<xf:button class="button--link js-ussMsgrMoreButton">{{ phrase('uss_acc_messenger_load_more') }}</xf:button>
 					</div>
 					<div class="ussAccMsgr-searchHead js-ussMsgrSearchHead" hidden>{{ phrase('uss_acc_messenger_more_results') }}</div>
 					<ol class="ussAccMsgr-rows js-ussMsgrSearchRows" hidden></ol>
@@ -595,7 +624,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 				data-lb-id="conversation-{$conversation.conversation_id}"
 				data-lb-universal="{$xf.options.lightBoxUniversal}">
 				<div class="ussAccMsgr-older js-ussMsgrOlder{{ $chat.hasOlder ? '' : ' is-start' }}">
-					<button type="button" class="button button--link ussAccMsgr-olderButton js-ussMsgrOlderButton">{{ phrase('uss_acc_messenger_load_older') }}</button>
+					<xf:button class="button--link ussAccMsgr-olderButton js-ussMsgrOlderButton">{{ phrase('uss_acc_messenger_load_older') }}</xf:button>
 					<span class="ussAccMsgr-startText">{{ phrase('uss_acc_messenger_start_of_conversation') }}</span>
 				</div>
 				<div class="ussAccMsgr-msgs js-ussMsgrMsgs">
@@ -607,11 +636,11 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 					</xf:foreach>
 				</div>
 			</div>
-			<button type="button" class="button ussAccMsgr-jump js-ussMsgrJump" hidden
+			<xf:button class="ussAccMsgr-jump js-ussMsgrJump" hidden="hidden"
 				title="{{ phrase('uss_acc_messenger_jump_to_new')|for_attr }}">
 				<xf:fa icon="fa-arrow-down" /><span class="u-srOnly">{{ phrase('uss_acc_messenger_jump_to_new') }}</span>
 				<span class="badge badge--highlighted ussAccMsgr-jumpCount js-ussMsgrJumpCount" hidden></span>
-			</button>
+			</xf:button>
 		</div>
 
 		<xf:if is="$conversation.canReply()">
@@ -1685,7 +1714,7 @@ grouping are added by messenger.js across pages.</xf:comment>
 						title="{{ date_time($message.message_date)|for_attr }}">{{ time($message.message_date) }}</a>
 					<xf:if is="$isOwn">
 						<span class="ussAccMsgr-ticks js-ussMsgrTicks"
-							title="{{ $isSeen ? phrase('uss_acc_messenger_seen') : phrase('uss_acc_messenger_sent') }}">
+							title="{{ ($isSeen ? phrase('uss_acc_messenger_seen') : phrase('uss_acc_messenger_sent'))|for_attr }}">
 							<xf:fa icon="fa-check" class="ussAccMsgr-tickSent" />
 							<xf:fa icon="fa-check-double" class="ussAccMsgr-tickSeen" />
 						</span>
@@ -1759,7 +1788,10 @@ grouping are added by messenger.js across pages.</xf:comment>
 		</a>
 	</li>
 </xf:macro>]]></template>
-  <template type="public" title="uss_acc_page_js" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:if is="$xf.options.ussAccEnabled AND ($xf.options.ussAccSpa == 'all' OR ($xf.options.ussAccSpa == 'members' AND $xf.visitor.user_id))">
+  <template type="public" title="uss_acc_page_js" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:if is="$xf.options.ussAccEnabled">
+	<xf:css src="uss_acc_compat.less" />
+</xf:if>
+<xf:if is="$xf.options.ussAccEnabled AND ($xf.options.ussAccSpa == 'all' OR ($xf.options.ussAccSpa == 'members' AND $xf.visitor.user_id))">
 	<xf:js src="uss/accelerator/spa.js" min="1" />
 </xf:if>
 <xf:if is="!$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccSpa != 'all' AND $xf.options.ussAccSpeculation != 'off'">

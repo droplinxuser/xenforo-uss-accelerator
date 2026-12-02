@@ -9,7 +9,7 @@ use XF\Mvc\Reply\AbstractReply;
 use XF\Mvc\RouteMatch;
 use XF\Pub\App;
 
-use function array_map, json_encode, preg_replace, strtolower, strval;
+use function array_map, in_array, json_encode, preg_replace, strtolower, strval;
 
 /**
  * Feature B (SPA navigation) listeners.
@@ -145,7 +145,7 @@ class Spa
 					// already there: XF's logout sends "cache" (LoginPlugin::clearSiteData()).
 					$have = (string) $response->header('Clear-Site-Data');
 					$want = $have === '' ? [] : array_map('trim', explode(',', $have));
-					foreach (['"prefetchCache"', '"prerenderCache"'] as $type)
+					foreach (['"prefetchCache"', '"prerenderCache"'] AS $type)
 					{
 						if (!in_array($type, $want, true))
 						{

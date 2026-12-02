@@ -3585,7 +3585,7 @@
 			}
 			else if (names.length > 1 && names.length <= 3)
 			{
-				text = XF.phrase('uss_acc_live_x_are_typing', { '{names}': names.join(', ') })
+				text = XF.phrase('uss_acc_live_x_are_typing', { '{names}': names.join(typeof L.commaSeparator === 'string' ? L.commaSeparator : ', ') })
 			}
 			else if (names.length > 3)
 			{
@@ -5572,75 +5572,148 @@
 
 		const positions = ['top-right', 'bottom-right', 'bottom-left']
 
-		// keep clear of the style's sticky header (top) and the cookie notice / bottom fixer (bottom)
+		// the stack's place: inside the band between the style's navigation / sticky bars (top) and the
+		// cookie notice / bottom fixer (bottom), as near its corner as it fits without covering a composer
+		// the member may use (the quick reply, the Messenger composer, the form of the focused field) in its
+		// column (full width on phones).  A bottom stack moves above or stays below the composer, a top stack
+		// below or above it.  With no room clear of the whole composer (a phone, a tall draft) it keeps clear
+		// of the composer's buttons and the focused field; with no room even for that it steps aside
+		// (is-yielding hides it at once, no fade over the field) until the member scrolls or leaves the field.
+		const isField = el => !!el && el.matches && (el.matches('input:not([type="hidden"]), textarea, select') || el.isContentEditable)
 		const measure = (stack, pos) =>
 		{
-			let offset = 0
-			if (pos.indexOf('top') === 0)
-			{
-				// the navigation bar holds the account, inbox and alerts links: never cover it, stuck or
-				// not (at the top of the page the sticky bar sits below the header); other sticky or fixed
-				// bars only while they are in the top half of the window
-				const half = window.innerHeight / 2
-				for (const el of document.querySelectorAll('.p-nav, .p-navSticky, [data-xf-init~="sticky-header"], .p-staffBar'))
-				{
-					const r = el.getBoundingClientRect()
-					if (!r.height || r.bottom <= 0 || r.top >= half || r.bottom <= offset)
-					{
-						continue
-					}
-					if (!el.matches('.p-nav'))
-					{
-						const style = window.getComputedStyle(el)
-						if (style.position !== 'sticky' && style.position !== 'fixed')
-						{
-							continue
-						}
-					}
-					offset = r.bottom
-				}
-			}
-			else
-			{
-				for (const el of document.querySelectorAll('.u-bottomFixer'))
-				{
-					const r = el.getBoundingClientRect()
-					if (r.height && r.bottom >= window.innerHeight - 1)
-					{
-						offset = Math.max(offset, window.innerHeight - r.top)
-					}
-				}
-			}
-			// never over a composer's submit buttons: the quick reply's button group, the Messenger
-			// composer, and the buttons of the form holding the focused editor or field, while they are
-			// in the toast's half of the window and column (a top stack is full width on phones): a top
-			// stack moves below them, a bottom stack above them
 			const top = pos.indexOf('top') === 0
-			const obstacles = new Set(document.querySelectorAll('.js-quickReply .formButtonGroup, .js-ussMsgrComposer'))
-			const active = document.activeElement
-			if (active && active !== document.body && active.closest)
-			{
-				const form = active.closest('form')
-				const group = form ? form.querySelector('.formButtonGroup') : null
-				if (group)
-				{
-					obstacles.add(group)
-				}
-			}
-			const col = stack.getBoundingClientRect()
-			const half = window.innerHeight / 2
-			for (const el of obstacles)
+			const vh = window.innerHeight
+			const half = vh / 2
+			let minY = 0
+			let maxY = vh
+			// the navigation bar holds the account, inbox and alerts links: never cover it, stuck or not (at
+			// the top of the page the sticky bar sits below the header); other sticky or fixed bars only
+			// while they are in the top half of the window
+			for (const el of document.querySelectorAll('.p-nav, .p-navSticky, [data-xf-init~="sticky-header"], .p-staffBar'))
 			{
 				const r = el.getBoundingClientRect()
-				if (!r.height || r.top >= window.innerHeight || r.bottom <= 0
-					|| (top ? r.top >= half : r.bottom <= half)
-					|| r.right <= col.left || r.left >= col.right)
+				if (!r.height || r.bottom <= 0 || r.top >= half || r.bottom <= minY)
 				{
 					continue
 				}
-				offset = Math.max(offset, top ? r.bottom : window.innerHeight - r.top)
+				if (!el.matches('.p-nav'))
+				{
+					const style = window.getComputedStyle(el)
+					if (style.position !== 'sticky' && style.position !== 'fixed')
+					{
+						continue
+					}
+				}
+				minY = r.bottom
 			}
-			stack.style.setProperty('--ussAcc-toast-offset', Math.max(0, Math.round(offset)) + 'px')
+			const col = stack.getBoundingClientRect()
+			// a bar fixed or stuck to the bottom of the window in the stack's column: the cookie notice
+			// (.u-bottomFixer) and a style's own bottom navigation (XenFocus .mobile-navigation-bar on phones)
+			const bars = new Set(document.querySelectorAll('.u-bottomFixer'))
+			if (typeof document.elementsFromPoint === 'function')
+			{
+				for (const x of [col.left + 2, col.right - 2])
+				{
+					for (const el of document.elementsFromPoint(x, vh - 2))
+					{
+						if (!stack.contains(el) && el !== document.body && el !== document.documentElement)
+						{
+							const p = window.getComputedStyle(el).position
+							if (p === 'fixed' || p === 'sticky')
+							{
+								bars.add(el)
+							}
+						}
+					}
+				}
+			}
+			for (const el of bars)
+			{
+				const r = el.getBoundingClientRect()
+				if (r.height && r.bottom >= vh - 1 && r.top > half && r.right > col.left && r.left < col.right)
+				{
+					maxY = Math.min(maxY, r.top)
+				}
+			}
+
+			const composers = new Set(document.querySelectorAll('form.js-quickReply, .js-ussMsgrComposer'))
+			const keep = new Set(document.querySelectorAll('.js-quickReply .formButtonGroup, .js-ussMsgrComposer .ussAccMsgr-composerBar'))
+			let focused = null
+			const active = document.activeElement
+			if (isField(active) && !stack.contains(active))
+			{
+				focused = active.closest('.fr-box') || active
+				keep.add(focused)
+				const form = active.closest('form')
+				// a form taller than the window (a full editor page) cannot be avoided: only its field
+				composers.add(form && form.getBoundingClientRect().height < (maxY - minY) / 2 ? form : focused)
+				const group = form ? form.querySelector('.formButtonGroup, .ussAccMsgr-composerBar') : null
+				if (group)
+				{
+					keep.add(group)
+				}
+			}
+
+			const cs = window.getComputedStyle(stack)
+			const gap = parseFloat(top ? cs.top : cs.bottom) || 0
+			const h = stack.offsetHeight
+			const lo = minY + gap
+			const hi = maxY - gap
+			const blocks = list =>
+			{
+				const out = []
+				for (const el of list)
+				{
+					const r = el.getBoundingClientRect()
+					if (r.height && r.bottom > lo - gap && r.top < hi + gap && r.right > col.left && r.left < col.right)
+					{
+						out.push([r.top - gap, r.bottom + gap])
+					}
+				}
+				return out.sort((a, b) => a[0] - b[0])
+			}
+			// the offset of the free run nearest the stack's corner that holds it, or null
+			const place = list =>
+			{
+				const runs = []
+				let a = lo
+				for (const [s, e] of blocks(list))
+				{
+					if (s > a)
+					{
+						runs.push([a, Math.min(s, hi)])
+					}
+					a = Math.max(a, e)
+				}
+				runs.push([a, hi])
+				const fit = runs.filter(([s, e]) => e - s >= h)
+				if (!fit.length)
+				{
+					return null
+				}
+				return top ? fit[0][0] - gap : vh - gap - fit[fit.length - 1][1]
+			}
+
+			const base = top ? minY : vh - maxY
+			let offset = place(composers)
+			if (offset === null)
+			{
+				offset = place(keep)
+			}
+			const yielding = offset === null && !!focused
+			if (offset === null)
+			{
+				offset = base
+			}
+			offset = Math.max(0, Math.round(offset))
+			// a move caused by a composer follows it at once (a glide would trail across its buttons while the
+			// page scrolls); only the sticky header or bottom bar settling glides
+			const bound = offset !== Math.max(0, Math.round(base))
+			stack.classList.toggle('is-tracking', bound || stack.ussAccBound === true)
+			stack.ussAccBound = bound
+			stack.classList.toggle('is-yielding', yielding)
+			stack.style.setProperty('--ussAcc-toast-offset', offset + 'px')
 		}
 
 		// while a toast shows, the page scrolls, resizes and moves focus under it: measure again
@@ -5674,6 +5747,10 @@
 			remeasureBound = true
 			window.addEventListener('scroll', remeasure, { passive: true })
 			window.addEventListener('resize', remeasure, { passive: true })
+			if (window.visualViewport)
+			{
+				window.visualViewport.addEventListener('resize', remeasure, { passive: true })
+			}
 			document.addEventListener('focusin', remeasure)
 			document.addEventListener('focusout', remeasure)
 			document.addEventListener('input', remeasure, { passive: true })
@@ -5694,6 +5771,11 @@
 				stack.setAttribute('role', 'status')
 				stack.setAttribute('aria-live', 'polite')
 				document.body.appendChild(stack)
+				// a toast added, removed or wrapping onto more lines changes the room it needs
+				if (typeof ResizeObserver === 'function')
+				{
+					new ResizeObserver(remeasure).observe(stack)
+				}
 			}
 			return stack
 		}
@@ -5739,20 +5821,7 @@
 		{
 			const pos = positions.includes(U.toastPos) ? U.toastPos : 'bottom-right'
 			const stack = getStack(pos)
-			if (!stack.firstElementChild)
-			{
-				// a new or empty stack takes its place at once (its offset may be 0 or stale): only the toast's
-				// own small rise animates, never a slide of the whole stack across the quick reply
-				stack.style.transition = 'none'
-				measure(stack, pos)
-				void stack.offsetHeight
-				stack.style.transition = ''
-			}
-			else
-			{
-				measure(stack, pos)
-			}
-			bindRemeasure()
+			const fresh = !stack.firstElementChild
 
 			if (U.toastAvatar === false || U.toastAvatar === 0)
 			{
@@ -5798,8 +5867,8 @@
 			// compact: a small × in the top corner; the footer only exists for the desktop-notification offer
 			const close = createEl('button', 'ussAcc-toast-close')
 			close.type = 'button'
-			close.setAttribute('aria-label', XF.phrase('uss_acc_live_close'))
-			close.title = XF.phrase('uss_acc_live_close')
+			close.setAttribute('aria-label', XF.phrase('close'))
+			close.title = XF.phrase('close')
 			const x = createEl('span', '', '×')
 			x.setAttribute('aria-hidden', 'true')
 			close.appendChild(x)
@@ -5827,6 +5896,21 @@
 			{
 				leaveToast(stack, pos.indexOf('top') === 0 ? live[i] : live[live.length - 1 - i])
 			}
+			// measured with the new toast in it (the room it needs includes it).  A new or empty stack takes
+			// its place at once (its offset may be 0 or stale): only the toast's own small rise animates, never
+			// a slide of the whole stack across the quick reply
+			if (fresh)
+			{
+				stack.style.transition = 'none'
+				measure(stack, pos)
+				void stack.offsetHeight
+				stack.style.transition = ''
+			}
+			else
+			{
+				measure(stack, pos)
+			}
+			bindRemeasure()
 
 			XF.activate(item)
 

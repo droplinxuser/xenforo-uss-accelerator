@@ -50,6 +50,7 @@
 	const SEARCH_SERVER_MS = 400
 	const ACTION_TTL_MS = 10 * 60 * 1000
 	const SEND_WAIT_MS = 3000 // Enter before XF.AjaxSubmit (lazy xf/form.js) has bound: wait this long at most
+	const PROGRESS_DELAY = 300 // XF's global action indicator only for a request slower than this
 	const FADE_MS = 150
 
 	const rtApi = () =>
@@ -115,7 +116,9 @@
 		{
 			try
 			{
-				const handler = XF.Element.getHandler(el, 'editor')
+				// the stored handler only: XF.Element.getHandler() would initialise an editor that never started
+				const handlers = XF.DataStore.get(el, 'xf-element-handlers')
+				const handler = handlers ? handlers.editor || null : null
 				const ed = handler ? handler.ed : null
 				if (!ed || typeof ed.destroy !== 'function' || ed.destrying)
 				{
@@ -278,18 +281,37 @@
 	}
 
 	/**
-	 * User-initiated GET: XF shows its usual error overlay on failure.
+	 * User-initiated GET: XF shows its usual error overlay on failure.  The pane shows its own loading
+	 * state, so XF's global action indicator only appears when the request takes longer than
+	 * PROGRESS_DELAY (as for SPA navigations): no bar flash on a fast chat open.
 	 */
 	const loudGet = async (url, data, signal) =>
 	{
-		const options = { skipDefaultSuccess: true }
+		const options = { skipDefaultSuccess: true, global: false }
 		if (signal)
 		{
 			options.signal = signal
 		}
-		const res = await XF.ajax('get', url, data || {}, null, options)
-		const json = res && res.data
-		return (json && typeof json === 'object' && json.status === 'ok') ? json : null
+		let progressShown = false
+		const progressTimer = setTimeout(() =>
+		{
+			progressShown = true
+			XF.trigger(document, 'xf:action-start')
+		}, PROGRESS_DELAY)
+		try
+		{
+			const res = await XF.ajax('get', url, data || {}, null, options)
+			const json = res && res.data
+			return (json && typeof json === 'object' && json.status === 'ok') ? json : null
+		}
+		finally
+		{
+			clearTimeout(progressTimer)
+			if (progressShown)
+			{
+				XF.trigger(document, 'xf:action-stop')
+			}
+		}
 	}
 
 	const formOf = pairs =>
@@ -375,18 +397,12 @@
 
 	class Messenger
 	{
-		constructor (root)
+		constructor (root, options)
 		{
 			this.root = root
-			this.cfg = {}
-			try
-			{
-				this.cfg = JSON.parse(root.getAttribute('data-uss-msgr') || '{}') || {}
-			}
-			catch (e)
-			{
-				this.cfg = {}
-			}
+			// data-uss-msgr, data-cursor-date, data-cursor-id, data-has-more, parsed by XF.applyDataOptions()
+			options = options || {}
+			this.cfg = (options.ussMsgr && typeof options.ussMsgr === 'object') ? options.ussMsgr : {}
 			if (this.cfg.phrases && typeof this.cfg.phrases === 'object')
 			{
 				const phrases = {}
@@ -409,9 +425,9 @@
 			this.chatEl = root.querySelector('.js-ussMsgrChat')
 
 			this.listCursor = {
-				date: toInt(root.getAttribute('data-cursor-date')),
-				id: toInt(root.getAttribute('data-cursor-id')),
-				more: root.getAttribute('data-has-more') === '1',
+				date: toInt(options.cursorDate),
+				id: toInt(options.cursorId),
+				more: !!options.hasMore,
 			}
 
 			this.offs = []
@@ -2547,6 +2563,11 @@
 			{
 				body.textContent = text || XF.phrase('uss_acc_messenger_sending')
 			}
+			// the pending bubble is this send's progress: no global action bar flash per message
+			if (e.ajaxOptions)
+			{
+				e.ajaxOptions.global = false
+			}
 			chat.msgsEl.append(pending)
 			chat.sending = pending
 			this.regroup()
@@ -3080,7 +3101,12 @@
 	}
 
 	XF.UssAcc.Messenger = XF.Element.newHandler({
-		options: {},
+		options: {
+			ussMsgr: {},
+			cursorDate: 0,
+			cursorId: 0,
+			hasMore: false,
+		},
 
 		init ()
 		{
@@ -3090,7 +3116,7 @@
 			}
 			try
 			{
-				this.messenger = new Messenger(this.target)
+				this.messenger = new Messenger(this.target, this.options)
 				this.messenger.init()
 			}
 			catch (e)

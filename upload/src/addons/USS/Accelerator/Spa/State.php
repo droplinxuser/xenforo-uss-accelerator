@@ -36,7 +36,7 @@ final class State
 	public static $active = false;
 
 	/** fully qualified, so the renderer factory does not prefix XF\Mvc\Renderer\ (App.php:1881-1884) */
-	public const RENDERER_CLASS = 'USS\Accelerator\Spa\Renderer';
+	public const RENDERER_CLASS = Renderer::class;
 
 	/**
 	 * Non-empty when this SPA request must be loaded normally (the reason is sent to the client as

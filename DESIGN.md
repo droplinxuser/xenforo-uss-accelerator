@@ -470,10 +470,10 @@ which moderation action hid a post only with viewDeleted / viewModerated (1.1.3)
 
 | Event (channel) | Payload | Published from |
 |---|---|---|
-| `post` (thread) | thread_id, post_id, post_date, user_id | Post postInsertedVisible / postMadeVisible (exists); Post\Mover for each moved visible post, on the target thread, in a move of up to 20 posts (1.1.3) |
+| `post` (thread) | thread_id, post_id, post_date, user_id | Post postInsertedVisible / postMadeVisible (exists); Post\MoverService for each moved visible post, on the target thread, in a move of up to 20 posts (1.1.3) |
 | `post_edit` (thread) | thread_id, post_id, last_edit_date (no editor id; the tab that saved the edit knows it from its own form submit) | Post _postSave when message / attachments changed and visible |
-| `post_state` (thread) | thread_id, post_id (no state: each viewer's outcome comes from uss-acc/live/post) | Post _postSave on message_state entering / leaving visible, _postDelete of a visible or soft-deleted post; Post\Mover for each moved post, on the old thread, in a move of up to 20 posts (1.1.3) |
-| `thread_state` (thread) | thread_id (no state) | Thread _postSave on discussion_state leaving visible, _postDelete; Thread\Merger for each source thread; Post\Mover for each old thread in a move of more than 20 posts (1.1.3) |
+| `post_state` (thread) | thread_id, post_id (no state: each viewer's outcome comes from uss-acc/live/post) | Post _postSave on message_state entering / leaving visible, _postDelete of a visible or soft-deleted post; Post\MoverService for each moved post, on the old thread, in a move of up to 20 posts (1.1.3) |
+| `thread_state` (thread) | thread_id (no state) | Thread _postSave on discussion_state leaving visible, _postDelete; Thread\MergerService for each source thread; Post\MoverService for each old thread in a move of more than 20 posts (1.1.3) |
 | `react` (thread / dm) | content type, id, reaction_score | ReactionContent save/delete for post and conversation_message |
 | `dm` (dm_<conversation_id>) | conversation_id, message_id, message_date, user_id | ConversationMessage insert |
 | `dm_edit` (dm) | conversation_id, message_id | ConversationMessage edit |

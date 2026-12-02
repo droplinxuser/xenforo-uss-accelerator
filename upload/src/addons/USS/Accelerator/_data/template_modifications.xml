@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <template_modifications>
+  <modification type="public" template="PAGE_CONTAINER" modification_key="uss_acc_compat_view_transition_guard" description="USS Accelerator compatibility: switch a style's cross-document view transition (@view-transition) off for navigations to non-HTML targets (feeds, attachments, downloads), which Chromium aborts with an InvalidStateError page error" execution_order="11" enabled="1" action="str_replace">
+    <find><![CDATA[<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">]]></find>
+    <replace><![CDATA[$0
+	<xf:if is="$xf.options.ussAccEnabled"><script{{ $xf.request.isRocketLoaderDisabled() ? ' data-cfasync="false"' : ''}}>(function(){try{var N=window.navigation,R=/(\.(rss|xml|json|zip|rar|7z|gz|pdf|txt|csv|png|jpe?g|gif|webp|avif|svg|mp4|webm|mp3)$|\/attachments\/|\/index\.rss$)/i;if(N&&N.addEventListener){N.addEventListener('navigate',function(e){try{var u=new URL(e.destination.url);if(u.origin!==location.origin||!(e.downloadRequest!=null||R.test(u.pathname)))return;var s=document.getElementById('ussAccVtOff');if(!s){s=document.createElement('style');s.id='ussAccVtOff';document.head.appendChild(s)}s.textContent='@view-transition{navigation:none}'}catch(x){}})}addEventListener('pageshow',function(){var s=document.getElementById('ussAccVtOff');if(s)s.remove()})}catch(x){}})();</script></xf:if>]]></replace>
+  </modification>
   <modification type="public" template="PAGE_CONTAINER" modification_key="uss_acc_messenger_conv_menu" description="USS Accelerator Messenger: link in the direct messages menu footer" execution_order="40" enabled="1" action="str_replace">
     <find><![CDATA[<li><a href="{{ link('direct-messages') }}">{{ phrase('show_all') }}</a></li>]]></find>
     <replace><![CDATA[$0
@@ -101,7 +106,8 @@ $0]]></replace>
 					sound: {{ $xf.options.ussAccLiveSound ? 'true' : 'false' }},
 					desktop: {{ $xf.options.ussAccLiveDesktop ? 'true' : 'false' }},
 					alertsUrl: '{{ link("uss-acc/live/alert")|escape("js") }}',
-					memberUrl: '{{ link("members", {"user_id": 2147483647})|escape("js") }}'
+					memberUrl: '{{ link("members", {"user_id": 2147483647})|escape("js") }}',
+					commaSeparator: '{{ $xf.language.comma_separator|escape("js") }}'
 				},
 				</xf:if>]]></replace>
   </modification>
@@ -118,7 +124,6 @@ $0]]></replace>
 				uss_acc_live_post_gone_editing: "{{ phrase('uss_acc_live_post_gone_editing')|escape('js') }}",
 				uss_acc_live_new_alert: "{{ phrase('uss_acc_live_new_alert')|escape('js') }}",
 				uss_acc_live_enable_desktop: "{{ phrase('uss_acc_live_enable_desktop')|escape('js') }}",
-				uss_acc_live_close: "{{ phrase('close')|escape('js') }}",
 				</xf:if>]]></replace>
   </modification>
   <modification type="public" template="helper_js_global" modification_key="uss_acc_rt_js_config" description="USS Accelerator realtime: members-only XF.config.ussAccRt (Centrifugo connection token), public app only (realtime.js comes from uss_acc_page_js)" execution_order="20" enabled="1" action="str_replace">
@@ -127,6 +132,11 @@ $0]]></replace>
 				<xf:if is="$app == 'public' AND $xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
 				ussAccRt: {{ uss_acc_rt_config()|raw ?: 'null' }},
 				</xf:if>]]></replace>
+  </modification>
+  <modification type="public" template="thread_view" modification_key="uss_acc_compat_hidebbcode_action_js" description="USS Accelerator compatibility: load xf/action.js before [XenConcept] Hide BBCode's check-reaction.js (it extends XF.Reaction and throws for members who cannot react); inert without that add-on" execution_order="100" enabled="1" action="str_replace">
+    <find><![CDATA[<xf:js addon="XenConcept/HideBbCode" src="xenconcept/hidebbcode/check-reaction.js" />]]></find>
+    <replace><![CDATA[<xf:js src="xf/action.js" min="1" />
+$0]]></replace>
   </modification>
   <modification type="public" template="thread_view" modification_key="uss_acc_rt_thread_marker" description="USS Accelerator realtime: thread channel marker (subscription token) for the live new-replies indicator and live threads" execution_order="20" enabled="1" action="str_replace">
     <find><![CDATA[<xf:widgetpos id="thread_view_below_messages" context-thread="{$thread}" />]]></find>

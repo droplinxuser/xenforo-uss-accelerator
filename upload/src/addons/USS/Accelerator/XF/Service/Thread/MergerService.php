@@ -12,8 +12,9 @@ use USS\Accelerator\Realtime\Publisher;
  * the merged posts on their next page load.  Queued only; Publisher sends it after the response, and
  * coalesces it with the one a deleted source thread queues itself (XF\Entity\Thread).
  */
-class Merger extends XFCP_Merger
+class MergerService extends XFCP_MergerService
 {
+	#[\Override]
 	public function merge($sourceThreadsRaw)
 	{
 		$threadIds = [];

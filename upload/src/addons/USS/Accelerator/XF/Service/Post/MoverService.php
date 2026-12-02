@@ -5,6 +5,8 @@ namespace USS\Accelerator\XF\Service\Post;
 use USS\Accelerator\Realtime\Config;
 use USS\Accelerator\Realtime\Publisher;
 
+use function count;
+
 /**
  * Feature C2 (1.1.3): moved posts.  Core moves them with a raw UPDATE of xf_post.thread_id, so no Post
  * entity save (and no Post::_postSave signal) happens.  After a successful move:
@@ -21,11 +23,12 @@ use USS\Accelerator\Realtime\Publisher;
  * Moderated posts send nothing (never visible to subscribers, as in XF\Entity\Post).  Everything is
  * queued only; Publisher sends it after the response.
  */
-class Mover extends XFCP_Mover
+class MoverService extends XFCP_MoverService
 {
 	/** per-post signals up to this many moved posts (one live/post batch) */
 	private const int PER_POST_MAX = 20;
 
+	#[\Override]
 	public function move($sourcePostsRaw)
 	{
 		// post id => [old thread id, state, date, author], read before core's raw UPDATE moves them

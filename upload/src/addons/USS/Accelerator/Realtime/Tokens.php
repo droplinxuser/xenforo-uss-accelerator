@@ -7,6 +7,8 @@ use XF\Entity\ConversationUser;
 use XF\Entity\Thread;
 use XF\Entity\User;
 
+use function in_array, is_string;
+
 /**
  * Centrifugo v6 tokens (https://centrifugal.dev/docs/server/authentication and channel_token_auth).
  *
@@ -35,7 +37,7 @@ final class Tokens
 		// banned / disabled / rejected members get no token (their 4500 disconnect stays final across page
 		// loads, since XF still renders the page container for the error page)
 		if (!$config->enabled || !$user->user_id || $user->is_banned
-			|| \in_array($user->user_state, ['disabled', 'rejected'], true))
+			|| in_array($user->user_state, ['disabled', 'rejected'], true))
 		{
 			return null;
 		}

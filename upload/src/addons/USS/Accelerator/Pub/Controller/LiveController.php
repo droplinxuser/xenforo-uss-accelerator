@@ -18,6 +18,8 @@ use XF\Repository\ThreadRepository;
 use XF\Repository\UnfurlRepository;
 use XF\Repository\UserAlertRepository;
 
+use function count;
+
 /**
  * C2 live HTML, rendered per viewer.  Route: prefix uss-acc, sub_name live, format "live/", so
  *   POST uss-acc/live/post        (post_id or post_ids "1,2,3" [+ thread_id, mark_read]: up to 20 posts
@@ -171,7 +173,7 @@ class LiveController extends AbstractController
 	protected function ussAccPostBatch(string $raw): AbstractReply
 	{
 		$ids = [];
-		foreach (explode(',', $raw) as $part)
+		foreach (explode(',', $raw) AS $part)
 		{
 			$id = (int) trim($part);
 			if ($id > 0)
@@ -222,7 +224,7 @@ class LiveController extends AbstractController
 
 		$thread = null;
 		$posts = [];
-		foreach ($found as $post)
+		foreach ($found AS $post)
 		{
 			// one thread per batch (the client sends the posts of the page it shows)
 			if (!$post->Thread || ($thread && $post->thread_id !== $thread->thread_id) || !$post->canView())
@@ -248,7 +250,7 @@ class LiveController extends AbstractController
 		if ($markRead)
 		{
 			$newest = 0;
-			foreach ($posts as $post)
+			foreach ($posts AS $post)
 			{
 				$newest = max($newest, (int) $post->post_date);
 			}
@@ -329,7 +331,7 @@ class LiveController extends AbstractController
 		$moderated = null;
 		$deleted = null;
 		$posts = [];
-		foreach ($rows as $row)
+		foreach ($rows AS $row)
 		{
 			$state = $row['message_state'];
 			if ($state === 'moderated')
@@ -568,7 +570,7 @@ class LiveController extends AbstractController
 
 		try
 		{
-			$cache = $this->app->cache();
+			$cache = $this->app->cache('', true, false);
 			if (!$cache)
 			{
 				return 0;
@@ -578,14 +580,17 @@ class LiveController extends AbstractController
 			$window = intdiv($now, 60);
 			$key = self::RATE_KEY . $userId . '_' . $window;
 
-			$count = (int) $cache->fetch($key);
+			$item = $cache->getItem($key);
+			$count = $item->isHit() ? (int) $item->get() : 0;
 			if ($count >= $perMinute)
 			{
 				return max(1, ($window + 1) * 60 - $now);
 			}
 
 			// a little longer than the window, so a slow clock edge never resets it early
-			$cache->save($key, $count + 1, 90);
+			$item->set($count + 1);
+			$item->expiresAfter(90);
+			$cache->save($item);
 		}
 		catch (\Throwable $e)
 		{
