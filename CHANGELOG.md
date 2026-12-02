@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.2 (unreleased)
+## 1.1.2 (2026-12-03)
 
 Owner-approved changes from the 1.1.0 audit. Some change defaults or upgrade behaviour; read the
 upgrade notes first.

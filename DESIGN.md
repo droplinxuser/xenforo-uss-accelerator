@@ -786,6 +786,12 @@ Navigation API rewrite for 1.0.
 
 ## Verification
 
+1.1.2 (2026-12-03, XenForo 2.3.14 test forum, Centrifugo v6.10): upgrade from 1.1.1 (registry keys
+`ussAccRenderEpoch` / `ussAccFrameRegion` created, the old simple-cache set removed, every extension at
+`execute_order` 1); 36 feature checks; a live member page closed with 4000 and reconnected on a user
+group change, closed with 4500 and stayed down on a ban, got no realtime config on reload while
+banned and reconnected after the ban was lifted; the secret validator refused 12 characters.
+
 1.1.1 (2026-12-03, XenForo 2.3.14 test forum, Centrifugo v6.10): a 12-member, 10-minute load run on
 one thread (replies, edits, reactions, unreactions, soft deletes and direct messages at the same time)
 with browser observers recording layout shifts, animations, stale or missing posts and SPA back /
