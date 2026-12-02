@@ -115,6 +115,7 @@ $0]]></replace>
 				uss_acc_live_x_are_typing: "{{ phrase('uss_acc_live_x_are_typing')|escape('js') }}",
 				uss_acc_live_several_typing: "{{ phrase('uss_acc_live_several_typing')|escape('js') }}",
 				uss_acc_live_seen: "{{ phrase('uss_acc_live_seen')|escape('js') }}",
+				uss_acc_live_post_gone_editing: "{{ phrase('uss_acc_live_post_gone_editing')|escape('js') }}",
 				uss_acc_live_new_alert: "{{ phrase('uss_acc_live_new_alert')|escape('js') }}",
 				uss_acc_live_enable_desktop: "{{ phrase('uss_acc_live_enable_desktop')|escape('js') }}",
 				uss_acc_live_close: "{{ phrase('close')|escape('js') }}",

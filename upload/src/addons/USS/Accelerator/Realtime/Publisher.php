@@ -96,7 +96,7 @@ final class Publisher
 
 	/**
 	 * Queue a "new visible post" signal for the thread channel.  No content, no HTML: clients fetch the
-	 * posts through threads/new-posts, which applies the viewer's permissions.  The author id lets the
+	 * posts by id through uss-acc/live/post, which applies the viewer's permissions.  The author id lets the
 	 * author's own tabs ignore their own reply (DESIGN.md B3.17); it is no more than the thread page
 	 * already shows every subscriber once the post is visible.
 	 */
@@ -125,8 +125,34 @@ final class Publisher
 	}
 
 	/**
+	 * Queue `thread_state` (1.1.3, live threads): the thread left 'visible', was hard-deleted or merged
+	 * away.  No state; subscribers re-fetch the posts they show through uss-acc/live/post.  Coalesced per
+	 * thread, so a merge that also deletes the source thread publishes once.
+	 */
+	public static function queueThreadState(int $threadId): void
+	{
+		try
+		{
+			$config = Config::get();
+			if (!$config->liveThreads || $threadId <= 0 || !self::isPublishable($config))
+			{
+				return;
+			}
+
+			self::add('thread_state:' . $threadId, $config->threadChannel($threadId), [
+				't' => 'thread_state',
+				'thread_id' => $threadId,
+			]);
+		}
+		catch (\Throwable $e)
+		{
+			self::logFailure($e);
+		}
+	}
+
+	/**
 	 * Queue one signal (1.1.0 live events).  The caller has checked the feature option; $data must hold
-	 * ids, dates and states only, never content: every viewer fetches HTML with their own permissions.
+	 * ids and dates only, never content: every viewer fetches HTML with their own permissions.
 	 * $key coalesces repeated changes of one item within the request (the last call wins and moves to
 	 * the end, so the published order follows the last change).
 	 */
@@ -348,6 +374,10 @@ final class Publisher
 				$db = \XF::db();
 				foreach (array_chunk($userIds, self::CHUNK) AS $chunk)
 				{
+					// read time in ms, taken before the SELECT (its snapshot starts with the statement):
+					// separate requests reach Centrifugo in no fixed order, so a client drops a counts
+					// publication stamped older than one it already applied
+					$readAt = (int) floor(microtime(true) * 1000);
 					$rows = $db->fetchAll(
 						'SELECT user_id, alerts_unviewed, conversations_unread
 							FROM xf_user
@@ -364,6 +394,7 @@ final class Publisher
 						$userId = (int) $row['user_id'];
 						$data = [
 							't' => 'counts',
+							'at' => $readAt,
 							'conversations_unread' => $conversations,
 							'alerts_unviewed' => $alerts,
 							'total_unread' => $conversations + $alerts,

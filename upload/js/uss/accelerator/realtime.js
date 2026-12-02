@@ -104,7 +104,20 @@
 	const LIVE_JITTER_UNKNOWN_MS = 300 // audience size unknown (presence off, or no answer yet)
 	const LIVE_POSTS_MAX = 20 // posts re-rendered per uss-acc/live/post request (server cap too)
 	const DM_AFTER_MAX = 20 // message ids per DM catch-up reply (LiveController::DM_AFTER_MAX)
+	const POSTS_AFTER_MAX = 50 // post ids per thread catch-up reply (LiveController::POSTS_AFTER_MAX)
+	// post_date / message_date are the request START (XF::$time), but events go out in COMMIT order: a
+	// reply whose request ran long can commit after a newer-dated one was shown.  A catch-up asks from
+	// this long before the newest date shown and skips the ids already on the page.
+	const LATE_COMMIT_SLACK_S = 60
+	// a page-load catch-up whose channel is held within this long of the render is folded into the
+	// next live event (runCatchUpWhenHeld)
+	const CATCHUP_FRESH_MS = 5000
+	// a thread catch-up that finds more posts than this missing shows XF's notice instead of inserting them
+	const CATCHUP_POSTS_MAX = 60
 	const LIVE_FADE_MS = 200 // live insert / removal fades: opacity only
+	const LIVE_GROW_MS = 5000 // after a live insert or re-render: late growth (images, embeds) keeps the pin still
+	// a live update for a message the member has open in an editor waits; checked this often for the close
+	const EDIT_HOLD_MS = 1000
 	const URL_FOLLOW_MS = 250
 	// own replies go through XF's quick reply, which asks for posts after its last_date (1 s precision):
 	// a reply saved in the same second as a post just inserted live is left out, so check after this
@@ -115,16 +128,43 @@
 	// a post this tab just saved through an edit form (quick edit shows the result itself): its
 	// post_edit signal is skipped here only, so the member's other tabs and devices still update
 	const OWN_EDIT_MS = 10000
+	// once the save is answered the signal follows within moments (Publisher sends after the response);
+	// a save that changed nothing publishes no post_edit, so its mark is not kept for the full window
+	const OWN_EDIT_AFTER_REPLY_MS = 3000
 	const ownEdits = new Map() // post id -> Date.now() of the edit form submit
-	document.addEventListener('submit', e =>
+	const editFormPostId = form =>
 	{
-		const form = e.target
 		const m = form instanceof HTMLFormElement
 			? /posts\/(\d+)\/edit(?:[/?&#]|$)/.exec(form.getAttribute('action') || '')
 			: null
-		if (m)
+		return m ? parseInt(m[1], 10) : 0
+	}
+	// marked on submit (the signal can arrive before the reply is handled)
+	document.addEventListener('submit', e =>
+	{
+		const postId = editFormPostId(e.target)
+		if (postId)
 		{
-			ownEdits.set(parseInt(m[1], 10), Date.now())
+			ownEdits.set(postId, Date.now())
+		}
+	}, true)
+	// a rejected save changed nothing and publishes nothing: its mark goes, so the member's next real
+	// edit of that post from another tab or device still updates this one
+	document.addEventListener('ajax-submit:response', e =>
+	{
+		const postId = editFormPostId(e.target)
+		if (!postId || !ownEdits.has(postId))
+		{
+			return
+		}
+		const d = e.data
+		if (!d || d.errors || d.exception || d.status === 'error')
+		{
+			ownEdits.delete(postId)
+		}
+		else
+		{
+			ownEdits.set(postId, Math.min(ownEdits.get(postId), Date.now() - OWN_EDIT_MS + OWN_EDIT_AFTER_REPLY_MS))
 		}
 	}, true)
 	const isOwnRecentEdit = postId =>
@@ -156,6 +196,12 @@
 	let lastVisibleAt = Date.now() // leader/solo: last time any tab of this member was visible
 	let idleTimer = null
 	let catchUp = false // next openSocket fetches a fresh token first (badge catch-up + sub check)
+	let navFromCache = false // the last uss-acc:navigated frame came from the SPA cache (may be minutes old)
+	// a connection that was up dropped: personal-channel publications (counts) sent meanwhile are lost,
+	// so once connected again the counts are re-read through one token request, spread out (a Centrifugo
+	// restart drops every member at once)
+	let owesCounts = false
+	let countsTimer = null
 	let chanPrefix = '' // '<prefix>:' of every channel of this board (from cfg.ch)
 	// '<prefix>_typing:' (cfg.live.tns): the typing namespace, the only one browsers publish to; ''
 	// = typing off.  Each thread / dm channel has its typing twin there, with its own token.
@@ -326,6 +372,10 @@
 			})
 		}
 	}
+
+	// newest `at` (server read time, ms) of a counts publication applied; reset when a token reply
+	// brings fresh counts from XF, never on a reconnect (a replayed older publication must not win)
+	let countsAt = 0
 
 	const applyCounts = data =>
 	{
@@ -678,6 +728,7 @@
 		}
 
 		tokenFailures = 0
+		countsAt = 0
 
 		// XF itself applies data.visitor (badge counts) on ajax:complete, so this reply doubles as the
 		// catch-up after a reconnect
@@ -713,6 +764,9 @@
 	let connected = false
 	let attempt = 0
 	let reconnectTimer = null
+	let reconnectAt = 0 // Date.now() when reconnectTimer fires
+	let lastWakeRetry = 0
+	let offlineDeferred = false // openSocket skipped one round on navigator.onLine === false
 	let watchdogTimer = null
 	let refreshTimer = null
 	let pingSeconds = 0
@@ -872,9 +926,12 @@
 			watchdogTimer = setTimeout(() =>
 			{
 				log('no frame within ping + slack, reconnecting')
+				// the link is presumed dead (or still CONNECTING): do not wait for the close handshake,
+				// which a dead link holds open for up to 60 s.  scheduleReconnect keeps `attempt`
 				if (ws)
 				{
-					ws.close()
+					dropSocket()
+					scheduleReconnect()
 				}
 			}, (pingSeconds + 10) * 1000)
 		}
@@ -906,6 +963,53 @@
 			reconnectTimer = null
 			openSocket()
 		}, delay)
+		reconnectAt = Date.now() + delay
+	}
+
+	// the member looks at a page again (a real hidden -> visible change of a tab, never a follower
+	// heartbeat): do not leave it unlive for the rest of a long (token) backoff.  At most once per 30 s
+	// and only when more than 15 s are left; tokenFailures is kept, so a failing retry backs off as before
+	const retryOnWake = () =>
+	{
+		if (!canRun() || connected || opening || !reconnectTimer || reconnectAt - Date.now() < 15000
+			|| Date.now() - lastWakeRetry < 30000)
+		{
+			return
+		}
+		lastWakeRetry = Date.now()
+		clearTimeout(reconnectTimer)
+		reconnectTimer = null
+		openSocket()
+	}
+
+	// drop the current socket and its per-connection state now, without waiting for its onclose (ignored
+	// from here on); the caller decides whether to reconnect
+	const dropSocket = () =>
+	{
+		const socket = ws
+		if (!socket)
+		{
+			return
+		}
+		ws = null
+		if (connected)
+		{
+			owesCounts = true
+		}
+		pending = new Map()
+		subscribed.clear()
+		subExpiresAt.clear()
+		connExpiresAt = 0
+		clearTimers()
+		setConnected(false)
+		try
+		{
+			socket.close()
+		}
+		catch (e)
+		{
+			// ignore
+		}
 	}
 
 	// deliberate close (idle, bfcache, stop): no reconnect, all per-connection state dropped
@@ -914,6 +1018,8 @@
 		clearTimers()
 		clearTimeout(reconnectTimer)
 		reconnectTimer = null
+		clearTimeout(countsTimer)
+		countsTimer = null
 		attempt = 0
 
 		const socket = ws
@@ -1073,6 +1179,14 @@
 					if (reply.error)
 					{
 						log('sub_refresh error', ch, reply.error)
+						if (!reply.error.temporary)
+						{
+							// a refused token (109 under clock skew, ...) must not drive the refresh timer every
+							// 5 s: Centrifugo unsubscribes the channel at exp (2501) and renewChannel resubscribes
+							// it with its per-channel backoff.  A temporary error keeps the old exp: retried soon
+							subExpiresAt.delete(ch)
+							scheduleRefresh()
+						}
 						return
 					}
 					const r = reply.sub_refresh || {}
@@ -1268,9 +1382,21 @@
 			if (!reply.error)
 			{
 				subscribed.set(ch, 'ok')
-				if (desired.has(ch))
+				const di = desired.get(ch)
+				if (di)
 				{
-					desired.get(ch).rejected = 0
+					di.rejected = 0
+					if (di.resync && !di.typing)
+					{
+						// the channel was down on a live socket (expired, refused, resubscribe push):
+						// publications meanwhile are lost, so its pages catch up (Live 'resync', the Messenger)
+						di.resync = false
+						deliver(ch, { t: 'resync' }, null)
+						if (mode === 'leader')
+						{
+							XF.CrossTab.trigger(EV_PUB, { uid: cfg.uid, ch, data: { t: 'resync' }, info: null })
+						}
+					}
 				}
 				const r = reply.subscribe || {}
 				if (tok)
@@ -1292,6 +1418,10 @@
 
 			subscribed.set(ch, 'failed')
 			log('subscribe error', ch, reply.error)
+			if (desired.has(ch) && (code === 109 || reply.error.temporary))
+			{
+				desired.get(ch).resync = true // retried: catch up once it is held
+			}
 
 			if (code === 109 && desired.has(ch)) // token expired: fetch a fresh one
 			{
@@ -1377,6 +1507,14 @@
 		{
 			if (ev.data.t === 'counts')
 			{
+				// stamped when the server read them: an older read arriving late is dropped (not applied,
+				// not relayed), so it cannot overwrite a newer badge
+				const at = toInt(ev.data.at)
+				if (at && at < countsAt)
+				{
+					return
+				}
+				countsAt = Math.max(countsAt, at)
 				Alerts.onCountsLeader(ev.data) // reads the badge before it changes
 				applyCounts(ev.data)
 			}
@@ -1441,6 +1579,10 @@
 			subExpiresAt.delete(ch)
 			if (code >= 2500)
 			{
+				if (desired.has(ch))
+				{
+					desired.get(ch).resync = true // the socket stays up, so onState never sees this gap
+				}
 				if (code === 2501 && desired.has(ch))
 				{
 					// subscription expired: get a new token first (reconcile skips a 'failed' channel,
@@ -1563,6 +1705,27 @@
 		setConnected(true)
 		scheduleRefresh()
 		reconcile()
+		if (owesCounts)
+		{
+			owesCounts = false
+			clearTimeout(countsTimer)
+			countsTimer = setTimeout(() =>
+			{
+				countsTimer = null
+				if (canRun() && connected && !refreshing)
+				{
+					// XF applies data.visitor from the reply (ajax:complete); a failure is left to the next
+					// counts push or refresh round, a terminal one stops as in refreshTokens
+					fetchTokens([]).catch(e =>
+					{
+						if (e && e.fatal && !stopped)
+						{
+							stop('token endpoint refused')
+						}
+					})
+				}
+			}, 1000 + Math.floor(Math.random() * 20000))
+		}
 	}
 
 	let opening = false
@@ -1592,10 +1755,16 @@
 			return
 		}
 
-		if (navigator.onLine === false)
+		// onLine === false is only a hint (some Linux / VPN / webview setups report it wrongly): the 'online'
+		// listener reconnects at once; otherwise wait one slow round, then try anyway (a real outage then
+		// fails through the usual token / socket backoff)
+		if (navigator.onLine === false && !offlineDeferred)
 		{
-			return // the 'online' listener reconnects
+			offlineDeferred = true
+			scheduleReconnect(BACKOFF_CAP_MS)
+			return
 		}
+		offlineDeferred = false
 
 		// token missing or about to expire (old tab, long backoff), back from idle / bfcache, or a channel
 		// token in `desired` about to expire: get fresh ones first, in one request (the reply also carries
@@ -1612,6 +1781,7 @@
 				{
 					const fresh = await fetchTokens(stale.map(([, info]) => info))
 					catchUp = false
+					owesCounts = false // this reply already carried the counts
 					for (const [ch, info] of stale)
 					{
 						info.recheck = false
@@ -1678,7 +1848,10 @@
 		cmdId = 0
 		pending = new Map()
 		setConnected(false)
-		pingSeconds = 0
+		// TCP + TLS + upgrade must finish within ~20 s (a browser may wait minutes on a blackholed link,
+		// and the guard above blocks every retry meanwhile); onopen re-arms for the connect reply
+		pingSeconds = 10
+		armWatchdog()
 
 		socket.onopen = () =>
 		{
@@ -1708,6 +1881,10 @@
 			}
 
 			ws = null
+			if (connected)
+			{
+				owesCounts = true // counts pushed while down are lost: onConnectReply re-reads them
+			}
 			pending = new Map()
 			subscribed.clear()
 			subExpiresAt.clear()
@@ -2038,11 +2215,12 @@
 
 	// ------------------------------------------------------------------ follower side
 
-	const announce = () =>
+	// wake: sent from a real hidden -> visible change of this tab (the leader may cut a long backoff short)
+	const announce = (wake = false) =>
 	{
 		if (mode === 'follower' && !frozen && !stopped)
 		{
-			XF.CrossTab.trigger(EV_WANT, { uid: cfg.uid, tab: tabId, subs: wantsToList(), vis: !document.hidden })
+			XF.CrossTab.trigger(EV_WANT, { uid: cfg.uid, tab: tabId, subs: wantsToList(), vis: !document.hidden, wake: !!wake })
 		}
 	}
 
@@ -2130,8 +2308,9 @@
 		}
 	}
 
-	const onNavigated = () =>
+	const onNavigated = e =>
 	{
+		navFromCache = !!(e && e.detail && e.detail.fromCache)
 		rescan()
 		if (cfg && !stopped)
 		{
@@ -2179,11 +2358,12 @@
 
 		if (mode === 'follower')
 		{
-			announce() // carries vis: true, which wakes an idle leader
+			announce(true) // carries vis: true, which wakes an idle leader, and wake: true
 		}
 		else
 		{
 			markActive()
+			retryOnWake()
 		}
 
 		Live.onVisible()
@@ -2370,6 +2550,15 @@
 			return ph
 		}
 		fadedNodes.delete(id)
+		// a deleted-post placeholder rendered with the page (thread_view, post_macros::post_deleted) has no
+		// element id: found by data-content, msgId() then gives it js-post-<id>
+		const m = /^js-post-(\d+)$/.exec(id)
+		const stub = m ? document.querySelector('.message--deleted.message--post[data-content="post-' + m[1] + '"]') : null
+		if (stub)
+		{
+			msgId(stub)
+			return stub
+		}
 		return null
 	}
 
@@ -2382,6 +2571,15 @@
 	{
 		if (m.id)
 		{
+			return m.id
+		}
+		// core's deleted-post placeholder (post_macros::post_deleted) carries its id only in data-content;
+		// it gets the js-post-<id> every live lookup keys on (byId, faded placeholders, placement by id), so
+		// a later undelete or permanent delete finds it
+		const del = m.matches('.message--deleted.message--post') ? /^post-(\d+)$/.exec(m.getAttribute('data-content') || '') : null
+		if (del)
+		{
+			m.id = 'js-post-' + del[1]
 			return m.id
 		}
 		const a = m.querySelector('[id^="convMessage-"]')
@@ -2458,6 +2656,10 @@
 		return top
 	}
 
+	// nested or same-frame calls share one hold: the first saves the page's own value, the last frame
+	// callback restores it (a save and restore per call would leave 'none' stuck on <html>)
+	let anchorHolds = 0
+	let anchorSaved = ''
 	const keepReadingPosition = (fn, skip, pin) =>
 	{
 		let anchor = pin || null
@@ -2505,8 +2707,11 @@
 		// the browser's own anchoring would adjust too, after this, and move the page twice: off for this
 		// change, back on in the next frame
 		const root = document.scrollingElement || document.documentElement
-		const prev = root.style.overflowAnchor
-		root.style.overflowAnchor = 'none'
+		if (!anchorHolds++)
+		{
+			anchorSaved = root.style.overflowAnchor
+			root.style.overflowAnchor = 'none'
+		}
 		let result
 		try
 		{
@@ -2528,10 +2733,34 @@
 		{
 			requestAnimationFrame(() =>
 			{
-				root.style.overflowAnchor = prev
+				if (anchorHolds > 0 && !--anchorHolds)
+				{
+					root.style.overflowAnchor = anchorSaved
+				}
 			})
 		}
 		return result
+	}
+
+	// replaced or removed nodes stay reachable through XF.eventHandlers and tooltip triggers (core.js
+	// keeps a strong reference to every element, and a tooltip shown for one stays on screen): the SPA's
+	// shared helper releases them.  Without it (SPA off) nothing is released, as before.
+	const releaseOld = nodes =>
+	{
+		const shared = XF.UssAcc && XF.UssAcc.releaseRemoved
+		const list = (nodes || []).filter(n => n && n.nodeType === Node.ELEMENT_NODE && !n.isConnected)
+		if (typeof shared !== 'function' || !list.length)
+		{
+			return
+		}
+		try
+		{
+			shared(list)
+		}
+		catch (e)
+		{
+			// a leak is better than a broken live update
+		}
 	}
 
 	// keepId: leave a placeholder for the element's id, so a later state change (undelete, approval)
@@ -2563,6 +2792,7 @@
 					el.remove()
 				}
 			}, el, endPin(el))
+			releaseOld([el])
 		}
 		// out of view: nothing to see fading
 		if (inView(el))
@@ -2575,16 +2805,67 @@
 		}
 	}
 
-	// a message element the member is editing (quick edit form) is never replaced under them
-	const isEditing = el => !!(el && el.querySelector('form, textarea, [contenteditable="true"]'))
+	// a message element the member is editing (quick edit form), or has a menu open in (its "..." or
+	// Share menu, a moderator's tools), is never replaced under them: the update is held until it closes
+	const isEditing = el => !!(el && el.querySelector('form, textarea, [contenteditable="true"], .menu.is-active, .is-menuOpen'))
+
+	// a post removed (or hidden from this viewer) while the member has it open in quick edit: the editor
+	// and its draft stay, a notice says the post is gone, and Save is held back here, since the server
+	// could only answer "post not found" with an error overlay.  The held update fades the post out
+	// once the editor closes, as for every other viewer; a later visible render (restored) lifts it.
+	const GONE_ATTR = 'data-uss-rt-gone'
+	const markGone = el =>
+	{
+		const form = el.querySelector('form')
+		if (el.hasAttribute(GONE_ATTR) || !form || !form.parentNode)
+		{
+			return
+		}
+		el.setAttribute(GONE_ATTR, '1')
+		const hint = createEl('div', 'blockMessage blockMessage--warning blockMessage--small ussAcc-goneHint', XF.phrase('uss_acc_live_post_gone_editing'))
+		hint.setAttribute('role', 'alert')
+		hint.tabIndex = -1
+		form.parentNode.insertBefore(hint, form)
+	}
+	const clearGone = el =>
+	{
+		el.removeAttribute(GONE_ATTR)
+		el.querySelectorAll('.ussAcc-goneHint').forEach(h => h.remove())
+	}
+	// capture phase on the document: runs before XF's own ajax submit handler on the form, so neither
+	// the request nor its error overlay happen; the draft stays in the editor to be copied
+	document.addEventListener('submit', e =>
+	{
+		const msg = e.target instanceof HTMLFormElement ? e.target.closest('.message[' + GONE_ATTR + ']') : null
+		if (!msg || !editFormPostId(e.target))
+		{
+			return
+		}
+		e.preventDefault()
+		e.stopPropagation()
+		const hint = msg.querySelector('.ussAcc-goneHint')
+		if (hint)
+		{
+			hint.focus({ preventScroll: inView(hint) }) // brought into view only when it is off screen
+		}
+	}, true)
 
 	// the form the member is typing in, when it is on screen below the messages container (the quick
-	// reply): content inserted above it must not push it down under their fingers
+	// reply) or inside one of its messages (quick edit): content inserted around it must not move it
+	// under their fingers
 	const pinnedComposer = container =>
 	{
 		const active = document.activeElement
 		const form = active && active !== document.body && active.closest ? active.closest('form') : null
-		if (!form || container.contains(form) || !(container.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING))
+		if (!form)
+		{
+			return null
+		}
+		if (container.contains(form))
+		{
+			return form.closest('.message') && inView(form) ? form : null
+		}
+		if (!(container.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING))
 		{
 			return null
 		}
@@ -2625,14 +2906,87 @@
 		return container ? (pinnedComposer(container) || bottomPin(container)) : null
 	}
 
+	// keepReadingPosition measures once; images and embeds in the new nodes size themselves later.  For
+	// LIVE_GROW_MS the pin stays still against that growth of nodes before it: compensated by their own
+	// height change, never more than the pin really moved (a scroll by the member, or the browser's own
+	// anchoring, is never undone), and only while the pin is in view
+	const holdPinWhileGrowing = (pin, nodes) =>
+	{
+		if (!pin || typeof ResizeObserver !== 'function')
+		{
+			return
+		}
+		const watch = (nodes || []).filter(n => n && n.nodeType === Node.ELEMENT_NODE && n.isConnected
+			&& !n.contains(pin) && (n.compareDocumentPosition(pin) & Node.DOCUMENT_POSITION_FOLLOWING))
+		if (!watch.length)
+		{
+			return
+		}
+		const heights = new Map(watch.map(n => [n, n.getBoundingClientRect().height]))
+		let pinTop = pin.getBoundingClientRect().top
+		const onScroll = () =>
+		{
+			pinTop = pin.getBoundingClientRect().top
+		}
+		let ro = null
+		const stop = () =>
+		{
+			if (ro)
+			{
+				ro.disconnect()
+				ro = null
+				window.removeEventListener('scroll', onScroll)
+			}
+		}
+		ro = new ResizeObserver(entries =>
+		{
+			if (!pin.isConnected || !inView(pin))
+			{
+				stop()
+				return
+			}
+			let delta = 0
+			for (const e of entries)
+			{
+				const n = e.target
+				if (!n.isConnected)
+				{
+					heights.delete(n) // replaced since: its height is not growth
+					continue
+				}
+				const h = n.getBoundingClientRect().height
+				if (heights.has(n))
+				{
+					delta += h - heights.get(n)
+				}
+				heights.set(n, h)
+			}
+			const moved = pin.getBoundingClientRect().top - pinTop
+			const shift = delta > 0 ? Math.min(delta, moved) : Math.max(delta, moved)
+			if (Math.abs(shift) > 1 && (shift > 0) === (delta > 0))
+			{
+				window.scrollBy(0, shift)
+			}
+			pinTop = pin.getBoundingClientRect().top
+		})
+		window.addEventListener('scroll', onScroll, { passive: true })
+		for (const n of watch)
+		{
+			ro.observe(n)
+		}
+		setTimeout(stop, LIVE_GROW_MS)
+	}
+
 	// append live nodes (messages, the new-messages notice) at the end of the messages container; the
 	// stale "messages have been posted" notices go in the same step.  Keeps the composer in place while
 	// the member types, fades the new nodes in, then activates them.
-	const postIdOf = el => toInt((el.id || '').replace(/^js-post-/, ''))
+	// numeric id of a post (js-post-<id>) or a core conversation message (inner convMessage-<id> anchor)
+	const postIdOf = el => toInt(msgId(el).replace(/^(js-post-|convMessage-)/, ''))
 
 	const appendLive = (container, nodes) =>
 	{
 		const added = []
+		const pin = endPin(container)
 		keepReadingPosition(() =>
 		{
 			if (nodes.some(n => !n.matches('.js-newMessagesIndicator')))
@@ -2644,10 +2998,13 @@
 			}
 			for (const n of nodes)
 			{
-				// a post that arrives late (a live fetch waiting out a 429 while the member's own quick reply
-				// brought newer ones) goes before the first newer post, never after it
-				const id = n.matches('.message--post') ? postIdOf(n) : 0
-				const next = id ? Array.from(container.querySelectorAll(':scope > .message--post')).find(m => postIdOf(m) > id) : null
+				// a post or conversation message that arrives late (a live fetch waiting out a 429, the
+				// own-message fallback, catch-up ids, while the member's own reply brought newer ones) goes
+				// before the first newer one of its kind, never after it
+				const sel = n.matches('.message--post') ? ':scope > .message--post'
+					: (n.matches('.message--conversationMessage') ? ':scope > .message--conversationMessage' : '')
+				const id = sel ? postIdOf(n) : 0
+				const next = id ? Array.from(container.querySelectorAll(sel)).find(m => postIdOf(m) > id) : null
 				if (next)
 				{
 					next.before(n)
@@ -2658,12 +3015,13 @@
 				}
 				added.push(n)
 			}
-		}, null, endPin(container))
+		}, null, pin)
 		for (const n of added)
 		{
 			XF.activate(n)
 			fade(n, true)
 		}
+		holdPinWhileGrowing(pin, added)
 		return added
 	}
 
@@ -2700,12 +3058,41 @@
 		})
 	}
 
+	// what this viewer opened in the old render (an expanded quote, a spoiler, ignored content shown)
+	// stays open in the new one, when the blocks still line up one to one
+	const keepViewerState = (el, fresh) =>
+	{
+		for (const [sel, cls] of [['.bbCodeBlock--expandable', 'is-expanded'], ['.bbCodeSpoiler-button, .bbCodeSpoiler-content', 'is-active']])
+		{
+			const was = el.querySelectorAll(sel)
+			const now = fresh.querySelectorAll(sel)
+			if (was.length !== now.length)
+			{
+				continue
+			}
+			was.forEach((o, i) =>
+			{
+				if (o.classList.contains(cls))
+				{
+					now[i].classList.add(cls)
+				}
+			})
+		}
+		if (!el.classList.contains('is-ignored') && fresh.classList.contains('is-ignored'))
+		{
+			fresh.classList.remove('is-ignored')
+		}
+	}
+
 	// replace a whole message, or only its reactions bar, with the freshly rendered one
 	// put one freshly rendered message in place of el (an element or a faded placeholder); returns the node
 	// to activate, or null when nothing was changed
-	const applyFresh = (el, fresh, what) =>
+	// removed: an array collecting the replaced nodes for one releaseOld call (released at once without it)
+	const applyFresh = (el, fresh, what, removed) =>
 	{
-		if (!fresh || !el || !el.isConnected || (!isFaded(el) && isEditing(el)))
+		// a reactions bar is swapped under an open editor too: it sits in the (hidden) quick-edit target,
+		// never in the edit form
+		if (!fresh || !el || !el.isConnected || (!isFaded(el) && what !== 'react' && isEditing(el)))
 		{
 			return null
 		}
@@ -2713,18 +3100,47 @@
 		{
 			const oldList = el.querySelector('.js-reactionsList')
 			const newList = fresh.querySelector('.js-reactionsList')
-			if (!oldList || !newList)
+			const inForm = oldList ? oldList.closest('form, [contenteditable="true"]') : null
+			if (!oldList || !newList || (inForm && el.contains(inForm)))
 			{
 				return null
 			}
 			oldList.replaceWith(newList)
+			removed ? removed.push(oldList) : releaseOld([oldList])
+			// the viewer's own React button (has-reaction, label, reaction id in its href) sits in the action
+			// bar, outside the list, and changes when the viewer reacted from another tab or device; a stale
+			// one would toggle the wrong way.  Its state is copied onto the existing element, so the
+			// reaction handler bound to it stays live.
+			const btnSel = '.actionBar-action--reaction, .actionBar [data-xf-init~="reaction"]'
+			const oldBtn = el.querySelector(btnSel)
+			const newBtn = fresh.querySelector(btnSel)
+			if (oldBtn && newBtn && oldBtn.outerHTML !== newBtn.outerHTML)
+			{
+				oldBtn.className = newBtn.className
+				for (const a of Array.from(newBtn.attributes))
+				{
+					if (a.name !== 'class' && a.name !== 'id')
+					{
+						oldBtn.setAttribute(a.name, a.value)
+					}
+				}
+				oldBtn.innerHTML = newBtn.innerHTML
+			}
 			return newList
 		}
 		if (isFaded(el) && fadedNodes.get(fresh.id) === el)
 		{
 			fadedNodes.delete(fresh.id)
 		}
+		if (!isFaded(el))
+		{
+			keepViewerState(el, fresh)
+		}
 		el.replaceWith(fresh)
+		if (el.nodeType === Node.ELEMENT_NODE)
+		{
+			removed ? removed.push(el) : releaseOld([el])
+		}
 		return fresh
 	}
 
@@ -2732,12 +3148,16 @@
 	{
 		XF.setupHtmlInsert(html, (node, data, onComplete) =>
 		{
-			const target = keepReadingPosition(() => applyFresh(el, firstMessage(node), what), null, endPin(el))
+			const pin = endPin(el)
+			const removed = []
+			const target = keepReadingPosition(() => applyFresh(el, firstMessage(node), what, removed), null, pin)
 			onComplete(true)
 			if (target)
 			{
 				XF.activate(target)
+				holdPinWhileGrowing(pin, [target])
 			}
+			releaseOld(removed)
 			return false
 		})
 	}
@@ -2875,6 +3295,69 @@
 		{
 			queue.set(key, fn)
 			arm()
+		}
+
+		// an update for a message the member has open in an editor is held, not dropped: once the editor
+		// closes (saved or cancelled) retry(what) queues it again, so a cancel never leaves pre-edit
+		// content.  Checked on a local timer, so nothing is queued or counted while the editor stays open.
+		// An open menu in the message (isEditing) is held the same way.
+		const holdWhileEditing = (p, key, getEl, what, retry) =>
+		{
+			if (!p.held)
+			{
+				p.held = new Map()
+				p.detach.push(() => clearTimeout(p.heldTimer))
+			}
+			const prev = p.held.get(key)
+			// a full re-render covers a reaction change
+			p.held.set(key, { getEl, what: prev && prev.what === 'full' ? 'full' : what, retry })
+			if (p.heldTimer)
+			{
+				return
+			}
+			const tick = () =>
+			{
+				p.heldTimer = null
+				if (page !== p)
+				{
+					return
+				}
+				for (const [k, h] of Array.from(p.held))
+				{
+					const el = h.getEl()
+					if (!el)
+					{
+						p.held.delete(k)
+					}
+					else if (isFaded(el) || !isEditing(el))
+					{
+						p.held.delete(k)
+						h.retry(h.what)
+					}
+				}
+				if (p.held.size)
+				{
+					p.heldTimer = setTimeout(tick, EDIT_HOLD_MS)
+				}
+			}
+			p.heldTimer = setTimeout(tick, EDIT_HOLD_MS)
+		}
+
+		// ids a live insert has asked for and not placed yet: a change signalled meanwhile may postdate
+		// the render, so it is replayed once they are on the page (replay null: the ids are fetched
+		// again later, which renders them fresh)
+		const settleLate = (inflight, late, ids, replay) =>
+		{
+			for (const id of ids)
+			{
+				inflight.delete(id)
+				const what = late.get(id)
+				late.delete(id)
+				if (what && replay)
+				{
+					replay(id, what)
+				}
+			}
 		}
 
 		const flush = async () =>
@@ -3308,8 +3791,8 @@
 
 		// ------------------------------------------------ threads
 
-		// Core threads/new-posts (posts after the last date shown): the fallback when event post ids are
-		// unknown (catch-up after a reconnect) or uss-acc/live/post is missing.  Core returns the newest 3
+		// Core threads/new-posts (posts after the last date shown): the fallback when uss-acc/live/post
+		// (and so its catch-up mode, fetchThreadAfter) is missing or failed.  Core returns the newest 3
 		// at most, plus an id-less "there are more posts" notice linking the oldest one left out, and it
 		// always returns the newest 3, so it cannot be paged forward.
 		const fetchNewPosts = async p =>
@@ -3329,8 +3812,10 @@
 			// already on the page before inserting
 			const lastDate = getLastDate(p.marker)
 			const data = await liveAjax('GET', base + (base.includes('?') ? '&' : '?') + 'after=' + Math.max(0, lastDate - 1))
-			if (page !== p || !data || !data.html || typeof data.html.content !== 'string' || !toInt(data.lastDate)
-				|| toInt(data.lastDate) < getLastDate(p.marker))
+			// an older lastDate only means a live insert ran while this was in flight: posts already shown
+			// are dropped below by id, the rest were missed and are still merged (appendLive orders by id,
+			// setLastDate never moves back)
+			if (page !== p || !data || !data.html || typeof data.html.content !== 'string' || !toInt(data.lastDate))
 			{
 				return
 			}
@@ -3373,6 +3858,89 @@
 			data.html.content = tpl.innerHTML
 			setLastDate(p.marker, data.lastDate)
 			insertLiveMessages(data.html, container, () => startFollow(p))
+		}
+
+		// Catch-up by id (requestCatchUp): the ids of the thread's posts from `from` [date, id] on, from
+		// live/post's after mode, paged by its cursor.  `from` lies LATE_COMMIT_SLACK_S before the newest
+		// date the page showed when the gap began, so a reply that committed late is found too; ids on
+		// the page, or below its first post (an earlier page), are skipped.  The rest go through fetchNew
+		// like event ids (rendered, de-duplicated and placed by id), or, beyond CATCHUP_POSTS_MAX, XF's
+		// notice links them.  A failed reply falls back to core new-posts, so nothing is skipped silently.
+		const fetchThreadAfter = async (p, from) =>
+		{
+			const container = getMessagesContainer()
+			if (page !== p || !container)
+			{
+				return
+			}
+			if (!L.postUrl)
+			{
+				await fetchNewPosts(p)
+				return
+			}
+			const shown = Array.from(container.querySelectorAll(':scope > .message--post')).map(postIdOf).filter(Boolean)
+			const first = shown.length ? Math.min(...shown) : 0
+			const missing = new Map()
+			let cursor = from
+			for (let round = 0; ; round++)
+			{
+				if (round && !spend())
+				{
+					enqueue('catchup-more', () => fetchThreadAfter(p, cursor))
+					break
+				}
+				const data = await liveAjax('POST', L.postUrl, {
+					thread_id: toInt(p.marker.getAttribute('data-uss-rt-thread')),
+					after_date: cursor[0],
+					after_id: cursor[1],
+				})
+				if (page !== p)
+				{
+					return
+				}
+				if (data && data.rateLimited)
+				{
+					backOff(data.retryAfter)
+					enqueue('catchup-more', () => fetchThreadAfter(p, cursor))
+					break
+				}
+				if (!data || !Array.isArray(data.posts))
+				{
+					if (!data || !data.gone)
+					{
+						await fetchNewPosts(p)
+					}
+					break
+				}
+				for (const pair of data.posts)
+				{
+					const id = Array.isArray(pair) ? toInt(pair[0]) : 0
+					if (id && id > first && !byId('js-post-' + id) && !p.newPosts.has(id))
+					{
+						missing.set(id, toInt(pair[1]))
+					}
+				}
+				const next = Array.isArray(data.next) ? [toInt(data.next[0]), toInt(data.next[1])] : null
+				if (!next || missing.size > CATCHUP_POSTS_MAX
+					|| next[0] < cursor[0] || (next[0] === cursor[0] && next[1] <= cursor[1]))
+				{
+					break
+				}
+				cursor = next
+			}
+			if (missing.size > CATCHUP_POSTS_MAX)
+			{
+				showNewPostsIndicator(p.marker, null, true, Math.max(0, Math.min(...missing.values()) - 1))
+				return
+			}
+			if (missing.size)
+			{
+				for (const [id, date] of missing)
+				{
+					p.newPosts.set(id, date)
+				}
+				enqueue('newposts', () => fetchNew(p))
+			}
 		}
 
 		// New posts by the ids their 'post' events carried, rendered for this viewer by uss-acc/live/post
@@ -3441,6 +4009,10 @@
 					return
 				}
 				const chunk = ids.slice(i, i + LIVE_POSTS_MAX)
+				for (const id of chunk)
+				{
+					p.postInflight.add(id)
+				}
 				const data = await liveAjax('POST', L.postUrl, { post_ids: chunk.join(','), thread_id: toInt(p.marker.getAttribute('data-uss-rt-thread')), mark_read: 1 })
 				if (page !== p)
 				{
@@ -3448,12 +4020,14 @@
 				}
 				if (data && data.rateLimited)
 				{
+					settleLate(p.postInflight, p.postLate, chunk, null)
 					backOff(data.retryAfter)
 					enqueue('newposts', () => fetchNew(p))
 					return
 				}
 				if (!data || (!data.html && !Array.isArray(data.gone)))
 				{
+					settleLate(p.postInflight, p.postLate, chunk, null)
 					showNewPostsIndicator(p.marker, null, true)
 					return
 				}
@@ -3464,9 +4038,18 @@
 					p.newPosts.delete(id)
 				}
 				setLastDate(p.marker, date)
+				const replay = (id, what) => queuePost(p, id, what) // a post that is gone stays off the page
 				if (data.html && data.html.content)
 				{
-					insertLiveMessages(data.html, container, () => startFollow(p))
+					insertLiveMessages(data.html, container, () =>
+					{
+						startFollow(p)
+						settleLate(p.postInflight, p.postLate, chunk, replay)
+					})
+				}
+				else
+				{
+					settleLate(p.postInflight, p.postLate, chunk, replay)
 				}
 			}
 		}
@@ -3486,12 +4069,15 @@
 		// a 429).  Capture on the document runs before QuickReply.afterSubmit: the notice is taken out, and
 		// once XF has inserted the reply the live queue brings the skipped posts (in id order, appendLive),
 		// or, with nothing queued, XF's own notice goes at the end.
+		// A thread or conversation reply also answers with every message after the last_date it sent, which
+		// may include one a live fetch inserted while the reply was in flight (another member's, or the
+		// member's own after OWN_REPLY_CHECK_MS); XF.Message.insertMessages has no id check, so those go too.
 		document.addEventListener('ajax-submit:response', e =>
 		{
 			const p = page
 			const form = e.target
 			const d = e.data
-			if (!p || p.kind !== 'thread' || !(form instanceof HTMLFormElement) || !form.matches('.js-quickReply')
+			if (!p || (p.kind !== 'thread' && p.kind !== 'dm') || !(form instanceof HTMLFormElement) || !form.matches('.js-quickReply')
 				|| !d || d.errors || d.exception || !d.html || typeof d.html.content !== 'string')
 			{
 				return
@@ -3499,19 +4085,29 @@
 			const tpl = document.createElement('template')
 			tpl.innerHTML = d.html.content
 			let gap = false
+			let dup = false
 			for (const n of Array.from(tpl.content.children))
 			{
-				if (n.matches('.message') && !n.matches('[id^="js-post-"]'))
+				const id = n.matches('.message') ? msgId(n) : ''
+				if (id && byId(id))
+				{
+					n.remove()
+					dup = true
+				}
+				else if (p.kind === 'thread' && n.matches('.message') && !n.matches('[id^="js-post-"]'))
 				{
 					n.remove()
 					gap = true
 				}
 			}
+			if (gap || dup)
+			{
+				d.html.content = tpl.innerHTML
+			}
 			if (!gap)
 			{
 				return
 			}
-			d.html.content = tpl.innerHTML
 			const input = form.querySelector('input[name="last_date"]')
 			const before = input ? toInt(input.value) : 0
 			setTimeout(() =>
@@ -3622,7 +4218,35 @@
 
 		// posts re-rendered for this viewer (edits, reactions, state changes), up to LIVE_POSTS_MAX per
 		// request: a burst of edits and reactions costs one fetch, not one per post
+		// one run per page at a time, as fetchNew: a flush re-armed during a request would start a second
+		// run, and two replies for one post can arrive out of order (an older reactions bar, or a gone that
+		// fades a post undeleted meanwhile, would win).  Wants arriving meanwhile wait in postWant.
 		const fetchPosts = async p =>
+		{
+			if (p.postsBusy)
+			{
+				p.postsAgain = true
+				return
+			}
+			p.postsBusy = true
+			try
+			{
+				await fetchPostsRun(p)
+			}
+			finally
+			{
+				p.postsBusy = false
+				if ((p.postsAgain || p.postWant.size) && page === p)
+				{
+					p.postsAgain = false
+					enqueue('posts', () => fetchPosts(p))
+				}
+			}
+		}
+
+		const holdPost = (p, id, what) => holdWhileEditing(p, 'post:' + id, () => byId('js-post-' + id), what, w => queuePost(p, id, w))
+
+		const fetchPostsRun = async p =>
 		{
 			const want = p.postWant
 			p.postWant = new Map()
@@ -3634,7 +4258,10 @@
 			for (const [id, what] of want)
 			{
 				const el = byId('js-post-' + id)
-				if (el && (isFaded(el) || !isEditing(el)) && !(what === 'react' && isFaded(el)))
+				// a post open in an editor is still asked for: only the reply says whether it is gone (the
+				// member is told, Save is held back) or still visible.  Either way nothing is applied under
+				// the editor: the reply below holds it until the editor closes
+				if (el && !(what === 'react' && isFaded(el)))
 				{
 					ids.push(id)
 				}
@@ -3660,7 +4287,9 @@
 					return
 				}
 				const chunk = ids.slice(i, i + LIVE_POSTS_MAX)
-				const data = await liveAjax('POST', L.postUrl, chunk.length === 1 ? { post_id: chunk[0] } : { post_ids: chunk.join(','), thread_id: toInt(p.marker.getAttribute('data-uss-rt-thread')) })
+				const data = await liveAjax('POST', L.postUrl, chunk.length === 1
+					? { post_id: chunk[0], thread_id: toInt(p.marker.getAttribute('data-uss-rt-thread')) }
+					: { post_ids: chunk.join(','), thread_id: toInt(p.marker.getAttribute('data-uss-rt-thread')) })
 				if (page !== p)
 				{
 					return
@@ -3679,13 +4308,22 @@
 				const gone = data.gone === true ? chunk : (Array.isArray(data.gone) ? data.gone.map(toInt) : [])
 				for (const id of gone)
 				{
-					fadeRemove(byId('js-post-' + id), true)
+					const el = byId('js-post-' + id)
+					if (el && !isFaded(el) && isEditing(el))
+					{
+						// the editor keeps its text; the member is told the post is gone and Save is held back
+						markGone(el)
+						holdPost(p, id, 'full')
+						continue
+					}
+					fadeRemove(el, true)
 				}
 				if (data.html && data.html.content)
 				{
 					XF.setupHtmlInsert(data.html, (node, d, onComplete) =>
 					{
 						const targets = []
+						const removed = []
 						// computed before the change: a reactions bar or an edit on the last post must not
 						// push the quick reply down under a reader at the end
 						const pin = endPin(null)
@@ -3693,8 +4331,16 @@
 						{
 							for (const fresh of allMessages(node))
 							{
-								const id = toInt(String(fresh.id || '').replace('js-post-', ''))
-								const t = id && want.has(id) ? applyFresh(byId('js-post-' + id), fresh, want.get(id)) : null
+								const id = postIdOf(fresh) // a deleted placeholder gets its js-post-<id> here
+								const cur = id && want.has(id) ? byId('js-post-' + id) : null
+								const what = cur ? want.get(id) : ''
+								if (cur && !isFaded(cur) && what !== 'react' && isEditing(cur))
+								{
+									clearGone(cur) // visible again (restored): its Save works once more
+									holdPost(p, id, what) // an editor opened during the request
+									continue
+								}
+								const t = cur ? applyFresh(cur, fresh, what, removed) : null
 								if (t)
 								{
 									targets.push(t)
@@ -3706,6 +4352,8 @@
 						{
 							XF.activate(t)
 						}
+						holdPinWhileGrowing(pin, targets)
+						releaseOld(removed)
 						return false
 					})
 				}
@@ -3717,6 +4365,11 @@
 			const el = byId('js-post-' + postId)
 			if (!el)
 			{
+				// asked for by a live insert and not placed yet: its render may predate this change
+				if (p.postInflight.has(postId) && p.postLate.get(postId) !== 'full')
+				{
+					p.postLate.set(postId, what)
+				}
 				return // not on this page
 			}
 			if (what === 'react' && isFaded(el))
@@ -3737,6 +4390,10 @@
 			{
 				case 'typing':
 					onTyping(p, info)
+					return
+
+				case 'resync':
+					requestCatchUp(p)
 					return
 
 				case 'post':
@@ -3760,9 +4417,26 @@
 						}
 						return
 					}
-					// the same second as the newest post shown is still new (dates have 1 s precision)
-					if (byId('js-post-' + postId) || toInt(data.post_date) < getLastDate(p.marker))
+					if (byId('js-post-' + postId))
 					{
+						return // on the page (or faded out here): post_state re-fetches it
+					}
+					// the same second as the newest post shown is still new (dates have 1 s precision)
+					if (toInt(data.post_date) < getLastDate(p.marker))
+					{
+						// an older post approved or undeleted (it keeps its post_date) that this viewer never had
+						// rendered, so post_state finds nothing to re-fetch, or a reply that committed after a
+						// newer-dated one (post_date is the request start, events go out in commit order): fetch
+						// it by id when it belongs between the posts this page shows (on the last page: above
+						// the first one).  Date 0 keeps last_date where it is; appendLive places it by id.
+						const container = getMessagesContainer()
+						const ids = container && p.live && L.postUrl && postId
+							? Array.from(container.querySelectorAll(':scope > .message--post')).map(postIdOf).filter(Boolean)
+							: []
+						if (ids.length && postId > Math.min(...ids) && (p.latest || postId < Math.max(...ids)))
+						{
+							queueNewPost(p, postId, 0)
+						}
 						return
 					}
 					if (!p.latest)
@@ -3775,7 +4449,14 @@
 					{
 						noteLiveInserted(postId, () => page === p)
 						bumpTitleCount('p' + postId)
-						queueNewPost(p, postId, toInt(data.post_date))
+						if (p.catchDeferred && p.catchFrom !== null)
+						{
+							runCatchUpNow(p) // brings this post and any the render -> subscribe window missed
+						}
+						else
+						{
+							queueNewPost(p, postId, toInt(data.post_date))
+						}
 					}
 					else
 					{
@@ -3787,8 +4468,9 @@
 
 				case 'post_edit':
 					// the member's own edit from another tab or device is applied too; only the tab
-					// that saved it (quick edit already shows the result) skips it
-					if (p.live && !(toInt(data.user_id) === myUid && isOwnRecentEdit(toInt(data.post_id))))
+					// that saved it (quick edit already shows the result) skips it.  ownEdits is filled
+					// by this tab's own edit-form submit, so the signal needs no editor id
+					if (p.live && !isOwnRecentEdit(toInt(data.post_id)))
 					{
 						queuePost(p, toInt(data.post_id), 'full')
 					}
@@ -3800,6 +4482,22 @@
 						queuePost(p, toInt(data.post_id), 'full')
 					}
 					return
+
+				case 'thread_state':
+				{
+					// the thread was hidden, deleted or merged away (no state): re-fetch every post shown,
+					// pinned to this thread_id.  live/post fades them out where this viewer may no longer
+					// see them (all of them after a merge) and re-renders them for viewDeleted viewers
+					const container = p.live ? getMessagesContainer() : null
+					if (container)
+					{
+						for (const el of container.querySelectorAll(':scope > .message--post'))
+						{
+							queuePost(p, postIdOf(el), 'full')
+						}
+					}
+					return
+				}
 
 				case 'react':
 					if (p.live && data.content_type === 'post')
@@ -3841,12 +4539,6 @@
 					p.dmAgain = false
 					enqueue('dmnew', () => fetchDmNew(p))
 				}
-				else if (p.dmAfterMore && page === p && !p.dmPending.size)
-				{
-					// the catch-up hit the server's cap: ask for the next ids, now after the rendered ones
-					p.dmAfterMore = false
-					enqueue('catchup', () => fetchDmAfter(p))
-				}
 			}
 		}
 
@@ -3883,6 +4575,7 @@
 				{
 					params.mark_read = 1
 				}
+				p.dmInflight.add(id)
 				const data = await liveAjax('POST', p.msgUrl, params)
 				if (page !== p)
 				{
@@ -3890,14 +4583,17 @@
 				}
 				if (data && data.rateLimited)
 				{
+					settleLate(p.dmInflight, p.dmLate, [id], null)
 					backOff(data.retryAfter)
 					enqueue('dmnew', () => fetchDmNew(p))
 					return
 				}
 				const date = p.dmPending.get(id)
 				p.dmPending.delete(id)
+				const replay = (mid, what) => queueDmMessage(p, mid, what)
 				if (!data || data.gone || !data.html || dmMessageEl(id))
 				{
+					settleLate(p.dmInflight, p.dmLate, [id], dmMessageEl(id) ? replay : null)
 					continue
 				}
 				setLastDate(p.marker, toInt(data.message_date) || date)
@@ -3905,90 +4601,135 @@
 				{
 					renderSeen(p)
 					startFollow(p)
+					settleLate(p.dmInflight, p.dmLate, [id], replay)
 				})
 			}
 		}
 
-		// Catch-up after the connection was down (events published meanwhile were lost): the ids of the
-		// messages after the newest one shown, from live/dm-message's after mode, go through fetchDmNew.
-		// A server without that mode answers with an error or without message_ids: asked once per page
-		// load, then never.
-		let dmAfterMissing = false
-		const fetchDmAfter = async p =>
+		// Catch-up by id (requestCatchUp): the ids of the conversation's messages from `from` [date, id]
+		// on, from live/dm-message's after mode, paged by its cursor (`next`).  `from` lies
+		// LATE_COMMIT_SLACK_S before the newest date shown when the gap began (a message can commit after
+		// a newer-dated one); ids already shown are skipped, the rest go through fetchDmNew.  A failed
+		// request (null) is asked again on the next reconnect; a reply without message_ids (gone) stops
+		// the catch-up for this page only, not for the later pages of an SPA session.  Ids below the
+		// first message shown (an earlier page, when the last page spans less than the slack) are skipped.
+		const fetchDmAfter = async (p, from) =>
 		{
 			const container = document.querySelector('.js-replyNewMessageContainer')
-			if (page !== p || dmAfterMissing || !p.msgUrl || !container)
+			if (page !== p || p.dmAfterMissing || !p.msgUrl || !container)
 			{
 				return
 			}
-			let lastId = toInt(p.marker.getAttribute('data-uss-rt-last-id'))
-			for (const el of container.querySelectorAll(MSG_SEL))
+			const shown = Array.from(container.querySelectorAll(':scope > .message--conversationMessage')).map(postIdOf).filter(Boolean)
+			const first = shown.length ? Math.min(...shown) : 0
+			let cursor = from
+			let queued = false
+			for (let round = 0; ; round++)
 			{
-				lastId = Math.max(lastId, toInt(msgId(el).replace('convMessage-', '')))
-			}
-			const afterDate = getLastDate(p.marker)
-			// a follow-up request (cap reached) whose cursor did not move would only fetch the same ids again
-			const cursor = afterDate + ':' + lastId
-			if (p.dmAfterCursor === cursor)
-			{
-				return
-			}
-			const data = await liveAjax('POST', p.msgUrl, {
-				conversation_id: toInt(p.marker.getAttribute('data-uss-rt-dm')),
-				after_date: afterDate,
-				after_id: lastId,
-			})
-			if (page !== p)
-			{
-				return
-			}
-			if (data && data.rateLimited)
-			{
-				backOff(data.retryAfter)
-				enqueue('catchup', () => fetchDmAfter(p))
-				return
-			}
-			// an error reply (null: a server without the after mode answers with an XF error) or a reply
-			// without message_ids (gone): not asked again on this page
-			if (!data || !Array.isArray(data.message_ids))
-			{
-				dmAfterMissing = true
-				return
-			}
-			for (const id of data.message_ids.map(toInt))
-			{
-				if (id && !dmMessageEl(id) && !p.dmPending.has(id))
+				if (round && !spend())
 				{
-					p.dmPending.set(id, 0)
+					enqueue('catchup-more', () => fetchDmAfter(p, cursor))
+					break
 				}
-			}
-			if (p.dmPending.size)
-			{
-				// a full page of ids (server cap DM_AFTER_MAX = 20): more may follow once these are shown
-				if (data.message_ids.length >= DM_AFTER_MAX)
+				const data = await liveAjax('POST', p.msgUrl, {
+					conversation_id: toInt(p.marker.getAttribute('data-uss-rt-dm')),
+					after_date: cursor[0],
+					after_id: cursor[1],
+				})
+				if (page !== p)
 				{
-					p.dmAfterCursor = cursor
-					p.dmAfterMore = true
+					return
 				}
+				if (data && data.rateLimited)
+				{
+					backOff(data.retryAfter)
+					enqueue('catchup-more', () => fetchDmAfter(p, cursor))
+					break
+				}
+				if (!data)
+				{
+					break // network error, stale CSRF token, XF error: transient, the next reconnect asks again
+				}
+				if (!Array.isArray(data.message_ids))
+				{
+					p.dmAfterMissing = true // gone: not asked again on this page
+					break
+				}
+				for (const id of data.message_ids.map(toInt))
+				{
+					if (id && id > first && !dmMessageEl(id) && !p.dmPending.has(id))
+					{
+						p.dmPending.set(id, 0)
+						queued = true
+					}
+				}
+				// a full page (server cap DM_AFTER_MAX) carries the cursor of its last row
+				const next = Array.isArray(data.next) && data.message_ids.length >= DM_AFTER_MAX
+					? [toInt(data.next[0]), toInt(data.next[1])] : null
+				if (!next || next[0] < cursor[0] || (next[0] === cursor[0] && next[1] <= cursor[1]))
+				{
+					break
+				}
+				cursor = next
+			}
+			if (queued)
+			{
 				enqueue('dmnew', () => fetchDmNew(p))
 			}
 		}
 
+		// one request per message at a time, a full re-render covering a reaction: two in flight could
+		// answer out of order and the older render would win.  A change arriving meanwhile waits in dmWant
+		// and is fetched once the running request has been answered.
 		const queueDmMessage = (p, id, what) =>
 		{
 			if (!dmMessageEl(id))
 			{
+				// asked for by a live insert and not placed yet: its render may predate this change
+				if (p.dmInflight.has(id) && p.dmLate.get(id) !== 'full')
+				{
+					p.dmLate.set(id, what)
+				}
 				return
 			}
-			const key = 'dm:' + id + ':' + what
+			if (p.dmWant.get(id) !== 'full')
+			{
+				p.dmWant.set(id, what)
+			}
+			const key = 'dm:' + id
+			const hold = w => holdWhileEditing(p, key, () => dmMessageEl(id), w, h => queueDmMessage(p, id, h))
 			const job = async () =>
 			{
+				if (p.dmRunning.has(id))
+				{
+					return // the running request queues this again when it ends
+				}
+				const want = p.dmWant.get(id)
+				p.dmWant.delete(id)
 				const el = dmMessageEl(id)
-				if (page !== p || !el || isEditing(el) || !p.msgUrl)
+				if (!want || page !== p || !el || !p.msgUrl)
 				{
 					return
 				}
-				const data = await liveAjax('POST', p.msgUrl, { message_id: id })
+				if (want !== 'react' && isEditing(el))
+				{
+					hold(want) // open in an editor: applied once it closes
+					return
+				}
+				p.dmRunning.add(id)
+				let data
+				try
+				{
+					data = await liveAjax('POST', p.msgUrl, { message_id: id })
+				}
+				finally
+				{
+					p.dmRunning.delete(id)
+					if (p.dmWant.has(id) && page === p)
+					{
+						enqueue(key, job)
+					}
+				}
 				const current = dmMessageEl(id)
 				if (page !== p || !data || !current)
 				{
@@ -3997,7 +4738,15 @@
 				if (data.rateLimited)
 				{
 					backOff(data.retryAfter)
+					if (p.dmWant.get(id) !== 'full')
+					{
+						p.dmWant.set(id, want)
+					}
 					enqueue(key, job)
+				}
+				else if ((data.gone || want !== 'react') && isEditing(current))
+				{
+					hold(data.gone ? 'full' : want) // an editor opened during the request
 				}
 				else if (data.gone)
 				{
@@ -4005,7 +4754,7 @@
 				}
 				else if (data.html)
 				{
-					replaceMessage(current, data.html, what)
+					replaceMessage(current, data.html, want)
 				}
 			}
 			enqueue(key, job)
@@ -4056,7 +4805,8 @@
 			{
 				return
 			}
-			// the mark moving down from an earlier message must not move what the member reads
+			// the mark moving down from an earlier message must not move what the member reads; at the end
+			// (or while typing) the reply form stays put and the messages grow upward, as for other live changes
 			keepReadingPosition(() =>
 			{
 				for (const el of stale)
@@ -4069,7 +4819,7 @@
 					const anchor = show.querySelector('.message-main') || show.querySelector('.message-cell--main') || show
 					anchor.appendChild(mark)
 				}
-			})
+			}, null, endPin(container))
 		}
 
 		const onDm = (p, data, info) =>
@@ -4078,6 +4828,10 @@
 			{
 				case 'typing':
 					onTyping(p, info)
+					return
+
+				case 'resync':
+					requestCatchUp(p)
 					return
 
 				case 'dm':
@@ -4099,12 +4853,19 @@
 						}, OWN_REPLY_CHECK_MS)
 						return
 					}
-					if (!id || (author && author === myUid) || dmMessageEl(id) || !p.latest
-						|| toInt(data.message_date) < getLastDate(p.marker))
+					// de-duplicated by id only: message_date is the request start, not the publish order, so
+					// an older date can still be a message this page has not shown (a dm event is sent on
+					// insert only, never for an old message)
+					if (!id || (author && author === myUid) || dmMessageEl(id) || !p.latest)
 					{
 						return
 					}
 					bumpTitleCount('m' + id)
+					if (p.catchDeferred && p.catchFrom !== null)
+					{
+						runCatchUpNow(p) // brings this message and any the render -> subscribe window missed
+						return
+					}
 					p.dmPending.set(id, toInt(data.message_date))
 					enqueue('dmnew', () => fetchDmNew(p))
 					return
@@ -4179,6 +4940,7 @@
 				body.replaceWith(freshBody)
 				onComplete(true)
 				XF.activate(freshBody)
+				releaseOld([body])
 				return false
 			})
 		}
@@ -4240,9 +5002,20 @@
 			detach: [],
 			postWant: new Map(), // post id -> 'full' | 'react', fetched together
 			newPosts: new Map(), // post id -> post_date of 'post' events not inserted yet
+			postInflight: new Set(), // post ids a live insert asked for and has not placed yet
+			postLate: new Map(), // post id -> 'full' | 'react' signalled while in postInflight
+			dmWant: new Map(), // message id -> 'full' | 'react' waiting for its re-render
+			dmRunning: new Set(), // message ids with a re-render request out
+			dmInflight: new Set(), // message ids a live insert asked for and has not placed yet
+			dmLate: new Map(), // message id -> 'full' | 'react' signalled while in dmInflight
+			catchFrom: null, // date a pending catch-up asks from (requestCatchUp); null = none pending
+			renderedAt: 0, // ms epoch the page's HTML was rendered (0 = unknown / from the SPA cache)
+			catchSkippable: false, // the pending catch-up is the page-load one (see runCatchUpWhenHeld)
+			catchDeferred: false, // page-load catch-up folded into the next post / dm event's fetch
 			follow: false, // the URL follows the message being read (after live inserts extend the page)
 			followTimer: null,
 			dmPending: new Map(),
+			dmAfterMissing: false, // live/dm-message's after mode answered without message_ids (gone)
 			readDates: new Map(),
 			activity: null,
 			presenceTimer: null,
@@ -4277,6 +5050,7 @@
 				page = p
 				setupActivity(p)
 				setupTypingSender(p)
+				requestCatchUp(p, renderTime())
 			}
 			else if (dm)
 			{
@@ -4287,11 +5061,25 @@
 				page = p
 				setupActivity(p)
 				setupTypingSender(p)
+				requestCatchUp(p, renderTime())
 			}
 			else if (isList)
 			{
 				page = newPage('list', null)
 			}
+			firstScanDone = true
+		}
+
+		// when the page's HTML was rendered: the navigation start for the document's own page, now for a
+		// frame the SPA has just fetched, 0 (unknown) for a frame from the SPA cache
+		let firstScanDone = false
+		const renderTime = () =>
+		{
+			if (!firstScanDone)
+			{
+				return Math.floor(performance.timeOrigin || 0)
+			}
+			return navFromCache ? 0 : Date.now()
 		}
 
 		const onEvent = (ch, data, info) =>
@@ -4336,41 +5124,106 @@
 			}
 		}
 
-		// Connection state of this browser's socket (own, or the leader's).  Events published while it was
-		// down (network loss, idle close, bfcache, leader failover: a new leader starts with its own socket
-		// down) are lost, so once it is up again the latest page fetches what it missed, after its channel
-		// is subscribed again, through the queue (jitter, visible tabs only, cap).  A thread page without
-		// live posts gets XF's notice from the next post event instead: core new-posts would also mark the
+		// Catch-up.  A page receives nothing while its channel is not held, so publications are lost:
+		// - between the server render and the first subscription (full load, SPA hop, a back/forward frame
+		//   from the SPA cache that may be minutes old);
+		// - while the connection is down (network loss, idle close, bfcache, leader failover: a new leader
+		//   starts with its own socket down);
+		// - while the channel alone is down on a live socket ('resync' from the transport).
+		// The latest page then fetches what it missed by id (fetchThreadAfter / fetchDmAfter) once its
+		// channel is held, through the queue (jitter, visible tabs only, cap).  catchFrom keeps the earliest
+		// date still owed, so a live insert meanwhile cannot move the catch-up past the gap.  A thread page
+		// without live posts gets XF's notice from the next post event instead: a catch-up would mark the
 		// thread read for posts this member never sees.
-		let up = false
-		let sawDown = false
-		const onState = isUp =>
+		const canCatchUp = p => !!(p && p.ch && p.latest && (p.kind === 'dm' || (p.kind === 'thread' && p.live)))
+
+		// renderedAt: set for the page-load catch-up only (requestCatchUp from scan); any other gap (socket
+		// down, channel resync) makes the pending catch-up a mandatory one
+		const markCatchUp = (p, renderedAt) =>
 		{
-			if (!isUp)
-			{
-				sawDown = sawDown || up
-				up = false
-				return
-			}
-			up = true
-			if (!sawDown)
+			if (!canCatchUp(p))
 			{
 				return
 			}
-			sawDown = false
-			const p = page
-			if (!p || !p.latest || !p.ch || (p.kind === 'thread' && !p.live))
+			const from = Math.max(0, getLastDate(p.marker) - LATE_COMMIT_SLACK_S)
+			p.catchFrom = p.catchFrom === null ? from : Math.min(p.catchFrom, from)
+			if (renderedAt === undefined)
+			{
+				p.catchSkippable = false
+				p.catchDeferred = false
+			}
+			else
+			{
+				p.renderedAt = renderedAt
+				p.catchSkippable = renderedAt > 0
+			}
+		}
+
+		const runCatchUpNow = p =>
+		{
+			p.catchDeferred = false
+			// read when the job runs: a later markCatchUp merges into the queued one (min), never replaces it
+			enqueue('catchup', () =>
+			{
+				if (page !== p || p.catchFrom === null)
+				{
+					return
+				}
+				const from = [p.catchFrom, 0]
+				p.catchFrom = null
+				return p.kind === 'thread' ? fetchThreadAfter(p, from) : fetchDmAfter(p, from)
+			})
+		}
+
+		// A subscribe that times out leaves catchFrom set: the next 'up' or 'resync' tries again.
+		// The page-load catch-up costs one PHP request per page view, almost always for nothing.  When the
+		// channel is held within CATCHUP_FRESH_MS of the render, it is folded into the next post / dm
+		// event instead: that event fetches everything after catchFrom (by id) in place of its own single
+		// post, so a post published in the render -> subscribe window still shows, at no extra request.
+		// A page that gets no further event keeps such a post hidden until reload (documented).
+		const runCatchUpWhenHeld = p =>
+		{
+			if (!canCatchUp(p) || p.catchFrom === null)
 			{
 				return
 			}
 			subscribedPromise(p.ch).then(ok =>
 			{
-				if (!ok || page !== p)
+				if (!ok || page !== p || p.catchFrom === null)
 				{
 					return
 				}
-				enqueue('catchup', () => (p.kind === 'thread' ? fetchNewPosts(p) : fetchDmAfter(p)))
+				if (p.catchSkippable && p.renderedAt && Date.now() - p.renderedAt <= CATCHUP_FRESH_MS)
+				{
+					p.catchSkippable = false
+					p.catchDeferred = true
+					return
+				}
+				p.catchSkippable = false
+				runCatchUpNow(p)
 			})
+		}
+
+		const requestCatchUp = (p, renderedAt) =>
+		{
+			markCatchUp(p, renderedAt)
+			runCatchUpWhenHeld(p)
+		}
+
+		let up = false
+		const onState = isUp =>
+		{
+			if (!isUp)
+			{
+				if (up)
+				{
+					markCatchUp(page)
+				}
+				up = false
+				return
+			}
+			up = true
+			runCatchUpWhenHeld(page)
 		}
 
 		return {
@@ -4942,10 +5795,19 @@
 				})
 				footer.appendChild(ask)
 			}
-			const close = createEl('button', 'button button--link button--small ussAcc-toast-close', XF.phrase('uss_acc_live_close'))
+			// compact: a small × in the top corner; the footer only exists for the desktop-notification offer
+			const close = createEl('button', 'ussAcc-toast-close')
 			close.type = 'button'
-			footer.appendChild(close)
-			content.appendChild(footer)
+			close.setAttribute('aria-label', XF.phrase('uss_acc_live_close'))
+			close.title = XF.phrase('uss_acc_live_close')
+			const x = createEl('span', '', '×')
+			x.setAttribute('aria-hidden', 'true')
+			close.appendChild(x)
+			content.appendChild(close)
+			if (footer.firstElementChild)
+			{
+				content.appendChild(footer)
+			}
 			item.appendChild(content)
 
 			// newest nearest to the anchored edge; at most 3 (the oldest beyond that fades out like a dismiss)
@@ -5265,6 +6127,11 @@
 				clearTimeout(reconnectTimer)
 				reconnectTimer = null
 				attempt = 0
+				offlineDeferred = false
+				if (ws && ws.readyState === WebSocket.CONNECTING)
+				{
+					dropSocket() // started on the old network path: it would block this retry for minutes
+				}
 				openSocket()
 			}
 		})
@@ -5282,6 +6149,10 @@
 					if (msg.vis)
 					{
 						markActive()
+					}
+					if (msg.wake)
+					{
+						retryOnWake()
 					}
 					// a new follower must not wait for the next heartbeat to learn the state
 					const isNew = !stateTold.has(msg.tab)
@@ -5413,6 +6284,7 @@
 		on,
 		subscribe,
 		unsubscribe,
+		whenSubscribed: subscribedPromise,
 		publishTyping,
 		presence,
 		isConnected,

@@ -95,6 +95,7 @@
   <phrase title="uss_acc_analytics_history" version_id="1000070" version_string="1.0.0"><![CDATA[History changes (send nothing extra)]]></phrase>
   <phrase title="uss_acc_live_enable_desktop" version_id="1010070" version_string="1.1.0"><![CDATA[Enable desktop notifications]]></phrase>
   <phrase title="uss_acc_live_new_alert" version_id="1010070" version_string="1.1.0"><![CDATA[New alert]]></phrase>
+  <phrase title="uss_acc_live_post_gone_editing" version_id="1010370" version_string="1.1.3"><![CDATA[This post has been removed, so your changes cannot be saved. Copy your text before closing the editor.]]></phrase>
   <phrase title="uss_acc_live_rate_limited" version_id="1010070" version_string="1.1.0"><![CDATA[Too many live updates. Please wait a moment.]]></phrase>
   <phrase title="uss_acc_live_seen" version_id="1010070" version_string="1.1.0"><![CDATA[Seen]]></phrase>
   <phrase title="uss_acc_live_several_typing" version_id="1010070" version_string="1.1.0"><![CDATA[Several people are typing…]]></phrase>

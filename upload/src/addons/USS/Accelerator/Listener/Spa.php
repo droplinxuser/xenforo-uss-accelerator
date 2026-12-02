@@ -135,11 +135,24 @@ class Spa
 			if ($app->container()->isCached('session'))
 			{
 				$session = $app->session();
-				if ($session->isStarted() && (int) $session->get('userId') !== State::$startUserId)
+				// a logout leaves the session not started (XF 2.3 LoginPlugin::logoutVisitor()), so a
+				// member's request whose session is gone by now changed the user too
+				$userId = $session->isStarted() ? (int) $session->get('userId') : 0;
+				if ($userId !== State::$startUserId)
 				{
 					// prerenderCache too: Chromium treats the two as separate (we never prerender,
-					// but third-party rules or Cloudflare Speed Brain might)
-					$response->header('Clear-Site-Data', '"prefetchCache", "prerenderCache"');
+					// but third-party rules or Cloudflare Speed Brain might).  Merged with what is
+					// already there: XF's logout sends "cache" (LoginPlugin::clearSiteData()).
+					$have = (string) $response->header('Clear-Site-Data');
+					$want = $have === '' ? [] : array_map('trim', explode(',', $have));
+					foreach (['"prefetchCache"', '"prerenderCache"'] as $type)
+					{
+						if (!in_array($type, $want, true))
+						{
+							$want[] = $type;
+						}
+					}
+					$response->header('Clear-Site-Data', implode(', ', $want));
 
 					return;
 				}

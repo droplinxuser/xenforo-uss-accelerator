@@ -1,5 +1,148 @@
 # Changelog
 
+## 1.1.3 (2026-12-03)
+
+Realtime privacy and permissions:
+- Typing tokens (the only channels browsers may publish to) are issued only to members who may reply:
+  not in a locked thread, under a reply ban, without reply permission or in a closed conversation.
+  Those members no longer see typing indicators there either.
+- `post_edit` and `dm_edit` signals no longer carry the editor's user id, so subscribers cannot tell
+  which member or moderator edited a post (including silent edits). The tab that saved an edit still
+  skips its own signal.
+- `post_state` signals no longer carry the new state, so subscribers cannot tell a soft delete, a hard
+  delete and a move to the approval queue apart. Each viewer's outcome still comes from the
+  single-post route under their own permissions.
+- Logging out disconnects the member's realtime connections (code 4000). Other tabs in the same
+  browser stop instead of staying connected as that member until the token expired; the member's
+  other logged-in devices reconnect with fresh tokens. Logging out of the Admin CP does not.
+
+Realtime coverage:
+- An older post that is approved or undeleted now appears live for viewers who never had it on their
+  page: the live page fetches it by id when it falls between the posts shown and places it in id order.
+  Previously it was dropped as older than the newest post shown and appeared only after a reload.
+- Permanently deleting a soft-deleted post now signals the thread, so viewers who see deleted posts
+  drop the stale placeholder.
+- A live thread page or conversation catches up by id whenever it may have missed events: after its
+  first subscription (replies posted between the page render and the subscribe were lost), on a
+  back/forward page restored from the SPA cache, after a reconnect, and when its channel alone was
+  resubscribed on a live connection (expired or refused subscription token). It lists the ids from
+  60 s before the newest post or message shown and renders the ones it lacks. New after mode on
+  `uss-acc/live/post` (`thread_id` + `after_date` + `after_id`); `uss-acc/live/dm-message`'s after mode
+  now returns a `next` cursor. When the channel is held within 5 s of the render, the first-subscribe
+  catch-up waits for the page's first live event and replaces that event's fetch, so a quiet page
+  costs no extra request; a reply committed in those seconds with no later event stays hidden until
+  the next event, reconnect or reload.
+- A reply or message whose request ran long and committed after a newer-dated one is no longer
+  dropped as older than the newest one shown: live pages de-duplicate by id and place it by id.
+- A catch-up reply that arrives after a live insert has moved the last date is merged instead of
+  discarded.
+- The Messenger re-fetches the open chat when its channel is resubscribed on a live connection.
+- Moving posts signals both threads: the moved posts fade out of the old thread's pages and are
+  inserted on the target thread's live pages. A move of more than 20 posts signals each old thread
+  once (`thread_state`) and leaves the target thread to the next load. Deleting, hiding or merging a thread signals it once
+  (`thread_state`), and its open live pages re-check the posts they show. New class extensions:
+  `XF\Entity\Thread`, `XF\Service\Post\MoverService`, `XF\Service\Thread\MergerService`.
+- Badge count pushes carry the time the server read them (`at`), and the browser ignores one older
+  than a push it already applied, so a late push can no longer overwrite a newer badge number.
+- Live re-renders no longer overlap. A post re-render run, a conversation message re-render and the
+  Messenger's message refresh each wait for the previous request to be answered, so a slower, older
+  answer can no longer overwrite a newer one (a removed reaction coming back, an undeleted post fading
+  out again). Changes that arrive meanwhile are fetched afterwards.
+- An edit, reaction or delete signalled while its post or message is still being fetched for a live
+  insert is applied once it is on the page, instead of being dropped and leaving the pre-change copy.
+- Updates for a post or message the member has open in the editor are held until the editor closes
+  (saved or cancelled) instead of being dropped, so a cancelled edit no longer shows stale content.
+  Reaction bars still update under an open editor, and a `gone` answer no longer removes an open
+  editor. The hold is checked locally and spends no fetch budget.
+- An edit the server rejects no longer marks the post as this tab's own edit, so the member's next
+  edit of that post from another tab or device still shows here; an accepted save keeps the mark
+  only 3 s after its reply.
+- A quick reply (thread or conversation) whose answer lists a post or message that a live fetch
+  already inserted while the reply was in flight no longer adds a second copy of it. Previously only
+  the opposite order was de-duplicated.
+- A conversation message that arrives late (a fetch waiting out a 429, the own-message fallback,
+  catch-up ids) is placed before the first newer message, as posts already were, instead of at the end.
+- A live reaction re-render also updates the viewer's own React button, so after reacting in another
+  tab or on another device a click no longer toggles the reaction the wrong way.
+
+- Moderators who can see deleted posts get the deleted-post placeholder live when a post is
+  soft-deleted, as a fresh page shows it. Before, the live update put the full post back. Placeholders
+  rendered with the page are now found by later live updates (undelete, permanent delete) too.
+- A post removed while its author has it open in quick edit keeps the editor and its text, shows a
+  notice that the post was removed, and holds back Save, which could only fail with a "post not found"
+  error. When the editor closes the post fades out as for other viewers.
+
+Realtime layout:
+- Browser scroll anchoring is always switched back on after a live change. Two changes in the same
+  frame (several posts removed at once, a message and its "Seen" mark) could leave it off for the rest
+  of the visit, so later image loads or expanded content above the viewport moved the page.
+- A quick-edit form the member is typing in stays still while posts arrive, change or go around it,
+  instead of moving with the earlier posts in chat mode.
+- The "Seen" mark in a conversation no longer pushes the reply form down while the member types or
+  reads at the end.
+- Images and embeds that finish loading after a live insert or re-render no longer push the quick
+  reply down for a reader at the end (compensated for 5 s while it is in view; a scroll by the member
+  is never undone).
+- Replaced and removed live posts and messages are released (handler entries, tooltips) when the SPA
+  is on, so a busy page no longer keeps every old render, and a tooltip open on a replaced post closes.
+- An update to a post or message with an open menu ("...", Share, moderator tools) waits until the
+  menu closes, as for an open editor. A full re-render keeps the quotes and spoilers the viewer
+  expanded and ignored content they revealed.
+
+Realtime transport:
+- A connection that stops receiving frames is dropped at once instead of waiting for the browser's
+  close handshake (up to 60 s on a dead link), so the page stops showing as live and reconnects sooner.
+- A connection that never finishes opening (blackholed network, unanswered upgrade) is given up after
+  about 20 s instead of the browser's own timeout of up to several minutes. Coming back online drops
+  a connection still opening on the old network path.
+- `navigator.onLine === false` no longer stops realtime for the life of the page: the client waits
+  one 30 s round, then tries anyway. The `online` event still reconnects at once.
+- Switching back to a tab cuts a long reconnect or token backoff short (at most once per 30 s, and
+  only when more than 15 s are left). Follower heartbeats do not, so the backoff still holds while
+  the server keeps failing.
+- After an ordinary reconnect the badge counts are re-read with one token request, spread over 1-21 s.
+  Counts pushes sent while disconnected were lost, so badges stayed stale on pages without live
+  threads or messages.
+- A subscription token refresh that Centrifugo refuses with a non-temporary error no longer repeats
+  the token request every 5 s until the subscription expires.
+
+Messenger and conversations:
+- A message the member sends from another tab or device while the open chat is fetching no longer
+  stays missing: the running fetch runs one more round instead of ignoring the signal.
+- After a reconnect the open chat catches up once its conversation channel is subscribed again, so a
+  message sent between the catch-up and the resubscribe is no longer lost.
+- Opening a chat that is replaced by another click, a back/forward step or a close while its editor
+  files load no longer mounts over the newer chat (wrong conversation, a pane stuck loading, leaked
+  listeners).
+- A reply the server rejects after the member has switched to another chat is saved as that
+  conversation's draft instead of being lost with the replaced composer.
+- On live conversation pages, a failed catch-up (network error, expired CSRF token) is retried on the
+  next reconnect, and a "gone" answer stops catch-up for that conversation page only. Before, either
+  turned off conversation catch-up for every later page of the SPA session.
+
+SPA:
+- The auto-click of a page's `[data-load-auto-click]` element is tied to the page that scheduled it:
+  the element is taken at swap time, as XF core does, and clicked 100 ms later only if that page is
+  still shown. A newer page swapped in within those 100 ms no longer has its element clicked twice.
+- A view transition that the browser skips or aborts (invalid state, hidden document) no longer
+  surfaces as an unhandled `InvalidStateError`; the page still swaps, without the animation.
+- Logging out now sends `Clear-Site-Data: "prefetchCache", "prerenderCache"`. XF 2.3 leaves the
+  session not started after a logout, which the check skipped, so prefetches made as the member
+  could survive the logout. The value is merged with XF's own `"cache"` instead of replacing it.
+
+- Back/forward on thread and forum lists restores to the row that was at the top, so an ad slot or
+  widget above the list with another height on return no longer shifts the position. A refetched list
+  that has reordered is followed only within one screen of the saved position.
+- Pages left by SPA navigation switch off the Siropu Shoutbox widget's refresh interval and timers,
+  which otherwise threw "Cannot read properties of null (reading 'offsetHeight')" after the old page
+  was released, and kept polling.
+
+Live alert toasts:
+- Compact card: the Close button and its footer bar are gone; a small × sits in the top corner
+  (a 40 px tap target on touch screens). The footer appears only for the desktop-notification offer.
+- Rounded corners, hairline border, soft layered shadow and a frosted background where supported,
+  in place of the style's thick top bar. Colours still come from the style's properties.
+
 ## 1.1.2 (2026-12-03)
 
 Owner-approved changes from the 1.1.0 audit. Some change defaults or upgrade behaviour; read the

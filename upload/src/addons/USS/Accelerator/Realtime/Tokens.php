@@ -192,7 +192,10 @@ final class Tokens
 			'channel' => $channel,
 			'token' => Jwt::hs256($claims, $config->secret),
 			'exp' => $exp,
-			'typing' => self::typingToken($channel, $claims, $config),
+			// the typing twin is a publish grant (allow_publish_for_subscriber; Centrifugo OSS has no
+			// per-token publish control), so only for members who may reply here.  Members who cannot
+			// reply (locked, reply-banned, no postReply) therefore do not see typing either.
+			'typing' => ($config->typing && $thread->canReply()) ? self::typingToken($channel, $claims, $config) : null,
 		];
 	}
 
@@ -218,6 +221,7 @@ final class Tokens
 			return null;
 		}
 
+		$master = null;
 		if ($conversation instanceof ConversationUser)
 		{
 			if ((int) $conversation->owner_user_id !== $userId || !$conversation->conversation_id || !$conversation->exists())
@@ -225,6 +229,8 @@ final class Tokens
 				return null;
 			}
 			$conversationId = (int) $conversation->conversation_id;
+			// only the typing grant reads the master (canReply)
+			$master = $config->typing ? $conversation->Master : null;
 		}
 		else if ($conversation instanceof ConversationMaster)
 		{
@@ -241,6 +247,7 @@ final class Tokens
 				}
 			}
 			$conversationId = (int) $conversation->conversation_id;
+			$master = $conversation;
 		}
 		else
 		{
@@ -266,7 +273,9 @@ final class Tokens
 			'channel' => $channel,
 			'token' => Jwt::hs256($claims, $config->secret),
 			'exp' => $exp,
-			'typing' => self::typingToken($channel, $claims, $config),
+			// closed conversation / no 'reply' permission: no publish grant (and so no typing display)
+			'typing' => ($config->typing && $master instanceof ConversationMaster && $master->canReply())
+				? self::typingToken($channel, $claims, $config) : null,
 		];
 	}
 }

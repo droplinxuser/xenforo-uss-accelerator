@@ -7,6 +7,7 @@ use XF\ControllerPlugin\ThreadPlugin;
 use XF\Entity\ConversationMaster;
 use XF\Entity\ConversationMessage;
 use XF\Entity\Post;
+use XF\Entity\Thread;
 use XF\Mvc\ParameterBag;
 use XF\Mvc\Reply\AbstractReply;
 use XF\Pub\Controller\AbstractController;
@@ -19,8 +20,9 @@ use XF\Repository\UserAlertRepository;
 
 /**
  * C2 live HTML, rendered per viewer.  Route: prefix uss-acc, sub_name live, format "live/", so
- *   POST uss-acc/live/post        (post_id, or post_ids "1,2,3" [+ thread_id, mark_read]: up to 20 posts
- *                                 of one thread) -> actionPost
+ *   POST uss-acc/live/post        (post_id or post_ids "1,2,3" [+ thread_id, mark_read]: up to 20 posts
+ *                                 of one thread, or thread_id + after_date [+ after_id]: catch-up
+ *                                 ids) -> actionPost
  *   POST uss-acc/live/dm-message  (message_id[, mark_read], or conversation_id + after_date
  *                                 [+ after_id]: catch-up ids) -> actionDmMessage
  *   POST uss-acc/live/alert                                  -> actionAlert (toast; marks nothing viewed)
@@ -32,7 +34,8 @@ use XF\Repository\UserAlertRepository;
  * Replies (XF JSON renderer):
  *  - visible to this viewer: a normal XF view reply, i.e. {status:'ok', html:{content, css, js, ...}, ...}
  *    with the core single-item templates (post_edit_new_post / conversation_message_edit_new_message,
- *    the same output as an inline edit), so the client inserts it with XF.setupHtmlInsert().
+ *    the same output as an inline edit), so the client inserts it with XF.setupHtmlInsert().  A
+ *    soft-deleted post (viewDeleted viewers) is the post_deleted placeholder, as thread_view renders it.
  *    Extra JSON params: post_id + message_state, or message_id + conversation_id.
  *  - not found, or not viewable by this viewer: {status:'ok', gone:true} (never says which, so the
  *    existence of hidden content is not revealed).
@@ -59,6 +62,9 @@ class LiveController extends AbstractController
 	/** message ids per dm-message catch-up reply */
 	private const int DM_AFTER_MAX = 20;
 
+	/** post ids per post catch-up reply (ids only, no HTML) */
+	private const int POSTS_AFTER_MAX = 50;
+
 	public function actionPost(ParameterBag $params)
 	{
 		$this->assertPostOnly();
@@ -79,7 +85,9 @@ class LiveController extends AbstractController
 		$postId = $this->filter('post_id', 'uint');
 		if (!$postId)
 		{
-			return $this->ussAccGone();
+			$threadId = $this->filter('thread_id', 'uint');
+
+			return $threadId ? $this->ussAccPostsAfter($threadId) : $this->ussAccGone();
 		}
 
 		$visitor = \XF::visitor();
@@ -100,6 +108,14 @@ class LiveController extends AbstractController
 			return $this->ussAccGone();
 		}
 
+		// thread_id (the thread the page shows) pins the post like the batch does: a post moved to
+		// another thread is gone for this page
+		$pinned = $this->filter('thread_id', 'uint');
+		if ($pinned && (int) $post->thread_id !== $pinned)
+		{
+			return $this->ussAccGone();
+		}
+
 		$thread = $post->Thread;
 
 		$this->plugin(ThreadPlugin::class)->fetchExtraContentForPostsFullView([$post->post_id => $post], $thread);
@@ -114,7 +130,21 @@ class LiveController extends AbstractController
 			'templateOverrides' => $typeHandler->getThreadViewTemplateOverrides($thread),
 		];
 
-		$reply = $this->view('USS\Accelerator:Live\Post', 'post_edit_new_post', $viewParams);
+		if ($post->message_state === 'deleted')
+		{
+			// post_edit_new_post always renders post_macros::post; thread_view shows a soft-deleted post to
+			// viewDeleted viewers as the post_deleted placeholder, and so does uss_acc_live_posts
+			$reply = $this->view('USS\Accelerator:Live\Post', 'uss_acc_live_posts', [
+				'posts' => [$post->post_id => $post],
+				'thread' => $thread,
+				'firstPostPinned' => $viewParams['isPinnedFirstPost'],
+				'templateOverrides' => $viewParams['templateOverrides'],
+			]);
+		}
+		else
+		{
+			$reply = $this->view('USS\Accelerator:Live\Post', 'post_edit_new_post', $viewParams);
+		}
 		$reply->setJsonParams([
 			'post_id' => (int) $post->post_id,
 			'message_state' => (string) $post->message_state,
@@ -256,6 +286,86 @@ class LiveController extends AbstractController
 		return $this->ussAccPrivate($reply);
 	}
 
+	/**
+	 * Catch-up for a live thread page whose subscription missed publications (first subscribe after the
+	 * render, reconnect, resubscribe, a back/forward frame): [post_id, post_date] of up to 50 posts of
+	 * the thread after (after_date, after_id), in (post_date, post_id) order, as JSON param `posts`, plus
+	 * `next` [date, id] when the page is full.  The client asks from some time before the newest date it
+	 * shows (post_date is the request start, not the commit order), skips the ids it has, and renders the
+	 * rest through post_ids.  No HTML.  Only states this viewer may see (Thread::canViewModeratedPosts()
+	 * or own, canViewDeletedPosts()); the batch re-checks Post::canView() anyway.  {gone:true} when the
+	 * thread is not viewable.  One Thread load (with forum permissions) and one indexed range read on
+	 * (thread_id, post_date).  Counted by the rate limit in ussAccPrecheck() (one cache fetch and save).
+	 */
+	protected function ussAccPostsAfter(int $threadId): AbstractReply
+	{
+		$visitor = \XF::visitor();
+
+		/** @var Thread|null $thread */
+		$thread = $this->em()->find(Thread::class, $threadId, [
+			'Forum',
+			'Forum.Node',
+			'Forum.Node.Permissions|' . $visitor->permission_combination_id,
+		]);
+		if (!$thread || !$thread->canView())
+		{
+			return $this->ussAccGone();
+		}
+
+		$afterDate = $this->filter('after_date', 'uint');
+		$afterId = $this->filter('after_id', 'uint');
+
+		$db = \XF::db();
+		$rows = $db->fetchAll($db->limit(
+			'SELECT post_id, post_date, message_state, user_id
+				FROM xf_post
+				WHERE thread_id = ?
+					AND (post_date > ? OR (post_date = ? AND post_id > ?))
+				ORDER BY post_date, post_id',
+			self::POSTS_AFTER_MAX
+		), [$threadId, $afterDate, $afterDate, $afterId]);
+
+		$userId = (int) $visitor->user_id;
+		$moderated = null;
+		$deleted = null;
+		$posts = [];
+		foreach ($rows as $row)
+		{
+			$state = $row['message_state'];
+			if ($state === 'moderated')
+			{
+				$moderated ??= (bool) $thread->canViewModeratedPosts();
+				if (!$moderated && (int) $row['user_id'] !== $userId)
+				{
+					continue;
+				}
+			}
+			else if ($state === 'deleted')
+			{
+				$deleted ??= (bool) $thread->canViewDeletedPosts();
+				if (!$deleted)
+				{
+					continue;
+				}
+			}
+			else if ($state !== 'visible')
+			{
+				continue;
+			}
+			$posts[] = [(int) $row['post_id'], (int) $row['post_date']];
+		}
+
+		$reply = $this->message('');
+		$reply->setJsonParam('posts', $posts);
+		if (count($rows) >= self::POSTS_AFTER_MAX)
+		{
+			$last = end($rows);
+			$reply->setJsonParam('next', [(int) $last['post_date'], (int) $last['post_id']]);
+		}
+
+		return $this->ussAccPrivate($reply);
+	}
+
 	public function actionDmMessage(ParameterBag $params)
 	{
 		$this->assertPostOnly();
@@ -343,8 +453,9 @@ class LiveController extends AbstractController
 
 	/**
 	 * Catch-up after a lost connection: the ids of up to 20 messages of one conversation after
-	 * (after_date, after_id), oldest first, so the client renders them through the message_id path.
-	 * No HTML.  {gone:true} when the visitor is not an active recipient (no ConversationUser row, the
+	 * (after_date, after_id), oldest first, so the client renders them through the message_id path,
+	 * plus `next` [date, id] when the page is full (the client asks from before its newest date and
+	 * skips the ids it has, so it pages by this cursor, not by what it renders).  No HTML.  {gone:true} when the visitor is not an active recipient (no ConversationUser row, the
 	 * same check as ConversationMaster::canView()).  Counted by the rate limit in ussAccPrecheck().
 	 */
 	protected function ussAccDmAfter(int $conversationId): AbstractReply
@@ -362,8 +473,8 @@ class LiveController extends AbstractController
 		$afterId = $this->filter('after_id', 'uint');
 
 		$db = \XF::db();
-		$ids = $db->fetchAllColumn($db->limit(
-			'SELECT message_id
+		$rows = $db->fetchAll($db->limit(
+			'SELECT message_id, message_date
 				FROM xf_conversation_message
 				WHERE conversation_id = ?
 					AND (message_date > ? OR (message_date = ? AND message_id > ?))
@@ -372,7 +483,12 @@ class LiveController extends AbstractController
 		), [$conversationId, $afterDate, $afterDate, $afterId]);
 
 		$reply = $this->message('');
-		$reply->setJsonParam('message_ids', array_map('intval', $ids));
+		$reply->setJsonParam('message_ids', array_map('intval', array_column($rows, 'message_id')));
+		if (count($rows) >= self::DM_AFTER_MAX)
+		{
+			$last = end($rows);
+			$reply->setJsonParam('next', [(int) $last['message_date'], (int) $last['message_id']]);
+		}
 
 		return $this->ussAccPrivate($reply);
 	}

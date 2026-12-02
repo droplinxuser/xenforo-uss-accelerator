@@ -500,6 +500,14 @@
 				on('react', (d, m) => this.onReact(d, m))
 				on('typing', (d, m) => this.onTyping(d, m))
 				on('state', d => this.onRtState(d))
+				// the open chat's channel was resubscribed on a live socket: messages sent meanwhile were lost
+				on('resync', (d, m) =>
+				{
+					if (this.chat && this.channelId(m, null) === this.chat.id)
+					{
+						this.fetchNew(false)
+					}
+				})
 			}
 
 			this.subscribeRows(this.listEl)
@@ -712,11 +720,26 @@
 					this.later(() =>
 					{
 						this.refreshTopRows()
-						if (this.chat)
+						const chat = this.chat
+						if (!chat)
 						{
-							this.fetchNew(false)
-							this.refreshPresence()
+							return
 						}
+						// fetch only once the dm channel is held again, so a message published between the
+						// fetch and the resubscribe is either in the fetch or delivered as an event
+						const rt = rtApi()
+						const wait = (rt && typeof rt.whenSubscribed === 'function' && this.isSubscribed(chat))
+							? Promise.resolve(rt.whenSubscribed(chat.channel)).catch(() => false)
+							: Promise.resolve(false)
+						wait.then(() =>
+						{
+							// refused / timed out (false) still catches up, only later
+							if (!this.destroyed && this.chat === chat)
+							{
+								this.fetchNew(false)
+								this.refreshPresence()
+							}
+						})
 					}, jitter())
 				}
 			}
@@ -1378,7 +1401,8 @@
 			{
 				return
 			}
-			this.chatAbort = null
+			// chatAbort is kept until the pane is mounted: insertHtml may wait for the editor JS/CSS, and
+			// a newer openChat / closeChat / destroy must be able to cancel this one meanwhile
 			this.chatEl.classList.remove('is-loading')
 			this.chatEl.removeAttribute('aria-busy')
 
@@ -1397,13 +1421,26 @@
 
 			const nodes = await insertHtml(json.html, nodes =>
 			{
+				if (abort.signal.aborted || this.destroyed)
+				{
+					return // superseded: leave the newer pane alone (nodes stay detached, not activated)
+				}
 				destroyEditors(this.chatEl)
 				clearNode(this.chatEl)
 				nodes.forEach(n => this.chatEl.append(n))
 			})
-			const inner = nodes.find(n => n.matches && n.matches('.js-ussMsgrChatInner'))
-			if (inner && !this.destroyed)
+			if (abort.signal.aborted || this.destroyed)
 			{
+				return
+			}
+			if (this.chatAbort === abort)
+			{
+				this.chatAbort = null
+			}
+			const inner = nodes.find(n => n.matches && n.matches('.js-ussMsgrChatInner'))
+			if (inner && inner.isConnected)
+			{
+				this.unmountChat()
 				this.chat = null
 				this.mountChat(inner, { initial: false })
 			}
@@ -1474,6 +1511,7 @@
 				fetchTimer: null,
 				idsTimer: null,
 				idsWanted: new Set(),
+				idsLate: new Set(), // ids changed while fetchNew was bringing them: refreshed once it is done
 				// peers whose dot presence (or a live event) has confirmed: presence may turn these off
 				presenceKnown: new Set(),
 				sendQueued: false,
@@ -1633,6 +1671,21 @@
 						if (!chat.sending)
 						{
 							draft.triggerSave()
+						}
+						else
+						{
+							// kept until the reply answers: saved as the draft if the server rejects it after
+							// this composer is gone (flood check, permission, validation)
+							try
+							{
+								XF.trigger(form, XF.customEvent('draft:beforesave')) // lets the editor sync its HTML
+								const url = (draft.options && draft.options.draftUrl) || form.getAttribute('data-draft-url')
+								chat.unsent = url ? { url, data: typeof XF.getDefaultFormData === 'function' ? XF.getDefaultFormData(form) : new FormData(form) } : null
+							}
+							catch (e)
+							{
+								chat.unsent = null
+							}
 						}
 						// XF.Draft's interval can never be cleared (action.js): point it at an empty stub
 						// form so it neither saves again nor keeps this form, its editor and attachments alive
@@ -2172,6 +2225,7 @@
 				return
 			}
 			chat.fetchingNew = true
+			chat.refetchNew = false // this run queries from the last bubble anyway: a stale flag adds nothing
 			try
 			{
 				for (let round = 0; round < 5 && this.chat === chat; round++)
@@ -2203,6 +2257,12 @@
 			finally
 			{
 				chat.fetchingNew = false
+				if (chat.idsLate && chat.idsLate.size && this.chat === chat)
+				{
+					const late = Array.from(chat.idsLate)
+					chat.idsLate.clear()
+					late.forEach(i => this.scheduleIds(i))
+				}
 				if (own && chat.sending === null)
 				{
 					// anything still pending did not come back (should not happen): drop it
@@ -2231,8 +2291,17 @@
 		scheduleIds (id)
 		{
 			const chat = this.chat
-			if (!chat || !this.bubbleOf(id))
+			if (!chat)
 			{
+				return
+			}
+			if (!this.bubbleOf(id))
+			{
+				// fetchNew may be bringing it with a render from before this change
+				if (chat.fetchingNew && chat.idsLate && toInt(id))
+				{
+					chat.idsLate.add(toInt(id))
+				}
 				return
 			}
 			chat.idsWanted.add(toInt(id))
@@ -2242,19 +2311,28 @@
 			}
 			chat.idsTimer = this.later(async () =>
 			{
-				chat.idsTimer = null
+				// idsTimer stays set until the answer is placed: ids wanted meanwhile wait in idsWanted for
+				// the run below, so an older render never lands after a newer one
 				if (this.chat !== chat)
 				{
+					chat.idsTimer = null
 					return
 				}
 				const ids = Array.from(chat.idsWanted).slice(0, 20)
 				ids.forEach(i => chat.idsWanted.delete(i))
-				const json = await quietGet(this.urlFor(this.cfg.messagesUrl, chat.id), formOf(ids.map(i => ['ids[]', i])))
-				if (json && this.chat === chat)
+				try
 				{
-					await this.placeBubbles(json, 'ids')
+					const json = await quietGet(this.urlFor(this.cfg.messagesUrl, chat.id), formOf(ids.map(i => ['ids[]', i])))
+					if (json && this.chat === chat)
+					{
+						await this.placeBubbles(json, 'ids')
+					}
 				}
-				if (chat.idsWanted.size)
+				finally
+				{
+					chat.idsTimer = null
+				}
+				if (chat.idsWanted.size && this.chat === chat)
 				{
 					this.scheduleIds(Array.from(chat.idsWanted)[0])
 				}
@@ -2494,6 +2572,18 @@
 			const ok = data && !data.errors && !data.exception && !data.errorHtml && data.status === 'ok'
 			if (this.chat !== chat)
 			{
+				const unsent = chat.unsent
+				chat.unsent = null
+				if (!ok)
+				{
+					// XF shows the error, but the composer holding this text has been replaced: keep the
+					// text as the conversation's draft so it is there when the member comes back
+					if (unsent)
+					{
+						XF.ajax('post', unsent.url, unsent.data, () => {}, { skipDefault: true, skipError: true, global: false })
+					}
+					return
+				}
 				// the pane this reply was sent from has been replaced (another chat, a reload, another
 				// page): the reply is saved, so stay where the member is
 				if (ok)
@@ -2612,6 +2702,9 @@
 			}
 			if (author === this.me && chat.fetchingNew)
 			{
+				// the running fetch may have queried before this message committed (a send from another
+				// device or tab has no onSendResponse refetch): have it run one more round
+				chat.refetchNew = true
 				return
 			}
 			if (document.visibilityState !== 'visible')

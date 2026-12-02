@@ -56,6 +56,32 @@ class Session extends XFCP_Session
 		return $result;
 	}
 
+	/**
+	 * Logout (DESIGN.md C2 revocation): end the member's realtime connections with code 4000.  Their
+	 * other logged-in devices reconnect with fresh tokens; a tab of this browser that still holds the
+	 * member's socket gets 403 from uss-acc/realtime-token and stops, so it no longer receives the
+	 * member's personal-channel signals or keeps them in presence.  Sent after the response.  Only a
+	 * front-end logout does this; an Admin CP logout leaves the public connections alone.
+	 */
+	#[\Override]
+	public function logoutUser()
+	{
+		// read before the parent call: it clears userId
+		$userId = (int) $this->get('userId');
+
+		$result = parent::logoutUser();
+
+		// front-end logout only: the Admin CP session (session_admin) uses this class too, and leaving
+		// it does not end the member's public login
+		if ($userId > 0 && \XF::app() instanceof PubApp)
+		{
+			// never throws (Publisher logs its own failures); options only, no query
+			\USS\Accelerator\Realtime\Publisher::queueDisconnect($userId, false);
+		}
+
+		return $result;
+	}
+
 	#[\Override]
 	public function save()
 	{

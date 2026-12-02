@@ -82,7 +82,11 @@
 	 *   keeps the old form (and through it the old page) alive;
 	 * - XF.MultiQuote binds a delegated click on document per instance (message.js:627): a removed
 	 *   instance would still toggle each "+ Quote" click, cancelling the live instance's toggle;
-	 * - XF.SelectToQuote listens to selectionchange on document (message.js:852).
+	 * - XF.SelectToQuote listens to selectionchange on document (message.js:852);
+	 * - Siropu Shoutbox (a third-party add-on, often a home page widget) never clears its refresh
+	 *   interval, its window resize listener or its 500 ms adjustContentHeight() timer, which reads
+	 *   target.querySelector('.siropuShoutboxShouts').offsetHeight: once releaseRemoved() has emptied
+	 *   the old page that is null and throws on every later call.
 	 */
 	const retireHandlers = roots =>
 	{
@@ -116,6 +120,21 @@
 				if (handler)
 				{
 					handler.trigger = () => {}
+				}
+			})
+
+			selfAndDescendants(root, '[data-xf-init~="siropu-shoutbox"]').forEach(el =>
+			{
+				const handler = handlerOf(el, 'siropu-shoutbox')
+				if (handler)
+				{
+					if (typeof handler.stopRefreshInterval === 'function')
+					{
+						handler.stopRefreshInterval()
+					}
+					handler.refresh = () => {}
+					handler.adjustContentHeight = () => {}
+					handler.autoScroll = () => {}
 				}
 			})
 		})
@@ -2318,10 +2337,29 @@
 			return sticky ? Math.max(0, sticky.getBoundingClientRect().bottom) : 0
 		}
 
+		/** The stable class of a list row (js-threadListItem-N ...) or forum list node (node--idN). */
+		const ROW_ANCHOR = /^(?:js-[A-Za-z]+ListItem-\d+|node--id\d+)$/
+
+		const rowAnchorOf = row =>
+		{
+			for (const name of row.classList)
+			{
+				if (ROW_ANCHOR.test(name))
+				{
+					return name
+				}
+			}
+
+			return null
+		}
+
 		/**
 		 * DESIGN.md B3 item 11: the first message whose bottom is below the sticky header, with its
 		 * distance from the viewport top.  Late images and embeds above it then cannot move the
-		 * restored position.  null on pages without messages.
+		 * restored position.  Pages without messages (thread and forum lists) anchor to the first
+		 * such row instead: an ad slot above the list (an AdSense unit is empty in the cached frame
+		 * and gets its height only when filled) or a widget has another height on return, so the
+		 * absolute position would land that far off.  null when there is neither.
 		 */
 		const computeAnchor = () =>
 		{
@@ -2341,6 +2379,16 @@
 				}
 			}
 
+			for (const row of inner.querySelectorAll('.structItem, .node'))
+			{
+				const rect = row.getBoundingClientRect()
+				const key = rect.bottom > top ? rowAnchorOf(row) : null
+				if (key)
+				{
+					return { row: key, dy: Math.round(rect.top) }
+				}
+			}
+
 			return null
 		}
 
@@ -2353,6 +2401,18 @@
 
 			const inner = pageBody()
 			return inner ? inner.querySelector('.message[data-content="' + CSS.escape(String(id)) + '"]') : null
+		}
+
+		/** The row computeAnchor() named; the key is checked, as history.state is page-writable. */
+		const findRow = key =>
+		{
+			if (typeof key !== 'string' || !ROW_ANCHOR.test(key))
+			{
+				return null
+			}
+
+			const inner = pageBody()
+			return inner ? inner.querySelector('.structItem.' + key + ', .node.' + key) : null
 		}
 
 		/** The list row (thread list item ...) a link is in, as its js-...ListItem-N class. */
@@ -2549,14 +2609,23 @@
 			}
 		}
 
-		/** Back / forward: restore the message anchor, else the scroll position; then the clicked row. */
+		/** Back / forward: restore the message / row anchor, else the scroll position; then the clicked row. */
 		const restoreScroll = options =>
 		{
 			const anchor = options.anchor
 			const message = anchor ? findMessage(anchor.id) : null
+			const row = (anchor && !message) ? findRow(anchor.row) : null
 			if (message)
 			{
 				scrollToY(window.scrollY + message.getBoundingClientRect().top - Number(anchor.dy || 0))
+			}
+			else if (row)
+			{
+				// a list fetched again (cache expired, reload) may have bumped that row to the top:
+				// follow it only within a screen of the saved position, else keep the position
+				const y = Number(options.scrollY || 0)
+				const rowY = window.scrollY + row.getBoundingClientRect().top - Number(anchor.dy || 0)
+				scrollToY(Math.abs(rowY - y) < window.innerHeight ? rowY : y)
 			}
 			else
 			{
@@ -2988,15 +3057,20 @@
 				}
 			}
 
-			setTimeout(() =>
+			// like XF core: take this page's element now, click it only while this page is still shown
+			const autoClickPage = pageSeq
+			const autoClickInner = pageBody()
+			const autoClick = autoClickInner ? autoClickInner.querySelector('[data-load-auto-click]') : null
+			if (autoClick)
 			{
-				const inner = pageBody()
-				const autoClick = inner ? inner.querySelector('[data-load-auto-click]') : null
-				if (autoClick)
+				setTimeout(() =>
 				{
-					autoClick.click()
-				}
-			}, 100)
+					if (autoClickPage === pageSeq && autoClick.isConnected)
+					{
+						autoClick.click()
+					}
+				}, 100)
+			}
 
 			navCount++
 
@@ -3295,6 +3369,10 @@
 								activeTransition = null
 							}
 						})
+						// ready rejects when the transition is skipped or aborted (invalid state, a
+						// hidden document, another transition): the swap still runs, only the
+						// animation is dropped, so it must not surface as an unhandled rejection
+						transition.ready.catch(() => {})
 						transition.updateCallbackDone.catch(e => finish(e))
 					}
 					catch (e)

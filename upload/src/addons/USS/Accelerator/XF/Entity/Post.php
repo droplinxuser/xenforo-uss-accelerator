@@ -13,18 +13,23 @@ use USS\Accelerator\Realtime\Publisher;
  * Post::_postSave (Post.php:550-600):
  *  - postInsertedVisible(): a new visible reply                    -> post
  *  - postMadeVisible():     approved or undeleted                  -> post (+ post_state visible)
- *  - message_state entered or left 'visible' on update             -> post_state {state}
+ *  - message_state entered or left 'visible' on update             -> post_state
  *  - message / attach_count / last_edit_date changed while visible -> post_edit
  *  - reaction_score / reactions / reaction_users changed, visible  -> react
  *    (ReactionRepository::rebuildContentReactionCache -> Reaction\AbstractHandler::updateContentReactions
  *    saves the post, AbstractHandler.php:135-178)
- * Post::_postDelete (hard delete of a visible post)                 -> post_state {state: 'deleted'}
+ * Post::_postDelete (hard delete of a visible or soft-deleted post) -> post_state
+ *   (viewDeleted viewers drop the deleted stub; for everyone else live/post answers gone, and a post
+ *   already faded out stays faded)
  *
  * Posts that were never visible (moderated -> deleted, a rejected or hard-deleted moderated post) send
  * nothing: every subscriber would otherwise learn of a post id they never saw and fetch it for nothing.
  *
- * `user_id` is the post author on `post` (DESIGN.md B3.17) and the acting visitor on post_edit, so the
- * tab that saved the edit can skip what quick edit already shows (the actor's other tabs still apply it).
+ * `user_id` is the post author on `post` (DESIGN.md B3.17).  post_edit and post_state carry no editor id
+ * and no state: every thread subscriber gets the frame, while core shows who edited only with the
+ * edit-history permission (and nothing for a silent edit), and which moderation action hid a post only
+ * with viewDeleted / viewModerated.  Each viewer's outcome comes from uss-acc/live/post; the tab that
+ * saved an edit recognises it from its own form submit.
  */
 class Post extends XFCP_Post
 {
@@ -73,7 +78,6 @@ class Post extends XFCP_Post
 					't' => 'post_state',
 					'thread_id' => $threadId,
 					'post_id' => $postId,
-					'state' => (string) $this->message_state,
 				]);
 			}
 			else if (
@@ -85,7 +89,6 @@ class Post extends XFCP_Post
 					't' => 'post_edit',
 					'thread_id' => $threadId,
 					'post_id' => $postId,
-					'user_id' => (int) \XF::visitor()->user_id,
 					'last_edit_date' => (int) $this->last_edit_date,
 				]);
 			}
@@ -122,7 +125,9 @@ class Post extends XFCP_Post
 				|| !$config->canPublish()
 				|| !$this->thread_id
 				|| !$this->post_id
-				|| $this->getExistingValue('message_state') !== 'visible'
+				// only never-visible moderated posts are skipped (see the class doc): a soft-deleted post is
+				// still a stub for viewDeleted viewers
+				|| $this->getExistingValue('message_state') === 'moderated'
 			)
 			{
 				return;
@@ -132,9 +137,8 @@ class Post extends XFCP_Post
 			Publisher::queue('post_state:' . $postId, $config->threadChannel((int) $this->thread_id), [
 				't' => 'post_state',
 				'thread_id' => (int) $this->thread_id,
-				'post_id' => $postId,
 				// hard delete: the live/post route answers {gone:true} for everyone
-				'state' => 'deleted',
+				'post_id' => $postId,
 			]);
 		}
 		catch (\Throwable $e)

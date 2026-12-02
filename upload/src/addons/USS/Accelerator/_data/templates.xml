@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <templates>
-  <template type="public" title="uss_acc_live.less" version_id="1010170" version_string="1.1.1"><![CDATA[// USS Accelerator live UI (DESIGN.md C2): Activity block, "Seen" receipts, alert toasts.
+  <template type="public" title="uss_acc_live.less" version_id="1010370" version_string="1.1.3"><![CDATA[// USS Accelerator live UI (DESIGN.md C2): Activity block, "Seen" receipts, alert toasts.
 // Style auto-adaptation: every colour, font, size, radius, border, shadow and spacing comes from
 // style properties or XF's own mixins; the markup reuses block / block-row / listHeap / avatar /
 // menu-content / menu-row / menu-footer / contentRow / button, so styles and their dark variations
@@ -208,16 +208,114 @@
 		pointer-events: none;
 	}
 
+	// sleek card: rounded, hairline border, soft layered shadow, frosted where supported.  Colours
+	// come from the style (menu background, text, borders), so light and dark styles both follow.
 	.ussAcc-toast-content
 	{
-		// menu-content gives the style's popup background, text, radius and feature border
-		.m-dropShadow(0, 5px, 15px, 0, 0.25);
+		position: relative;
 		overflow: hidden;
+		border: 1px solid @xf-borderColorLight;
+		border-radius: 12px;
+		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 8px 24px -4px rgba(0, 0, 0, 0.18);
+		// menu-content draws a thick feature-coloured top bar: replaced by the hairline border
+		border-block-start-width: 1px;
+		border-block-start-color: @xf-borderColorLight;
+
+		@supports (backdrop-filter: blur(1px)) and (background: color-mix(in srgb, red 50%, transparent))
+		{
+			background: ~"color-mix(in srgb, @{xf-contentBg} 88%, transparent)";
+			backdrop-filter: saturate(1.6) blur(14px);
+		}
 	}
 
+	// compact: one row, the close button in its top corner, no footer bar
 	.ussAcc-toast-row
 	{
 		position: relative;
+		padding-block: 10px;
+		padding-inline-start: 12px;
+		padding-inline-end: 34px; // room for the close button
+		border-block-end: none;
+		font-size: @xf-fontSizeSmall;
+		line-height: 1.4;
+		transition: background-color @ussAcc-fade ease-out;
+
+		&:hover
+		{
+			background-color: @xf-contentHighlightBg;
+
+			@supports (background: color-mix(in srgb, red 50%, transparent))
+			{
+				background-color: ~"color-mix(in srgb, @{xf-contentHighlightBg} 70%, transparent)";
+			}
+		}
+
+		.contentRow-figure
+		{
+			align-self: center;
+
+			.avatar
+			{
+				inline-size: 36px;
+				block-size: 36px;
+				font-size: 18px;
+				border-radius: 50%;
+			}
+		}
+
+		.contentRow-main
+		{
+			padding-inline-start: 10px;
+		}
+
+		.contentRow-minor
+		{
+			margin-block-start: 2px;
+			font-size: @xf-fontSizeSmallest;
+			color: @xf-textColorMuted;
+		}
+	}
+
+	.ussAcc-toast-close
+	{
+		position: absolute;
+		z-index: 1; // above the row's faux block link
+		inset-block-start: 4px;
+		inset-inline-end: 4px;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		inline-size: 22px;
+		block-size: 22px;
+		padding: 0;
+		border: 0;
+		border-radius: 50%;
+		background: none;
+		color: @xf-textColorMuted;
+		font-size: 17px;
+		line-height: 1;
+		cursor: pointer;
+		opacity: 0.65;
+		transition: opacity @ussAcc-fade ease-out, background-color @ussAcc-fade ease-out;
+
+		.ussAcc-toast:hover &,
+		&:focus-visible
+		{
+			opacity: 1;
+		}
+
+		&:hover,
+		&:focus-visible
+		{
+			background: @xf-contentHighlightBg;
+			color: @xf-textColor;
+		}
+
+		&:focus-visible
+		{
+			outline: 2px solid @xf-borderColorFeature;
+			outline-offset: 1px;
+		}
 	}
 
 	.ussAcc-toast-footer
@@ -226,6 +324,9 @@
 		flex-wrap: wrap;
 		justify-content: flex-end;
 		gap: @xf-paddingSmall;
+		padding: 2px 8px 6px;
+		border-block-start: none;
+		background: none;
 	}
 }
 
@@ -250,6 +351,21 @@
 	{
 		min-block-size: 40px;
 		min-inline-size: 40px;
+	}
+
+	// a 22px × is the visual; the hit area grows to a comfortable tap target
+	.ussAcc-toast .ussAcc-toast-close
+	{
+		inset-block-start: 0;
+		inset-inline-end: 0;
+		inline-size: 40px;
+		block-size: 40px;
+		border-radius: 0;
+	}
+
+	.ussAcc-toast .ussAcc-toast-row
+	{
+		padding-inline-end: 40px;
 	}
 }
 
@@ -287,13 +403,18 @@
 	</div>
 </template>
 </xf:if>]]></template>
-  <template type="public" title="uss_acc_live_posts" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:comment>USS Accelerator live threads (DESIGN.md C2): several posts re-rendered for one viewer in one request (POST uss-acc/live/post with post_ids). The same macros and arguments as the core post_edit_new_post template, once per post.</xf:comment>
+  <template type="public" title="uss_acc_live_posts" version_id="1010370" version_string="1.1.3"><![CDATA[<xf:comment>USS Accelerator live threads (DESIGN.md C2): several posts re-rendered for one viewer in one request (POST uss-acc/live/post with post_ids, or one soft-deleted post_id). The same macros and arguments as the core post_edit_new_post template, once per post; a soft-deleted post (viewDeleted viewers) gets the post_deleted placeholder, as in thread_view.</xf:comment>
 <xf:foreach loop="$posts" value="$post">
 	<xf:if is="$firstPostPinned AND $post.isFirstPost()">
 		<xf:macro id="{{ $templateOverrides.pinned_first_post_macro ?: 'post_macros::post' }}"
 			arg-post="{$post}"
 			arg-thread="{$thread}"
 			args="{$templateOverrides.pinned_first_post_macro_args}" />
+	<xf:elseif is="$post.message_state == 'deleted'" />
+		<xf:macro id="{{ $templateOverrides.post_deleted_macro ?: 'post_macros::post_deleted' }}"
+			arg-post="{$post}"
+			arg-thread="{$thread}"
+			args="{$templateOverrides.post_deleted_macro_args}" />
 	<xf:else />
 		<xf:macro id="{{ $templateOverrides.post_macro ?: 'post_macros::post' }}"
 			arg-post="{$post}"

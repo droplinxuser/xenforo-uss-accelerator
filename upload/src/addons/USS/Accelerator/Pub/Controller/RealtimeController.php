@@ -73,6 +73,11 @@ class RealtimeController extends AbstractController
 					'Forum.Node',
 					'Forum.Node.Permissions|' . $visitor->permission_combination_id,
 				];
+				if ($config->typing)
+				{
+					// Thread::canReply() (typing twin) reads ReplyBans[visitor]: one join, not a query per thread
+					$with[] = 'ReplyBans|' . $visitor->user_id;
+				}
 
 				/** @var \XF\Mvc\Entity\AbstractCollection<Thread> $found */
 				$found = $this->em()->findByIds(Thread::class, $threadIds, $with);

@@ -12,7 +12,7 @@ use USS\Accelerator\Realtime\Publisher;
  *
  *  - insert                                                  -> dm {conversation_id, message_id, message_date, user_id}
  *    (ConversationMessage::_postSave -> ConversationMaster::messageAdded, ConversationMessage.php:232-250)
- *  - message / attach_count changed (MessageEditorService)   -> dm_edit {conversation_id, message_id, user_id}
+ *  - message / attach_count changed (MessageEditorService)   -> dm_edit {conversation_id, message_id}
  *  - reaction_score / reactions / reaction_users changed     -> react {content_type, content_id, conversation_id}
  *    (Reaction\AbstractHandler::updateContentReactions saves the message)
  *
@@ -77,7 +77,6 @@ class ConversationMessage extends XFCP_ConversationMessage
 					't' => 'dm_edit',
 					'conversation_id' => $conversationId,
 					'message_id' => $messageId,
-					'user_id' => (int) \XF::visitor()->user_id,
 				]);
 			}
 

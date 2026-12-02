@@ -5,11 +5,14 @@
   <extension from_class="XF\Entity\ConversationRecipient" to_class="USS\Accelerator\XF\Entity\ConversationRecipient" execute_order="1" active="1"/>
   <extension from_class="XF\Entity\ConversationUser" to_class="USS\Accelerator\XF\Entity\ConversationUser" execute_order="1" active="1"/>
   <extension from_class="XF\Entity\Post" to_class="USS\Accelerator\XF\Entity\Post" execute_order="1" active="1"/>
+  <extension from_class="XF\Entity\Thread" to_class="USS\Accelerator\XF\Entity\Thread" execute_order="1" active="1"/>
   <extension from_class="XF\Entity\User" to_class="USS\Accelerator\XF\Entity\User" execute_order="1" active="1"/>
   <extension from_class="XF\Entity\UserBan" to_class="USS\Accelerator\XF\Entity\UserBan" execute_order="1" active="1"/>
   <extension from_class="XF\Repository\SessionActivityRepository" to_class="USS\Accelerator\XF\Repository\SessionActivityRepository" execute_order="1" active="1"/>
   <extension from_class="XF\Repository\ThreadRepository" to_class="USS\Accelerator\XF\Repository\ThreadRepository" execute_order="1" active="1"/>
   <extension from_class="XF\Repository\UserAlertRepository" to_class="USS\Accelerator\XF\Repository\UserAlertRepository" execute_order="1" active="1"/>
+  <extension from_class="XF\Service\Post\MoverService" to_class="USS\Accelerator\XF\Service\Post\Mover" execute_order="1" active="1"/>
+  <extension from_class="XF\Service\Thread\MergerService" to_class="USS\Accelerator\XF\Service\Thread\Merger" execute_order="1" active="1"/>
   <extension from_class="XF\Session\Session" to_class="USS\Accelerator\XF\Session\Session" execute_order="1" active="1"/>
   <extension from_class="XF\Str\EmojiFormatter" to_class="USS\Accelerator\XF\Str\EmojiFormatter" execute_order="1" active="1"/>
   <extension from_class="XF\Template\Templater" to_class="USS\Accelerator\XF\Template\Templater" execute_order="1" active="1"/>

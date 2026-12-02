@@ -115,7 +115,8 @@ not change.
   channel `<prefix>:user_<user_id>` (a server-side subscription carried in the connection token;
   no client can subscribe to it on its own). They are sent after any alert insert, any mark-viewed that
   changes the count, any alert delete, and any conversation-user change. Counts go through
-  `XF.updateVisitorCounts()`.
+  `XF.updateVisitorCounts()`. Each push carries the time the server read the counts, so a push that
+  arrives after a newer one is ignored.
 - **New replies.** On the latest page of a date-ordered thread, a new visible reply shows XenForo's
   own "Messages have been posted since you loaded this page" notice. Nothing is fetched until the
   member clicks it, and no post content is sent through Centrifugo. The event carries only thread,
@@ -136,6 +137,11 @@ not change.
   bfcache-eligible and another tab takes over); on restore it rejoins, and a restore after more
   than 60 s also runs `XF.KeepAlive.refresh()` (CSRF token and "active user changed" check). The
   client stops if a token's `sub` does not match `XF.config.userId`.
+- **Reconnects.** A dead or stuck connection is detected after the server ping interval plus 10 s
+  of silence (20 s for a connection still opening) and replaced at once, with backoff. Coming back
+  online, or switching back to a tab, retries instead of waiting out a long backoff. After a
+  reconnect the badge counts are re-read once, so alerts or messages that arrived while
+  disconnected show up.
 
 Why (estimate, unmeasured): live counts without polling, and no `XF.ajax` traffic just to refresh
 badges. The cost on the server is one `hash_hmac` per member page and no added queries.
@@ -143,20 +149,29 @@ badges. The cost on the server is one `hash_hmac` per member page and no added q
 ### C2. Live threads, direct messages, notifications and the Messenger (1.1.0)
 
 Everything runs on the same Centrifugo connection and is members only. Centrifugo carries **signals**
-(ids, dates, states), never content: each viewer's browser fetches the HTML from XenForo with its own
+(ids and dates), never content: each viewer's browser fetches the HTML from XenForo with its own
 session and permissions, so nothing leaves PHP without the viewer's own permission check. Pages
 without live UI run no extra queries.
 
 - **Live threads** (`ussAccLiveThreads`). On a thread's last page, new replies appear without a
-  reload: `POST uss-acc/live/post` renders them by the ids the event carries (core
-  `threads/<id>/new-posts` only for catch-up after a reconnect). Edits, reactions, soft deletes and
+  reload: `POST uss-acc/live/post` renders them by the ids the event carries. Whenever the page could
+  have missed events (its first subscription after the page was rendered, a back/forward page from
+  the SPA cache, a reconnect, a channel resubscribed on a live connection) it asks the same route for
+  the thread's post ids from 60 s before the newest post shown and renders the ones it lacks, so a
+  reply whose request ran long and committed after a newer one is not skipped either (core
+  `threads/<id>/new-posts` only as a fallback). Edits, reactions, soft deletes and
   approvals update the post in place through the same `POST uss-acc/live/post` (CSRF-checked, `Post::canView()` per post, `{gone:true}`
-  when the viewer may not see it, which fades the post out). Events are merged for 50 ms, several
+  when the viewer may not see it, which fades the post out). An older post that is approved or
+  undeleted is inserted in id order for viewers who never saw it; posts moved away, and every post of
+  a thread that is deleted, hidden or merged away, are re-checked the same way. Events are merged for 50 ms, several
   changed posts are re-rendered in one request (up to 20), only visible tabs fetch, jitter spreads a
   crowd only above 25 viewers (up to 1.5 s), and `ussAccLiveFetchPerMinute` caps each member's
-  `uss-acc/live/*` calls, all tabs together (Valkey counter, HTTP 429). The core `new-posts` fallback
-  (catch-up after a reconnect) is paced by the browser from the same budget but not counted by the
+  `uss-acc/live/*` calls, all tabs together (Valkey counter, HTTP 429); the catch-up is one counted
+  ids-only call per last-page view. The core `new-posts` fallback is paced by the browser from the same budget but not counted by the
   server. Earlier pages keep XF's own "messages have been posted" notice.
+  Re-renders of one post or message run one at a time, so an older answer never overwrites a newer
+  one; a change to a post you have open in the editor, or with a menu open, is applied once you save,
+  cancel or close the menu.
   Once live posts extend a page, the address follows the post being read.
 - **Typing and Activity** (`ussAccLiveTyping`, `ussAccLivePresence`). "Name is typing…" and a
   "Viewing now" block after the quick reply. Browsers publish `{t:'typing'}` straight to Centrifugo
@@ -169,7 +184,9 @@ without live UI run no extra queries.
   messages, edits and reactions arrive live (`POST uss-acc/live/dm-message`, recipient check as in
   core), "Seen" shows under your last message, and the conversation list moves rows on new
   messages. Channel `<prefix>:dm_<conversation_id>`; its token is issued only to current recipients,
-  and leaving a conversation ends the open subscription at once (server unsubscribe).
+  and leaving a conversation ends the open subscription at once (server unsubscribe). A conversation
+  view also makes one counted ids-only catch-up call (`uss-acc/live/dm-message` after mode) once
+  subscribed, and again after a reconnect, so messages sent while it was not subscribed appear.
 - **Live notifications** (`ussAccLiveToast`, `ussAccLiveToastPosition`, `ussAccLiveToastDuration`,
   `ussAccLiveToastAvatar`, `ussAccLiveSound`, `ussAccLiveDesktop`). A new alert shows a toast in the
   visible tab, rendered with XF's own alerts popup template (`POST uss-acc/live/alert`, at most once
@@ -638,7 +655,8 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
 - **Live threads, direct messages, Messenger (1.1.0):**
   - A subscription token stays valid until it expires (at most 15 minutes). A member who is banned,
     disabled, rejected or deleted is disconnected at once in every tab; a member whose user groups
-    change is disconnected and reconnects with tokens issued under the new permissions. Other
+    change, or who logs out, is disconnected and reconnects with tokens issued under the new
+    permissions (a logged-out browser gets none and stops). Other
     permission edits (group, node or per-member permissions) take effect at the next subscription
     refresh, within 15 minutes; until then a member who lost a thread keeps receiving its signals
     (ids, dates, typing names); content is always re-checked by PHP. A member who leaves a direct
@@ -651,7 +669,7 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
     any tab, until the 30-minute all-tabs-hidden disconnect), not XF's online list; guests never see
     it and are never listed.
   - `ussAccLiveFetchPerMinute` counts only `uss-acc/live/*` calls. The core `threads/<id>/new-posts`
-    catch-up, the core `direct-messages/` list refresh and every Messenger request have no server-side
+    fallback, the core `direct-messages/` list refresh and every Messenger request have no server-side
     per-minute cap: browsers coalesce, jitter and pace them, which does not bind a modified client. For
     a hard bound add an nginx `limit_req` on `location /messenger/` (and `/uss-acc/live/`), keeping the
     site's front-controller `try_files` line as in the token snippet above. This needs friendly URLs

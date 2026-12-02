@@ -339,8 +339,11 @@ ad wrappers; its first comment line pins the drift hash, B3.13).
   network error while offline → `XF.flashMessage(uss_acc_offline)`, page kept.  Full load on:
   non-JSON, missing `uss`, `forceFull`, style/language/user/`av` mismatch, `reloadAfter` (link navigations only:
   back/forward stay SPA so the saved position is restored), exception.
-* Scroll anchor (B3.11): throttled `replaceState` of `{scrollY, anchor:{id,dy}}`; back/forward
-  restores to the message; leaving a list stores the `js-*ListItem-N` row (`lastRow`), returning
+* Scroll anchor (B3.11): throttled `replaceState` of `{scrollY, anchor:{id,dy}}` (on lists without
+  messages `anchor:{row,dy}`, the first `js-*ListItem-N` / `node--idN` row, so an ad slot or widget
+  above the list with another height on return cannot shift it; followed only within one viewport
+  of `scrollY`, as a refetched list may have reordered); back/forward restores to the
+  message or row; leaving a list stores the `js-*ListItem-N` row (`lastRow`), returning
   scrolls it into view if off screen.  The visible URL never changes while scrolling.
 * Events (B3.9): `uss-acc:start` (cancelable; `preventDefault()` or `detail.url = null` → full load),
   `uss-acc:cleanup`, `uss-acc:loaded`, `uss-acc:navigated {url,title,template,cold,popstate,fromCache,adSlots,uss}`
@@ -428,13 +431,23 @@ characters on save (`verifySecretOption`, phrase `uss_acc_rt_secret_too_short`).
   registered once.  Counts → `XF.updateVisitorCounts(payload, true)`.  Post events → XF's own
   "messages have been posted" indicator when live threads (C2) are off or the page is not the last
   one, never an automatic fetch there; own posts and posts already on the
-  page or not newer than `last_date` ignored; `(N) ` title prefix while unfocused.  One thread
+  page ignored (by id; on a live last page an older-dated post above the first one shown is fetched
+  and placed by id, since `post_date` is the request start, not the commit order); `(N) ` title prefix while unfocused.  One thread
   subscription per page, dropped on `uss-acc:cleanup`, re-scanned on `uss-acc:navigated`.  Identity:
   `XF.config.userId` = `cfg.uid` = JWT `sub` at start, and every refreshed token's `sub` must match,
   else stop and show `active_user_changed_reload_page`.  Idle: all tabs hidden 30 min → socket closed,
   refreshes stop, lock kept; a visible tab wakes it with a token fetch.  bfcache: `pagehide`
   persisted closes the socket and gives up the lock; `pageshow` rejoins; away > 60 s → token fetch and
   `XF.KeepAlive.refresh()` (shared 5 s stamp `XF.UssAcc.keepAliveRefreshAt`).
+  Transport (1.1.3): a socket must open within ~20 s and then see a frame within ping + 10 s, else the
+  watchdog drops it at once (no wait for the close handshake) and reconnects with backoff; `online`
+  drops a socket still connecting.  `navigator.onLine === false` delays one 30 s round, then the client
+  tries anyway.  A tab turning visible (leader directly, a follower through `ussAccRtWant` with
+  `wake: true`) cuts a pending reconnect short when more than 15 s are left, at most once per 30 s,
+  keeping the failure count.  After a connection that was up drops, the next connect re-reads the
+  badge counts with one token request 1-21 s later (skipped when the connect already fetched one).  A
+  `sub_refresh` refused with a non-temporary error stops driving the refresh timer for that channel;
+  Centrifugo unsubscribes it at expiry and the per-channel backoff resubscribes it.
 
 ## C2. Live threads, live direct messages, live notifications (1.1.0)
 
@@ -450,19 +463,22 @@ Our constraints:
 - members only (guests stay on the nginx cache).
 
 **Event model.** Events are signals, not content. PHP publishes small events after commit through
-`Realtime\Publisher` (one batched call after the flush). Every event carries `user_id` of the actor so
-clients can skip their own.
+`Realtime\Publisher` (one batched call after the flush). `post` and `dm` carry the author's `user_id`
+so clients can skip their own. Edit and state signals carry neither the editor nor the new state: every
+subscriber gets the same frame, and core shows who edited only with the edit-history permission and
+which moderation action hid a post only with viewDeleted / viewModerated (1.1.3).
 
 | Event (channel) | Payload | Published from |
 |---|---|---|
-| `post` (thread) | thread_id, post_id, post_date, user_id | Post postInsertedVisible / postMadeVisible (exists) |
-| `post_edit` (thread) | thread_id, post_id, user_id, last_edit_date | Post _postSave when message / attachments changed and visible |
-| `post_state` (thread) | thread_id, post_id, state (visible/deleted/moderated) | Post _postSave on message_state change, _postDelete |
+| `post` (thread) | thread_id, post_id, post_date, user_id | Post postInsertedVisible / postMadeVisible (exists); Post\Mover for each moved visible post, on the target thread, in a move of up to 20 posts (1.1.3) |
+| `post_edit` (thread) | thread_id, post_id, last_edit_date (no editor id; the tab that saved the edit knows it from its own form submit) | Post _postSave when message / attachments changed and visible |
+| `post_state` (thread) | thread_id, post_id (no state: each viewer's outcome comes from uss-acc/live/post) | Post _postSave on message_state entering / leaving visible, _postDelete of a visible or soft-deleted post; Post\Mover for each moved post, on the old thread, in a move of up to 20 posts (1.1.3) |
+| `thread_state` (thread) | thread_id (no state) | Thread _postSave on discussion_state leaving visible, _postDelete; Thread\Merger for each source thread; Post\Mover for each old thread in a move of more than 20 posts (1.1.3) |
 | `react` (thread / dm) | content type, id, reaction_score | ReactionContent save/delete for post and conversation_message |
 | `dm` (dm_<conversation_id>) | conversation_id, message_id, message_date, user_id | ConversationMessage insert |
 | `dm_edit` (dm) | conversation_id, message_id | ConversationMessage edit |
 | `dm_read` (dm) | conversation_id, user_id, last_read_date | ConversationUser read-state change (optional "seen") |
-| `counts` (personal) | existing, plus `alert_id` of the newest unviewed alert | UserAlertRepository (exists) |
+| `counts` (personal) | existing, plus `alert_id` of the newest unviewed alert and `at` (server read time in ms; the client drops a publication older than one it applied, 1.1.3) | UserAlertRepository (exists) |
 
 Channels:
 - **Thread:** `<prefix>:thread_<id>` (exists), subscription token issued only when the visitor can view the thread.
@@ -471,7 +487,8 @@ Channels:
 
 **Rendering stays per viewer.** On a `post`, `post_edit` or `react` event the client fetches HTML from
 XenForo with its own session:
-- **New posts:** the existing `threads/{id}/new-posts?after=<last_date>` endpoint.
+- **New posts:** by id through `uss-acc/live/post` (`post_ids`); core `threads/{id}/new-posts` only as
+  the catch-up fallback.
 - **One post** (edit, reaction, state change): a new route `uss-acc/live/post` (POST, CSRF, `post_id`)
   returns `message_macros` output for that post after `canView()`. The render cache makes repeat renders
   cheap, and a CSRF-checked POST keeps it out of every cache.
@@ -488,6 +505,34 @@ Thundering-herd control:
   (1.2–2.5 s with the earlier 1 s window plus 0–1.5 s jitter).
 - **Batching:** edits, reactions and state changes queued in one window are re-rendered in one request
   (`post_ids`, up to 20 posts of one thread), so a burst costs one fetch per viewer.
+- **Ordering (1.1.3):** a flush re-armed during a request runs alongside it, so re-renders are
+  serialised: one post re-render run per page at a time (as the new-posts run), one request per
+  conversation message at a time (`full` covering `react`), and the Messenger keeps its ids timer set
+  until the answer is placed.  Changes arriving meanwhile wait and are fetched after, never dropped,
+  so an older answer cannot land after a newer one.  A change signalled for a post or message a live
+  insert has asked for but not placed yet is replayed once it is on the page (the insert's render may
+  predate it).  An update for a message the member has open in an editor (quick edit), or has a menu
+  open in (its "..." or Share menu, moderator tools), is held, checked once a second on a local timer
+  that queues and counts nothing, and fetched once the editor or menu closes (saved or cancelled); a
+  reactions bar is still swapped under an open editor (with the viewer's own
+  React button in the action bar, its state copied onto the existing element), and a `gone` answer
+  never removes an open editor.  The tab that saved an edit forgets its own-edit mark when the save
+  is rejected, and keeps it only 3 s after an accepted reply, so a later own edit from another tab
+  or device still shows.  Live inserts and quick replies are de-duplicated by id both ways: a live
+  insert skips ids already on the page, and a thread or conversation quick reply's answer drops the
+  messages a live fetch placed while it was in flight before XF inserts it.  Late posts and
+  conversation messages go before the first newer one of their kind.
+- **Layout stability (1.1.3):** every live change to the messages (insert, re-render, removal, the
+  "Seen" mark) keeps one element still: the form the member types in when it is in view (the quick
+  reply, or a quick-edit form inside a message), else for a reader at the end the content after the
+  messages (chat mode: the conversation grows upward), else the first message in view.  Browser
+  scroll anchoring is off during the change and restored in the next frame; nested or same-frame
+  changes share one hold, so it is always restored.  For 5 s after an insert or re-render, late growth
+  of the new nodes (images, embeds) is compensated while the pin is in view, by their own height
+  change and never more than the pin moved (a scroll by the member is not undone).  A full re-render
+  keeps the quotes and spoilers the viewer expanded and ignored content they revealed (when the blocks
+  still line up).  Replaced and removed nodes are released through the SPA's shared helper (handler
+  entries, tooltips, also a tooltip still on screen); without the SPA nothing is released.
 - **Pacing:** past half the per-minute budget a tab spaces its fetches evenly (60 s / budget) instead
   of running into the cap and waiting for the minute window.
 - **Earlier pages:** a page that is no longer the thread's last one keeps its posts and shows XF's own
@@ -496,6 +541,28 @@ Thundering-herd control:
   (XF's permalink from the message's attribution link, `history.replaceState` with the SPA's state), so
   a reload or a shared link opens the right page.
 - **Hidden tabs:** they fetch once, on becoming visible.
+- **Catch-up (1.1.3):** a page holds no subscription, and so loses publications, between the server
+  render and its first subscribe (full load, SPA hop, a back/forward frame from the SPA cache up to
+  10 min old), while the connection is down, and while its channel alone is down on a live socket
+  (unsubscribe push >= 2500, a subscribe refused with 109 or a temporary error; the transport delivers
+  `{t:'resync'}` to the page and API listeners such as the Messenger once it is held again).  The
+  latest page (live threads on, or a conversation) then asks, once the channel is held, for ids by
+  keyset `(date, id)`: `uss-acc/live/post` with `thread_id + after_date + after_id` (up to 50
+  `[post_id, post_date]` in the states the viewer may see, plus a `next` cursor when full) or
+  `uss-acc/live/dm-message` with `conversation_id + after_date + after_id` (up to 20 ids, plus `next`).
+  It asks from 60 s before the newest date shown when the gap began (`post_date` / `message_date` are
+  the request start, events go out in commit order, so a reply can commit after a newer-dated one),
+  skips ids already shown or below the page's first post, and renders the rest through the id paths
+  (placed by id).  A thread gap of more than 60 missing posts shows XF's notice instead.  The
+  first-subscribe catch-up is deferred when the channel is held within 5 s of the render (full load:
+  `performance.timeOrigin`; SPA hop: the swap time; a page from the SPA cache always asks): the page
+  then asks only when its first live event arrives, and that event's own fetch is replaced by the
+  after-mode request.  Limitation: a reply committed in those first seconds with no later event on
+  the channel stays hidden until the next event, reconnect or reload.  Cost: one counted ids-only
+  request per reconnect, per page restored from the SPA cache, per late subscribe, and per page view
+  whose first live event follows a quick subscribe; a failed thread reply falls back to core
+  `threads/<id>/new-posts`.  Edits, reactions and deletes made in the gap
+  are not recovered, only new posts and messages.
 - **Server cap:** at most N (`ussAccLiveFetchPerMinute`) calls to `uss-acc/live/post`,
   `uss-acc/live/dm-message` and `uss-acc/live/alert` per member per minute, all tabs together, in a fixed
   one-minute window in the XF cache (HTTP 429 + `retry_after`). Core `threads/<id>/new-posts`, the
@@ -512,8 +579,11 @@ client publications (`Publication.info.conn_info`) and presence entries (`Client
   `Tokens::thread()` / `dm()` sign a second subscription token for the twin (same claims and lifetime;
   no presence override) and return it as `typing: {channel, token}`; markers carry it as
   `data-uss-rt-typing-token`, the Messenger as `data-rt-typing-token`, and `cfg.live.tns` names the
-  namespace (empty when typing is off).  The main namespace refuses client publishes (Centrifugo error
-  103), so a subscriber cannot publish anything there at all.  When a channel is revoked its twin is
+  namespace (empty when typing is off).  The twin token is issued only when `Thread::canReply()` /
+  `ConversationMaster::canReply()` is true (1.1.3): it is a publish grant, and Centrifugo OSS cannot
+  grant subscribe without publish on one namespace, so members who cannot reply (locked thread, reply
+  ban, no reply permission, closed conversation) see no typing indicators either.  The main namespace
+  refuses client publishes (Centrifugo error 103), so a subscriber cannot publish anything there at all.  When a channel is revoked its twin is
   revoked with it; the dm unsubscribe on recipient removal covers both.
 - **Display:** receivers read the publisher's name from Centrifugo's trusted `pub.info`, never from the
   data, and show "Name is typing…". It expires 6 s after the last event and ignores the user's own events.
@@ -544,7 +614,13 @@ client publications (`Publication.info.conn_info`) and presence entries (`Client
   logged-in state; the client marks every channel `recheck`, fetches a fresh connection token and
   fresh subscription tokens (up to 4 batched requests) before connecting, and drops any channel the
   endpoint refuses (revokeChannel).  Permission edits that never save the user are bounded by the
-  900 s subscription token lifetime.
+  900 s subscription token lifetime.  Logout (1.1.3, `XF\Session\Session::logoutUser()`) also queues
+  code 4000: the member's other logged-in devices reconnect with fresh tokens, and a tab of the
+  logged-out browser that still holds the socket gets 403 from the token endpoint and stops.  Only a
+  front-end logout does this: the Admin CP session uses the same class, and leaving it disconnects
+  nothing.  XF's
+  "log out other devices" removes sessions without `logoutUser()`, so those sockets last until their
+  connection token is next refreshed.
 
 **Live notifications:**
 - **Counts:** on a `counts` event with a new `alert_id`, the leader tab updates the badges (exists).
@@ -566,9 +642,18 @@ client publications (`Publication.info.conn_info`) and presence entries (`Client
     block shows up to 10 avatars or names plus "+N".
 
   No PHP per update. Option `ussAccLivePresence` (default on).
-- **Smart post management.** On a `post_state` event the post fades out (deleted or moderated for
-  viewers who cannot see it) or is re-fetched (made visible, or the viewer can see soft-deleted posts).
+- **Smart post management.** On a `post_state` event the post fades out (no longer visible to this
+  viewer) or is re-fetched (made visible, or the viewer can see soft-deleted posts).
   The single-post route decides by the viewer's permissions: it returns HTML or `{gone:true}`.
+  A post approved or undeleted keeps its old `post_date`, so viewers who never had it rendered get it
+  from the `post` event instead: a live page fetches it by id when its id falls between the posts the
+  page shows (on the last page: above the first one), without moving `last_date`, and it is placed by
+  id. Moved posts get `post_state` on the old thread (the batch is pinned to that thread, so they fade
+  out) and `post` on the target thread (placed the same way); a move of more than 20 posts sends one
+  `thread_state` per old thread instead and nothing to the target thread. On `thread_state` (thread hidden,
+  deleted or merged away) a live page re-fetches every post it shows through the same pinned batch.
+  The target thread of a merge or of a large move gets no signal: its viewers see those posts on their
+  next load.
 - **Messenger-like DMs on the core conversation system.** No new tables and no data import.
   - **Live list:** the conversation list (`conversations/`) updates live. On a `dm` event for a
     conversation in the list, that row is re-fetched with the viewer's session, moved to the top and
@@ -611,7 +696,9 @@ on). It sits on XF's own conversations with no data changes.
     `conversations/<id>/add-reply` (core permission checks, flood check, attachments and drafts all
     apply);
   - Enter to send, Shift+Enter for a newline (configurable), with an optimistic pending bubble replaced
-    by the server-rendered one;
+    by the server-rendered one; a reply the server rejects (flood check, permission, validation) after
+    the member has switched to another chat is saved as that conversation's draft, since its composer
+    is gone;
   - starting a new conversation uses the core `conversations/add` overlay.
 - **Mobile (< 900 px):** one pane at a time. The list slides to the chat with a back button, and it uses
   the SPA history so the back gesture returns to the list.
