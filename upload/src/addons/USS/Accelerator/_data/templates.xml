@@ -778,8 +778,16 @@
 		transition: none !important;
 	}
 }]]></template>
-  <template type="public" title="uss_acc_compat.less" version_id="1020070" version_string="1.2.0"><![CDATA[// USS Accelerator: compatibility fixes for third-party styles and add-ons, each scoped to that product's own
-// class names, so they do nothing anywhere else.
+  <template type="public" title="uss_acc_compat.less" version_id="1020270" version_string="1.2.2"><![CDATA[// USS Accelerator: compatibility fixes for third-party styles and add-ons, each scoped to that product's own
+// class names, so they do nothing anywhere else, and the few page-wide rules of the SPA (loaded on every page).
+
+// SPA: after a navigation spa.js moves focus to the new page heading, so screen readers announce the new page, and
+// marks it with data-uss-spa-focus when it made the heading focusable itself.  The heading is not a control: the
+// ring browsers draw for a focus() that follows keyboard input would only look like a stray box around the title.
+[data-uss-spa-focus]:focus
+{
+	outline: none;
+}
 
 // XenFocus: the account group shown in the sticky navigation bar is 44px tall and grows the bar from 56px to
 // 60px, moving all content below it by 4px each time the bar sticks or unsticks (layout shift on scroll and

@@ -76,22 +76,256 @@
 	}
 
 	/**
+	 * XF handlers that bind listeners on window, document or body and never remove them (a full page
+	 * load ends them with the page): per handler id, the methods whose XF.on() calls on those targets
+	 * are recorded on the instance (ussAccGlobals), so releaseGlobals() removes exactly these once the
+	 * instance's page is gone.  Removing everything bound since the last navigation instead would
+	 * also drop XF's own one-off and singleton listeners.
+	 * - XF.Draft (action.js:656) also starts its autosave interval without keeping the id: that id
+	 *   is recorded as well (ussAccIntervals);
+	 * - XF.HScroller: window resize and body xf:layout (core_handlers.js:2419-2422);
+	 * - XF.SelectToQuote: document selectionchange (message.js:852);
+	 * - XF.MultiQuote: a delegated document click (message.js:627);
+	 * - XF.Lightbox: document xf:reinit and a delegated closer click (lightbox.js:38-43);
+	 * - XF.Editor: window resize (watchEditorHeight) and document mousedown / keydown
+	 *   (XF.EditorHelpers.setupBlurSelectionWatcher, called from editorInit once Froala is up); only
+	 *   these two are recorded, not all of editorInit, whose editor:init event runs other add-ons' code.
+	 */
+	const TRACKED_HANDLERS = {
+		'draft': ['init'],
+		'h-scroller': ['init'],
+		'select-to-quote': ['init'],
+		'multi-quote': ['init'],
+		'lightbox': ['init'],
+		'editor': ['watchEditorHeight'],
+	}
+	const TRACKED_SELECTOR = Object.keys(TRACKED_HANDLERS).map(id => '[data-xf-init~="' + id + '"]').join(', ')
+
+	const isGlobalTarget = element => element === window || element === document || element === document.body
+
+	/**
+	 * Runs fn with XF.on (and, for intervals, window.setInterval) wrapped, recording on `owner` the
+	 * listeners bound on window / document / body and the intervals started.  Both are put back
+	 * however fn ends; calls nest last-in first-out.
+	 */
+	const recordGlobals = (owner, fn, thisArg, args, intervals) =>
+	{
+		if (typeof fn !== 'function')
+		{
+			return undefined // a method this XF version does not have
+		}
+
+		const on = XF.on
+		const startInterval = window.setInterval
+		const globals = owner.ussAccGlobals || (owner.ussAccGlobals = [])
+
+		XF.on = function (element, events, listener, options)
+		{
+			if (isGlobalTarget(element) && typeof events === 'string' && typeof listener === 'function')
+			{
+				globals.push({ element, events, listener, options })
+			}
+			return on.apply(this, arguments)
+		}
+		if (intervals)
+		{
+			window.setInterval = function ()
+			{
+				const id = startInterval.apply(window, arguments)
+				;(owner.ussAccIntervals || (owner.ussAccIntervals = [])).push(id)
+				return id
+			}
+		}
+
+		try
+		{
+			return fn.apply(thisArg, args)
+		}
+		finally
+		{
+			XF.on = on
+			if (intervals)
+			{
+				window.setInterval = startInterval
+			}
+		}
+	}
+
+	/** Removes the window / document / body listeners and intervals recorded on a handler. */
+	const releaseGlobals = handler =>
+	{
+		const globals = handler.ussAccGlobals
+		if (globals && globals.length)
+		{
+			handler.ussAccGlobals = []
+			globals.forEach(entry =>
+			{
+				entry.events.split(' ').forEach(name =>
+				{
+					if (!name)
+					{
+						return
+					}
+					try
+					{
+						XF.off(entry.element, name, entry.listener, entry.options || false)
+					}
+					catch (e)
+					{
+						// ignore
+					}
+				})
+			})
+		}
+
+		const intervals = handler.ussAccIntervals
+		if (intervals && intervals.length)
+		{
+			handler.ussAccIntervals = []
+			intervals.forEach(id => clearInterval(id))
+		}
+	}
+
+	/**
+	 * Wraps the TRACKED_HANDLERS methods through XF.Element.extend() (XF's own handler extension:
+	 * applied when a lazily loaded handler registers, so before any of its instances exist).  Loaded
+	 * with the page, this script runs before XF activates it (XF.ready); an instance created before
+	 * it ran is only not tracked, as before.
+	 */
+	const trackHandlerGlobals = () =>
+	{
+		if (XF.UssAcc.globalsTracked || !XF.Element || typeof XF.Element.extend !== 'function')
+		{
+			return
+		}
+		XF.UssAcc.globalsTracked = true
+
+		Object.keys(TRACKED_HANDLERS).forEach(id =>
+		{
+			const extension = { __backup: {} }
+			TRACKED_HANDLERS[id].forEach(method =>
+			{
+				const alias = 'ussAccUntracked_' + method
+				extension.__backup[method] = alias
+				extension[method] = function (...args)
+				{
+					return recordGlobals(this, this[alias], this, args, id === 'draft')
+				}
+			})
+
+			if (id === 'editor')
+			{
+				// setupBlurSelectionWatcher is a shared helper called with the Froala instance: it is
+				// recorded on this handler only while this handler's editorInit() runs
+				extension.__backup.editorInit = 'ussAccUntracked_editorInit'
+				extension.editorInit = function (...args)
+				{
+					const helpers = XF.EditorHelpers
+					const watcher = helpers ? helpers.setupBlurSelectionWatcher : null
+					if (typeof watcher !== 'function')
+					{
+						return this.ussAccUntracked_editorInit(...args)
+					}
+
+					const handler = this
+					helpers.setupBlurSelectionWatcher = function (...watcherArgs)
+					{
+						return recordGlobals(handler, watcher, this, watcherArgs, false)
+					}
+					try
+					{
+						return this.ussAccUntracked_editorInit(...args)
+					}
+					finally
+					{
+						helpers.setupBlurSelectionWatcher = watcher
+					}
+				}
+			}
+
+			try
+			{
+				XF.Element.extend(id, extension)
+			}
+			catch (e)
+			{
+				console.error('USS Accelerator SPA:', e)
+			}
+		})
+	}
+
+	/**
 	 * Disarms the XF handlers of a page being removed that stay reachable after it is gone:
 	 * - XF.Draft autosaves on an interval that is never cleared (action.js:656): its target becomes
 	 *   a stub form that refuses saves and save completions, so it neither posts the old content nor
-	 *   keeps the old form (and through it the old page) alive;
+	 *   keeps the old form (and through it the old page) alive, and the interval is cleared when
+	 *   trackHandlerGlobals() recorded it;
 	 * - XF.MultiQuote binds a delegated click on document per instance (message.js:627): a removed
 	 *   instance would still toggle each "+ Quote" click, cancelling the live instance's toggle;
 	 * - XF.SelectToQuote listens to selectionchange on document (message.js:852);
 	 * - Siropu Shoutbox (a third-party add-on, often a home page widget) never clears its refresh
 	 *   interval, its window resize listener or its 500 ms adjustContentHeight() timer, which reads
 	 *   target.querySelector('.siropuShoutboxShouts').offsetHeight: once releaseRemoved() has emptied
-	 *   the old page that is null and throws on every later call.
+	 *   the old page that is null and throws on every later call;
+	 * - XF.TokenInput (Tagify, tags and labels fields) polls its original input every 500 ms and
+	 *   calls destroy() once that input has no parent: after releaseRemoved()'s cut() its wrapper has
+	 *   no parent either, so destroy() throws before it clears the poll, which then throws twice a
+	 *   second for the rest of the visit.  It is destroyed here, while the old subtree is intact;
+	 * - the window / document / body listeners (and the draft interval) recorded by
+	 *   trackHandlerGlobals() are removed.
 	 */
 	const retireHandlers = roots =>
 	{
 		roots.forEach(root =>
 		{
+			selfAndDescendants(root, '[data-xf-init~="token-input"]').forEach(input =>
+			{
+				// Tagify keeps itself on the original input and deletes that reference in destroy()
+				const tagify = input.__tagify
+				if (!tagify)
+				{
+					return
+				}
+				const handler = handlerOf(input, 'token-input')
+				if (handler)
+				{
+					clearTimeout(handler.loadTimer)
+					if (handler.abortController && typeof handler.abortController.abort === 'function')
+					{
+						handler.abortController.abort()
+					}
+				}
+				try
+				{
+					// first, in case destroy() throws on a half-built instance
+					clearInterval(tagify.listeners.main.originalInputValueObserverInterval)
+				}
+				catch (e)
+				{
+					// ignore
+				}
+				try
+				{
+					tagify.destroy()
+				}
+				catch (e)
+				{
+					// already half torn down
+				}
+			})
+
+			selfAndDescendants(root, TRACKED_SELECTOR).forEach(el =>
+			{
+				Object.keys(TRACKED_HANDLERS).forEach(id =>
+				{
+					const handler = handlerOf(el, id)
+					if (handler)
+					{
+						releaseGlobals(handler)
+					}
+				})
+			})
+
 			selfAndDescendants(root, '[data-xf-init~="draft"]').forEach(form =>
 			{
 				const draft = handlerOf(form, 'draft')
@@ -164,6 +398,8 @@
 					active.blur()
 				}
 				ed.destroy()
+				// Froala's destroy() leaves the XF.Editor wrapper's own window / document listeners
+				releaseGlobals(handler)
 			}
 			catch (e)
 			{
@@ -263,6 +499,7 @@
 
 	XF.UssAcc.destroyEditors = XF.UssAcc.destroyEditors || destroyEditors
 	XF.UssAcc.releaseRemoved = XF.UssAcc.releaseRemoved || releaseRemoved
+	trackHandlerGlobals()
 
 	if (XF.UssAcc.Spa)
 	{
@@ -292,6 +529,8 @@
 		const ANCHOR_THROTTLE = 1500 // WebKit limits history.replaceState() calls per 30 s
 		// back / forward: how long the restored message / row is kept in place while the page settles
 		const ANCHOR_HOLD = 5000
+		// back / forward: positions of entries left by back / forward, kept in memory (see leaveEntry)
+		const LEFT_POSITIONS_MAX = 50
 		const MAX_REDIRECTS = 3
 		const REQUEST_TIMEOUT = 20000
 		// CSS / JS loading before the swap; XF.Loader never reports a failed css.php fetch
@@ -367,12 +606,23 @@
 		let activeTransition = null
 		let stopProgress = null
 		let pageListeners = []
+		let entryKey = '' // history.state.ussKey of the entry the page on screen belongs to
+		let keySeq = 0
+		const leftPositions = new Map()
 		const cache = new Map()
 		const warms = new Map()
 
 		// ################################ helpers ################################
 
 		const stripHash = url => String(url).split('#')[0]
+
+		/** Ends the current task: scheduler.yield() where there is one (keeps priority), else a timeout. */
+		const yieldToMain = () => (window.scheduler && typeof window.scheduler.yield === 'function')
+			? window.scheduler.yield()
+			: new Promise(resolve => setTimeout(resolve, 0))
+
+		/** Runs fn after the next paint (a frame callback, then a task), so it reads a settled layout. */
+		const afterPaint = fn => requestAnimationFrame(() => setTimeout(fn, 0))
 
 		const toUrl = href =>
 		{
@@ -574,7 +824,15 @@
 			}
 
 			// data-uss-spa="false" on the link or an ancestor opts out (DESIGN.md B3 item 9)
-			if (link.closest('[data-xf-click], [data-fancybox], .js-lbImage, .js-skipPwaNavIndicator, ' + OPT_OUT))
+			if (link.closest('[data-xf-click], [data-fancybox], .js-skipPwaNavIndicator, ' + OPT_OUT))
+			{
+				return false
+			}
+
+			// a lightbox image link belongs to XF.Lightbox only inside a lightbox container: XFMG keeps
+			// js-lbImage on its grid thumbnails also when its lightbox is off (data-xf-init=""), where
+			// the click is a plain link to the media page
+			if (link.closest('.js-lbImage') && link.closest('[data-xf-init~="lightbox"]'))
 			{
 				return false
 			}
@@ -1272,6 +1530,14 @@
 					return url // the region is missing from the style's page: a normal load
 				}
 				size = json.html.content.length
+
+				// the full-page parse is its own task: the swap that follows is a long one on a phone,
+				// and input and the progress bar get a turn in between
+				await yieldToMain()
+				if (token !== seq)
+				{
+					return null
+				}
 			}
 
 			const isError = isErrorFrame(json)
@@ -1963,11 +2229,50 @@
 			return { nodes, before: null }
 		}
 
-		const serializeNodes = (doc, nodes) =>
+		/**
+		 * The nodes' HTML as innerHTML would give it for a parent holding them (the HTML serialisation
+		 * of elements, text and comments), without cloning them: a clone of a media element would
+		 * keep the parsed page alive (releaseParsedPage) and cloning is half the cost on a phone.
+		 */
+		const serializeNodes = nodes => nodes.map(node =>
 		{
-			const holder = doc.createElement('div')
-			nodes.forEach(node => holder.appendChild(node.cloneNode(true)))
-			return holder.innerHTML
+			if (node.nodeType === 1)
+			{
+				return node.outerHTML
+			}
+			if (node.nodeType === 3)
+			{
+				return node.data.replace(/&/g, '&amp;').replace(/\u00a0/g, '&nbsp;')
+					.replace(/</g, '&lt;').replace(/>/g, '&gt;')
+			}
+			if (node.nodeType === 8)
+			{
+				return '<!--' + node.data + '-->'
+			}
+			return ''
+		}).join('')
+
+		/**
+		 * Lets an inert page parsed by DOMParser be collected.  Blink keeps a media element alive in a
+		 * document without a browsing context (its RemotePlayback has pending activity), and the
+		 * element keeps its whole owner document: a style's persistent <audio> player or a video embed
+		 * in the parsed page retained a full copy of the page per SPA navigation.  Everything needed
+		 * from the page has been read out as strings by now.
+		 */
+		const releaseParsedPage = doc =>
+		{
+			try
+			{
+				doc.querySelectorAll('audio, video').forEach(el => el.remove())
+				if (doc.documentElement)
+				{
+					doc.documentElement.replaceChildren()
+				}
+			}
+			catch (e)
+			{
+				// ignore
+			}
 		}
 
 		/**
@@ -1983,57 +2288,64 @@
 		const prepareThemeFrame = json =>
 		{
 			const doc = new DOMParser().parseFromString(String(json.html.content || ''), 'text/html')
-			const selectors = regionSelectors()
-			const region = safeQuery(doc, selectors[0])
-			if (!region)
+			try
 			{
-				return null
-			}
-
-			let content = serializeNodes(doc, findFrameRegion(region).nodes)
-			if (!content.trim())
-			{
-				return null
-			}
-
-			const extras = []
-			selectors.slice(1).forEach(selector =>
-			{
-				const element = safeQuery(doc, selector)
-				if (element && (region.contains(element) || element.contains(region)))
+				const selectors = regionSelectors()
+				const region = safeQuery(doc, selectors[0])
+				if (!region)
 				{
-					return // swapped with the region, or encloses it: not an extra region
+					return null
 				}
 
-				extras.push({ selector, present: !!element })
-				if (element)
+				let content = serializeNodes(findFrameRegion(region).nodes)
+				if (!content.trim())
 				{
-					content += '<!--ussAcc:extra:' + (extras.length - 1) + '-->' + element.outerHTML
+					return null
 				}
-			})
 
-			const head = doc.head
-				? Array.from(doc.head.querySelectorAll(HEAD_SELECTOR)).map(el => el.outerHTML).join('\n')
-				: ''
-			const navList = doc.querySelector('.p-nav-list')
-			const sectionLinks = doc.querySelector('.p-sectionLinks')
-			const keywords = doc.querySelector('form[data-xf-init~="quick-search"] [name="keywords"]')
-			const searchRow = keywords ? keywords.closest('.menu-row') : null
+				const extras = []
+				selectors.slice(1).forEach(selector =>
+				{
+					const element = safeQuery(doc, selector)
+					if (element && (region.contains(element) || element.contains(region)))
+					{
+						return // swapped with the region, or encloses it: not an extra region
+					}
 
-			return XF.extendObject({}, json, {
-				html: XF.extendObject({}, json.html, { content }),
-				uss: XF.extendObject({}, json.uss, {
-					title: (doc.title || '').trim() || json.uss.title,
-					headHtml: head,
-					navHtml: navList ? navList.innerHTML.trim() : '',
-					subNavHtml: sectionLinks ? sectionLinks.outerHTML : '',
-					searchHtml: searchRow ? searchRow.outerHTML : '',
-					themeRegion: {
-						extras,
-						className: region.getAttribute('class'),
-					},
-				}),
-			})
+					extras.push({ selector, present: !!element })
+					if (element)
+					{
+						content += '<!--ussAcc:extra:' + (extras.length - 1) + '-->' + element.outerHTML
+					}
+				})
+
+				const head = doc.head
+					? Array.from(doc.head.querySelectorAll(HEAD_SELECTOR)).map(el => el.outerHTML).join('\n')
+					: ''
+				const navList = doc.querySelector('.p-nav-list')
+				const sectionLinks = doc.querySelector('.p-sectionLinks')
+				const keywords = doc.querySelector('form[data-xf-init~="quick-search"] [name="keywords"]')
+				const searchRow = keywords ? keywords.closest('.menu-row') : null
+
+				return XF.extendObject({}, json, {
+					html: XF.extendObject({}, json.html, { content }),
+					uss: XF.extendObject({}, json.uss, {
+						title: (doc.title || '').trim() || json.uss.title,
+						headHtml: head,
+						navHtml: navList ? navList.innerHTML.trim() : '',
+						subNavHtml: sectionLinks ? sectionLinks.outerHTML : '',
+						searchHtml: searchRow ? searchRow.outerHTML : '',
+						themeRegion: {
+							extras,
+							className: region.getAttribute('class'),
+						},
+					}),
+				})
+			}
+			finally
+			{
+				releaseParsedPage(doc)
+			}
 		}
 
 		/**
@@ -2285,7 +2597,16 @@
 
 			if (fresh && fresh.nodeType === 1)
 			{
-				XF.activate(fresh)
+				// after the paint: XF.HScroller's init measures the scroller (normalizedScrollLeft), which
+				// in the swap task forced a layout of the whole new page before it was even activated
+				// (about 120 ms on a phone); its arrows appear a frame later, links work before that
+				afterPaint(() =>
+				{
+					if (fresh.isConnected)
+					{
+						XF.activate(fresh)
+					}
+				})
 			}
 		}
 
@@ -2590,22 +2911,73 @@
 			}, ANCHOR_THROTTLE)
 		}
 
+		/** A key for a new history entry; random too, as entries of earlier documents keep theirs. */
+		const newEntryKey = () => Date.now().toString(36) + '.' + (++keySeq) + '.' + Math.random().toString(36).slice(2, 8)
+
+		const keyOf = state => (state && typeof state.ussKey === 'string') ? state.ussKey : ''
+
+		/**
+		 * Back / forward: the entry being left can no longer be written (history.state is the new
+		 * entry's by the time popstate fires), and onScroll() writes the position only on its
+		 * ANCHOR_THROTTLE trailing timer, so a quick scroll then back would bring the page back at the
+		 * old position on forward.  Its position is kept here instead, under its key, and taken (once)
+		 * when back / forward returns to it; any other way of leaving writes history.state directly
+		 * (rememberScroll, jumpToPost).  The page on screen is still the entry's own here.
+		 */
+		const leaveEntry = () =>
+		{
+			if (!entryKey)
+			{
+				return
+			}
+
+			leftPositions.delete(entryKey)
+			leftPositions.set(entryKey, { scrollY: window.scrollY, anchor: computeAnchor() })
+			while (leftPositions.size > LEFT_POSITIONS_MAX)
+			{
+				leftPositions.delete(leftPositions.keys().next().value)
+			}
+		}
+
+		/** The position to restore for a popped entry: the one kept by leaveEntry(), else its state. */
+		const takeEntryPosition = state =>
+		{
+			const key = keyOf(state)
+			const kept = key ? leftPositions.get(key) : null
+			if (kept)
+			{
+				leftPositions.delete(key)
+				return kept
+			}
+
+			return {
+				scrollY: state.scrollY || 0,
+				anchor: (state.anchor && typeof state.anchor === 'object') ? state.anchor : null,
+			}
+		}
+
 		const updateHistory = (url, mode) =>
 		{
-			const state = { ussSpa: 1, scrollY: 0 }
+			const state = { ussSpa: 1, scrollY: 0, ussKey: newEntryKey() }
 
 			if (mode === 'push')
 			{
 				XF.History.push(state, '', url)
+				entryKey = state.ussKey
 			}
 			else if (mode === 'replace')
 			{
 				XF.History.replace(state, '', url)
+				entryKey = state.ussKey
 			}
-			else if (stripHash(url) !== stripHash(window.location.href))
+			else
 			{
-				// back / forward that ended on a redirect: show where the content came from
-				XF.History.replace(XF.extendObject(currentState(), { ussSpa: 1 }), '', url)
+				if (stripHash(url) !== stripHash(window.location.href))
+				{
+					// back / forward that ended on a redirect: show where the content came from
+					XF.History.replace(XF.extendObject(currentState(), { ussSpa: 1 }), '', url)
+				}
+				entryKey = keyOf(window.history.state)
 			}
 		}
 
@@ -2660,6 +3032,7 @@
 			pageUrls.add(currentUrl)
 			currentUrl = stripHash(target.href)
 			pageUrls.add(currentUrl)
+			entryKey = keyOf(window.history.state) // the page's own entry: none unless it kept the state
 			return true
 		}
 
@@ -3204,6 +3577,8 @@
 					if (!heading.hasAttribute('tabindex'))
 					{
 						heading.setAttribute('tabindex', '-1')
+						// the heading is not a control: no focus ring after keyboard input (uss_acc_compat.less)
+						heading.setAttribute('data-uss-spa-focus', '')
 					}
 					try
 					{
@@ -3551,7 +3926,9 @@
 				}
 				else
 				{
-					swap()
+					// the frame's parse (above, in XF.setupHtmlInsert) and the swap with its activation
+					// are separate tasks: one long task less on a phone; swap() checks the token again
+					yieldToMain().then(swap, swap)
 				}
 
 				return false
@@ -3603,7 +3980,9 @@
 					'',
 					window.location.href
 				)
-				XF.History.push({ ussSpa: 1, scrollY: 0 }, '', stripHash(currentUrl) + '#' + (anchor.id || ''))
+				const ussKey = newEntryKey()
+				XF.History.push({ ussSpa: 1, scrollY: 0, ussKey }, '', stripHash(currentUrl) + '#' + (anchor.id || ''))
+				entryKey = ussKey
 			}
 			catch (e)
 			{
@@ -3825,9 +4204,13 @@
 
 			const href = window.location.href
 			const isOwn = !!(state && state.ussSpa)
+			// the page on screen is still the one being left (on any entry, ours or not)
+			leaveEntry()
+
 			if (stripHash(href) === currentUrl || pageUrls.has(stripHash(href)))
 			{
 				currentUrl = stripHash(href) // an in-place entry (Messenger chat) of this same page
+				entryKey = keyOf(state)
 				// same document, only the hash changed: back / forward over a same-page post jump or
 				// a native #hash link (whose entry has no state).  scrollRestoration is "manual", so
 				// the browser restores nothing: the #target, else the entry's saved position.
@@ -3839,10 +4222,7 @@
 				}
 				else if (isOwn && (typeof state.scrollY === 'number' || state.anchor))
 				{
-					restoreScroll({
-						scrollY: state.scrollY || 0,
-						anchor: (state.anchor && typeof state.anchor === 'object') ? state.anchor : null,
-					})
+					restoreScroll(takeEntryPosition(state))
 				}
 				return isOwn
 			}
@@ -3861,10 +4241,11 @@
 				saveDrafts()
 			}
 
+			const position = takeEntryPosition(state)
 			go(href, {
 				mode: 'pop',
-				scrollY: state.scrollY || 0,
-				anchor: (state.anchor && typeof state.anchor === 'object') ? state.anchor : null,
+				scrollY: position.scrollY || 0,
+				anchor: position.anchor || null,
 				lastRow: state.lastRow || null,
 			})
 			return true
@@ -3970,11 +4351,19 @@
 			if (!window.history.state)
 			{
 				// claim the entry the page was loaded with, so "back" to it is an SPA navigation too
-				XF.History.replace({ ussSpa: 1, scrollY: window.scrollY }, '', window.location.href)
+				entryKey = newEntryKey()
+				XF.History.replace({ ussSpa: 1, scrollY: window.scrollY, ussKey: entryKey }, '', window.location.href)
 			}
 			else
 			{
 				restoreOnLoad()
+				entryKey = keyOf(window.history.state)
+				if (!entryKey && window.history.state.ussSpa)
+				{
+					// an entry made before entries had keys
+					entryKey = newEntryKey()
+					XF.History.replace(XF.extendObject(currentState(), { ussKey: entryKey }), '', window.location.href)
+				}
 			}
 			XF.on(window, 'pagehide', onPageHide)
 			XF.on(window, 'pageshow', onPageShow)
