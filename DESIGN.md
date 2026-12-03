@@ -1,6 +1,6 @@
-# USS Accelerator — XenForo 2.3 add-on design (v1.2.0)
+# USS Accelerator — XenForo 2.3 add-on design (v1.2.2)
 
-Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.0` (`version_id` 1020070),
+Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.2` (`version_id` 1020270),
 requires XenForo 2.3.0 (`2030070`) and PHP 8.5+.  Built for the `setup.sh` stack: compiled nginx with
 the guest `fastcgi_cache` (server-configs-nginx `h5bp/php_xf.conf`), source PHP-FPM 8.5 (static pool,
 OPcache JIT, `validate_timestamps=1`), MariaDB, Valkey on `/run/valkey/valkey.sock` used by
@@ -9,7 +9,7 @@ SV RedisCache for the XF cache **and sessions** (maxmemory-policy `allkeys-lru`)
 Guests on cacheable URLs never reach PHP.  This add-on targets everything else: logged-in members,
 guest cache bypasses, cache misses, and the page container work behind them.
 
-This document describes what **is implemented** in 1.2.0 (sections A, B, C, C2, C3 native shoutbox,
+This document describes what **is implemented** in 1.2.2 (sections A, B, C, C2, C3 native shoutbox,
 C4 shared chat style, request lifecycle) and keeps the design history (B2, B3) with a status on every
 item.  1.0.x and 1.1.0 were installed,
 linted with `php -l` and tested end to end on a XenForo 2.3.14 test forum; see "Verification" at
@@ -1206,6 +1206,12 @@ Navigation API rewrite for 1.0.
   a diff and fails).  Without `XF_TEMPLATES_XML` the upstream check is skipped with a warning.
 
 ## Verification
+
+1.2.2 (2026-12-03, XenForo 2.3.14 test forum): the native shoutbox end-to-end probe passed 37/37
+checks (1 skip: guest access off by default), including moderator bans, typing, edits and deletes;
+the moderator-log fix for shout edits/deletes was verified against the live board.  The race suite
+(S1-S10), a 150-navigation SPA stress run and a 12-member concurrent run produced no add-on console
+or page errors, no duplicate or ghost posts, and no DOM drift after transport loss and hang/recovery.
 
 1.2.0 (2026-12-03): the native shoutbox (C3) and the shared chat style (C4) were verified on the test
 forum: shoutbox end-to-end probe 37 pass / 0 fail / 1 skip (guest access off by default), Siropu import

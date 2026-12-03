@@ -46,6 +46,10 @@ Shoutbox:
   render cache (one batched fetch per room, with `ussAccRenderCache` on), and avatar and name link render once per
   author.
 
+Moderator actions: editing or deleting another member's shout no longer fails with XenForo 2.3's
+required `discussion_content_type` / `discussion_content_id` validation; the moderator log row now
+names the shout itself as its discussion.
+
 Messenger:
 - On phones a long draft no longer pushes the Send button and "Enter to send" out of view: the editor stops at 150px
   and scrolls inside itself.

@@ -43,6 +43,12 @@ class ShoutHandler extends AbstractHandler
 		$log->content_username = $content->username;
 		$log->content_title = '';
 		$log->content_url = \XF::app()->router('public')->buildLink('nopath:shouts') . '#shout-' . $content->shout_id;
+
+		// XenForo 2.3 requires both discussion columns on every moderator log row. A shout has no
+		// thread or profile to point at, so the shout itself is the discussion: this keeps each
+		// shout's entries together and findable by ModeratorLogRepository::findLogsForDiscussion().
+		$log->discussion_content_type = 'uss_acc_shout';
+		$log->discussion_content_id = (int) $content->shout_id;
 	}
 
 	#[\Override]
