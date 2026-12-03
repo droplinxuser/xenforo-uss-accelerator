@@ -17,7 +17,8 @@ Fixes:
   now sized by its icons, its buttons are centred on one line, the reaction link is icon-only like the other actions
   (its name stays for screen readers), and on touch screens it has the same 36px tap target.
 - **Messenger send button was an oval.** As an `xf:button` it also carried core's primary button rules, whose 80px
-  minimum width outranked the chat style; the send button is a 40px circle again.
+  minimum width outranked the chat style; the send button is a 40px circle again, with the icon centred (the
+  button's empty screen-reader label no longer takes a grid row below it).
 
 ## 1.2.0 (2026-12-03)
 

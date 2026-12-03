@@ -674,6 +674,13 @@
 		padding: 0;
 	}
 
+	// one centre cell for every child: an xf:button adds an empty .button-text (holding only the screen reader
+	// label) after the icon, which as a second grid row pushed the icon above centre
+	> *
+	{
+		grid-area: 1 / 1;
+	}
+
 	& when (@rtl)
 	{
 		.fa-paper-plane
