@@ -4,13 +4,14 @@ namespace USS\Accelerator\Pub\Controller;
 
 use USS\Accelerator\Realtime\Config;
 use USS\Accelerator\Realtime\Tokens;
+use USS\Accelerator\Repository\ShoutRepository;
 use XF\Entity\ConversationMaster;
 use XF\Entity\Thread;
 use XF\Mvc\ParameterBag;
 use XF\Mvc\Reply\AbstractReply;
 use XF\Pub\Controller\AbstractController;
 
-use function array_slice, count;
+use function array_slice, count, in_array;
 
 /**
  * POST uss-acc/realtime-token/  (route: prefix uss-acc, sub_name realtime-token, action_prefix token)
@@ -20,8 +21,12 @@ use function array_slice, count;
  *
  * Input:  thread_ids[] (optional, max 20) - threads whose subscription token should be renewed;
  *         dm_ids[] (optional, max 50) - conversations whose dm channel token should be renewed or issued
- *         (only for current recipients, Tokens::dm).
- * Output: {status:'ok', ussRt:{tok, exp, now, threads:{<id>:{channel, token, exp}}, dms:{<id>:{channel, token, exp}}}}
+ *         (only for current recipients, Tokens::dm);
+ *         shout_ids[] (optional, 1.2.0) - only ShoutRepository::ROOM_ID is honoured: the shoutbox room token
+ *         (Tokens::shout: feature on, view permission, not shout-banned).
+ * Output: {status:'ok', ussRt:{tok, exp, now, threads:{<id>:{channel, token, exp, typing}}, dms:{<id>:{…}},
+ *         shouts:{'1':{channel, token, exp, typing}}}}; threads, dms and shouts are always JSON objects
+ *         (empty when nothing was issued, so a banned member simply gets no `shouts` entry)
  *         (+ XF's visitor counts,
  * Mvc\Renderer\Json::addDefaultJsonParams; the client applies them as a catch-up after a reconnect).
  *
@@ -130,6 +135,25 @@ class RealtimeController extends AbstractController
 			}
 		}
 
+		$shouts = [];
+		if ($config->shoutbox)
+		{
+			$shoutIds = $this->filter('shout_ids', 'array-uint');
+			if (in_array(ShoutRepository::ROOM_ID, $shoutIds, true))
+			{
+				$sub = Tokens::shout($config);
+				if ($sub)
+				{
+					$shouts[(string) ShoutRepository::ROOM_ID] = [
+						'channel' => $sub['channel'],
+						'token' => $sub['token'],
+						'exp' => $sub['exp'],
+						'typing' => $sub['typing'] ?? null,
+					];
+				}
+			}
+		}
+
 		$reply = $this->message('');
 		$reply->setJsonParam('ussRt', [
 			'tok' => $conn['token'],
@@ -138,6 +162,7 @@ class RealtimeController extends AbstractController
 			// a JSON object even when empty, so the client can always index it
 			'threads' => $threads ?: new \stdClass(),
 			'dms' => $dms ?: new \stdClass(),
+			'shouts' => $shouts ?: new \stdClass(),
 		]);
 
 		return $reply;

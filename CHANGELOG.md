@@ -2,8 +2,63 @@
 
 ## 1.2.0 (unreleased)
 
-Work in progress: not built or released yet. The native shoutbox and the Telegram-style Messenger are still
-to come in this version.
+Native shoutbox (new; DESIGN.md C3):
+- One public chat room, shown by the new "Shoutbox" widget (any widget position, or a page node with
+  `<xf:widget key="…" />`) and as a full page at `shouts/` (navigation tab "Shoutbox"). Off with
+  `ussAccShoutbox`; a widget hides itself on the full page.
+- Members post short messages with bold, italic, underline, strike, links, images, GIFs (the editor's
+  GIPHY search, when GIPHY is enabled), smilies, emoji and @mentions. Only those BB codes are kept when a
+  shout is saved, and any other tag in an older or imported shout is shown as text. Links are never
+  unfurled or embedded. Length limit (`ussAccShoutboxMaxLength`, 280), flood check
+  (`ussAccShoutboxFlood`, 5 s), core censoring and spam checks apply.
+- Edit and delete own shouts (optional time window, `ussAccShoutboxEditWindow`), moderators edit and delete
+  any. Deletes are permanent; a moderator's edit or delete of another member's shout is written to the
+  moderator log.
+- Likes use XenForo reactions (reaction list, alert with opt-out); they never change a member's reaction
+  score. Mentions send an alert (opt-out under alert preferences). Shouts are reported through the report
+  centre.
+- Shoutbox bans by moderators (`shouts/<id>/ban`, permanent or until a date, with a reason; the list and
+  lifting at `shouts/bans`). Administrators, moderators and staff cannot be banned. A banned member sees a
+  notice instead of the shoutbox and is disconnected from its live channel at once.
+- New permission group "Shoutbox permissions" (view, post, edit own, delete own, react; moderators: edit
+  any, delete any, ban). Install and upgrade copy them from the matching forum and general permissions once,
+  then remove guest access: guests see nothing unless an administrator grants them "View". Guests who may
+  view read by polling only.
+- Live over the existing Centrifugo connection (`ussAccShoutboxLive`): the channel carries ids only and each
+  browser fetches the shouts with its own session through one endpoint, `POST shouts/sync`. That endpoint
+  also serves polling (`ussAccShoutboxPoll`, 10 s) when realtime is off or the socket is down, and answers
+  "nothing changed" from one cache read. Any sync heals missed edits, deletes, reactions and purges.
+  "Name is typing…" uses the existing typing channels; presence is always off in the shoutbox. Polling
+  pauses after 10 idle minutes.
+- The newest `ussAccShoutboxDisplay` shouts (50) are shown. A cron entry every 15 minutes removes shouts
+  older than `ussAccShoutboxMaxAge` hours (48) and beyond the newest `ussAccShoutboxKeep` (500), and lifts
+  expired bans.
+- Keyboard: Enter sends, Shift+Enter adds a line, Esc cancels an edit, Arrow Up in an empty box edits your
+  last shout, arrow keys move between shouts. Deep links `shouts/#shout-<id>`. Screen readers hear new
+  shouts through one polite status region.
+- New tables `xf_uss_acc_shout` and `xf_uss_acc_shout_ban`, content type `uss_acc_shout`; uninstall
+  removes both with their reactions, alerts, reports and moderator log entries.
+
+Telegram-style chat look (shoutbox and Messenger; DESIGN.md C4):
+- One shared stylesheet, `uss_acc_chat.less`, styles both the shoutbox and the Messenger: bubbles with a
+  tail, own messages at the inline end in the style's accent colours, others in the alternate content
+  colours, messages grouped by sender (name at the top of a group, avatar at its bottom, tight inner
+  corners), time and "edited" in small muted text inside the bubble, sticky date pills ("Today",
+  "Yesterday", date), a round jump-to-bottom button with an unread count, a pill composer with a round send
+  button, and a short arrival animation (none under reduced motion).
+- Colours, fonts and sizes come from style properties, so custom styles and dark variations restyle it;
+  logical properties mirror it in RTL.
+- The Messenger keeps its markup contract and behaviour: only classes were added, its own bubble, day,
+  jump and grouping rules moved into the shared stylesheet, the send button is now a round icon button,
+  and new messages get the shared arrival animation (history pages loaded upward do not).
+
+Siropu Shoutbox import:
+- `php cmd.php uss-acc:shoutbox-import` copies, from an installed Siropu Shoutbox 2.x, the newest shouts of
+  its public room (within the retention options), its active bans, its permissions (view, use → post,
+  edit/delete own and any, like → react, ban) and its widgets (same keys and positions, so page nodes keep
+  working). Each part runs once; `--dry-run` only counts, `--no-shouts`, `--no-bans`, `--no-permissions`
+  and `--no-widgets` skip a part, `--force=<part>` runs a part again. Shouts are imported only into an
+  empty shoutbox. Does nothing when Siropu's tables are absent; never loads Siropu code.
 
 Compatibility with other add-ons and styles (each fix is inert without that product):
 - [XenConcept] Hide BBCode: `xf/action.js` is loaded before its `check-reaction.js`, which extends

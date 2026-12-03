@@ -1,2 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<cron/>
+<cron>
+  <entry entry_id="ussAccShoutboxPurge" cron_class="USS\Accelerator\Cron\Shoutbox" cron_method="purge" active="1"><![CDATA[{"day_type":"dom","dom":[-1],"hours":[-1],"minutes":[7,22,37,52]}]]></entry>
+</cron>

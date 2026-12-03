@@ -3,6 +3,7 @@
 namespace USS\Accelerator\Pub\Controller;
 
 use USS\Accelerator\Realtime\Config;
+use USS\Accelerator\Realtime\RateLimit;
 use XF\ControllerPlugin\ThreadPlugin;
 use XF\Entity\ConversationMaster;
 use XF\Entity\ConversationMessage;
@@ -558,46 +559,12 @@ class LiveController extends AbstractController
 	}
 
 	/**
-	 * Fixed one-minute window counter in the XF cache.  Returns 0 when the call may proceed, else the
-	 * seconds until the window ends.
+	 * Fixed one-minute window counter in the XF cache (Realtime\RateLimit, shared with the shoutbox; same
+	 * cache keys as before 1.2.0).  Returns 0 when the call may proceed, else the seconds until the window ends.
 	 */
 	protected function ussAccRateLimited(int $userId, int $perMinute): int
 	{
-		if ($perMinute <= 0)
-		{
-			return 0;
-		}
-
-		try
-		{
-			$cache = $this->app->cache('', true, false);
-			if (!$cache)
-			{
-				return 0;
-			}
-
-			$now = \XF::$time;
-			$window = intdiv($now, 60);
-			$key = self::RATE_KEY . $userId . '_' . $window;
-
-			$item = $cache->getItem($key);
-			$count = $item->isHit() ? (int) $item->get() : 0;
-			if ($count >= $perMinute)
-			{
-				return max(1, ($window + 1) * 60 - $now);
-			}
-
-			// a little longer than the window, so a slow clock edge never resets it early
-			$item->set($count + 1);
-			$item->expiresAfter(90);
-			$cache->save($item);
-		}
-		catch (\Throwable $e)
-		{
-			\XF::logException($e, false, 'USS Accelerator: ');
-		}
-
-		return 0;
+		return RateLimit::retryAfter(self::RATE_KEY, $userId, $perMinute);
 	}
 
 	protected function ussAccGone(): AbstractReply

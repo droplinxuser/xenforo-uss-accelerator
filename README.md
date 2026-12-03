@@ -209,11 +209,102 @@ without live UI run no extra queries.
   `message`, `bbWrapper`, `avatar`, `button`, `notices`, …) and LESS on XF style properties
   (`uss_acc_live.less`, `uss_acc_messenger.less`): no literal colours, fonts or radii, logical
   properties for RTL, so custom styles and dark variations restyle it without configuration.
+  Since 1.2.0 the Messenger's bubbles, grouping, date pills, jump button and composer come from the
+  shared chat stylesheet `uss_acc_chat.less` (see C3).
+
+### C3. Shoutbox (1.2.0)
+
+A native, Telegram-style shoutbox: one public chat room with live updates over the same Centrifugo
+connection, and polling when realtime is off. It replaces Siropu Shoutbox for the features a board
+actually uses; its shouts, bans, permissions and widgets can be imported (below). Off with
+`ussAccShoutbox`.
+
+- **Where it shows.** The widget definition "Shoutbox (USS Accelerator)" works in any widget position
+  (forum list sidebar, above or below content, …) and on page nodes through `<xf:widget key="…" />`;
+  its only option is the height in pixels (0 = style default, else 200–1200). The full page is at
+  `shouts/` (navigation tab "Shoutbox", shown to visitors who may view it), with deep links
+  `shouts/#shout-<id>` from alerts, reports and the moderator log. A widget hides itself on the full
+  page.
+- **Posting.** A pill composer with smilie and GIF menus (the editor's own smilie list and GIPHY search,
+  when GIPHY is enabled). Allowed BB code: bold, italic, underline, strike, links, images (at most 3) and
+  mentions, plus smilies and emoji; any other tag is stripped on save and shown as text if an older or
+  imported shout holds one. Links are never unfurled or embedded. Core censoring, spam checks (for members
+  who still need them) and the flood check apply. Enter sends, Shift+Enter adds a line, Esc cancels an
+  edit, Arrow Up in an empty box edits your last shout.
+- **Actions** (hover on desktop, tap or long-press on touch, Enter or F10 on a focused shout): reply
+  (inserts `@name`), edit, delete, report, ban, and reactions. Likes are XF reactions: they show the
+  usual reaction list and send an alert, but never change a member's reaction score. Mentions send an
+  alert. Both alerts can be turned off in a member's alert preferences.
+- **Moderation.** Moderator edits and deletes of another member's shout go to the moderator log.
+  Deletes are permanent. Reports go to the report centre. "Ban from shoutbox" (permanent or until a
+  date, with a reason) is listed and lifted at `shouts/bans`; administrators, moderators and staff
+  cannot be banned. A banned member sees a notice instead of the shoutbox, gets no live tokens, and is
+  unsubscribed from its channel at once.
+- **Live and polling.** The channel `<prefix>:shout_1` carries ids only. Each browser fetches the
+  shouts with its own session through one endpoint, `POST shouts/sync`, which returns only shouts the
+  browser does not hold (or holds in an older version) plus the room's id list, so any sync heals
+  missed edits, deletes, reactions and purges. An unchanged room answers from one cache read with no
+  query. Without a socket (realtime off, `ussAccShoutboxLive` off, the socket down for 20 s, or a
+  guest) the browser polls every `ussAccShoutboxPoll` seconds (guests at twice that), only while the
+  tab is visible, and pauses after 10 minutes without activity ("Updates paused. Click to resume.").
+  Typing uses the existing typing channels and is shown only to and from members who may post;
+  presence is always off in the shoutbox.
+- **Retention.** The newest `ussAccShoutboxDisplay` shouts (10–100) are shown; there is no history
+  beyond them. The cron entry "USS Accelerator: purge old shouts" (every 15 minutes) deletes shouts
+  older than `ussAccShoutboxMaxAge` hours and beyond the newest `ussAccShoutboxKeep`, and lifts expired
+  bans. Reports keep their own copy of the reported text.
+- **Guests.** No access by default. Granting the guest group "View the shoutbox" lets guests read by
+  polling (no token, no composer; rate-limited per address in PHP).
+- **Style.** Shoutbox and Messenger share `uss_acc_chat.less` (bubbles with tails, own messages at the
+  inline end in accent colours, grouping, date pills, jump button, pill composer); the shoutbox's own
+  rules are in `uss_acc_shoutbox.less`. Everything comes from style properties, so dark variations and
+  RTL work without configuration.
+
+Permissions (ACP → Groups & permissions; group "Shoutbox permissions" and, for moderators,
+"Shoutbox moderator permissions"):
+
+| Permission | Install / upgrade default (copied once) |
+|---|---|
+| View the shoutbox (`view`) | `general.viewNode`; then removed from the guest group |
+| Post shouts (`post`) | `forum.postReply` |
+| Edit own shouts (`editOwn`) | `forum.editOwnPost` (time limit: `ussAccShoutboxEditWindow`) |
+| Delete own shouts (`deleteOwn`) | `forum.deleteOwnPost` (same time limit) |
+| React to shouts (`react`) | `forum.react` |
+| Edit any shout (`editAny`) | `forum.editAnyPost` |
+| Delete any shout (`deleteAny`) | `forum.deleteAnyPost` |
+| Ban members from the shoutbox (`ban`) | `general.banUser` |
+
+The defaults are copied (group and per-member entries) only when no shoutbox permission is set yet, so
+an upgrade never overwrites permissions an administrator has changed. "Bypass flood check" and "Report
+content" are the core general permissions (`bypassFloodCheck`, `report`).
+
+**Importing from Siropu Shoutbox.** Run the importer from the board root while Siropu Shoutbox is still
+installed (before disabling or uninstalling it):
+
+```sh
+php cmd.php uss-acc:shoutbox-import --dry-run   # counts only, writes nothing
+php cmd.php uss-acc:shoutbox-import             # shouts, bans, permissions, widgets
+```
+
+| Part | What it copies |
+|---|---|
+| shouts | the newest shouts of Siropu's public room (room 0), at most `max(ussAccShoutboxKeep, ussAccShoutboxDisplay)` and within `ussAccShoutboxMaxAge`; only into an empty shoutbox. Likes are not imported. |
+| bans | active Siropu shoutbox bans (permanent or with an end date in the future); an existing native ban is never changed |
+| permissions | Siropu's group and member permissions: view, use → post, edit/delete own, edit/delete any, like → react, ban |
+| widgets | every Siropu shoutbox widget becomes a native one with the same key, positions and height, so page nodes with `<xf:widget key="…" />` keep working |
+
+Flags: `--dry-run`; `--no-shouts`, `--no-bans`, `--no-permissions`, `--no-widgets` skip a part;
+`--force=<part>` (repeatable: `shouts`, `bans`, `permissions`, `widgets`) runs a part that already ran.
+Each part runs once and remembers when it did; the shouts part refuses a non-empty shoutbox even with
+`--force`. Without Siropu's tables the command does nothing. It reads Siropu's tables with SQL and never
+loads Siropu code. Siropu's reports stay with Siropu: close them there first. Siropu used the route
+prefix `shoutbox/`; the native one is `shouts/` (a route filter `shoutbox/` → `shouts/` keeps old
+links working once Siropu is uninstalled).
 
 ## Options
 
 Group **USS Accelerator** (ACP → Setup → Options). Display order: performance 100–199, SPA
-200–299, realtime 300–349, live 350–399, Messenger 400–449.
+200–299, realtime 300–349, live 350–399, Messenger 400–419, shoutbox 420–499.
 
 | Option | Type / default | Meaning |
 |---|---|---|
@@ -260,6 +351,15 @@ Group **USS Accelerator** (ACP → Setup → Options). Display order: performanc
 | `ussAccLiveDesktop` | on/off, off | C2: desktop notification while every tab is hidden (permission asked only after a click). |
 | `ussAccMessenger` | realtime / always / off, realtime | C2: the Messenger at `messenger/` (`realtime` = only while `ussAccRealtime` is on). |
 | `ussAccMessengerEnterSend` | on/off, on | C2: default of the Messenger's "Enter to send" box (each member can change it). |
+| `ussAccShoutbox` | on/off, on | C3: the shoutbox (widget and `shouts/` page). Who sees it is set by the shoutbox permissions. |
+| `ussAccShoutboxLive` | on/off, on | C3: live updates over Centrifugo (needs `ussAccRealtime`). Off, or while the socket is down, browsers poll. |
+| `ussAccShoutboxMaxLength` | characters 20–2000, 280 | C3: maximum length of the stored message; mentions and image/GIF links count at their BB code length. |
+| `ussAccShoutboxFlood` | seconds 0–600, 5 | C3: minimum time between a member's shouts; 0 = none. "Bypass flood check" is never limited. |
+| `ussAccShoutboxEditWindow` | minutes, 0 | C3: how long members may edit or delete their own shouts; 0 = always. Moderators are never limited. |
+| `ussAccShoutboxDisplay` | count 10–100, 50 | C3: the newest shouts shown (the window every sync returns). |
+| `ussAccShoutboxPoll` | seconds 3–300, 10 | C3: polling interval when live updates are unavailable; guests poll at twice this. |
+| `ussAccShoutboxMaxAge` | hours, 48 | C3: the purge cron deletes older shouts; 0 = no age limit. |
+| `ussAccShoutboxKeep` | count, 500 | C3: the purge cron keeps at most the newest N shouts; 0 = no limit. |
 
 ## config.php overrides
 
@@ -452,6 +552,32 @@ per-address backstop, add a second, much higher limit (for example a `$binary_re
 `set_real_ip_from` / `real_ip_header` are configured for every proxy in front of the origin
 (Cloudflare: `real_ip_header CF-Connecting-IP;` plus its published ranges). Without that,
 `$binary_remote_addr` is the proxy's address and any per-IP limit applies to the whole board.
+
+### Shoutbox sync rate limit (optional)
+
+`POST shouts/sync` is the shoutbox's only read endpoint: boot, live catch-up and polling all use it.
+PHP already limits it (members: `max(120, 2 × ussAccLiveFetchPerMinute)` per minute, or no cap when that
+option is 0; guests: 30 per minute per address hash; HTTP 429 with `Retry-After`), and an unchanged room
+costs one cache read. A browser normally sends at most one sync every 1.5–5 s while the room is busy,
+and one per poll interval while it is quiet. An nginx limit stops the requests before PHP; key it on the
+session cookie as above, so members behind one address do not share a bucket:
+
+```nginx
+# http {} context (reuses the $uss_acc_rt_key map from the token snippet above)
+limit_req_zone $uss_acc_rt_key zone=uss_acc_shout_sync:10m rate=60r/m;
+
+# server {} block
+location = /shouts/sync {
+  limit_req zone=uss_acc_shout_sync burst=30 nodelay;
+  try_files $uri /index.php?$uri&$args;
+}
+```
+
+This needs friendly URLs. Keep nginx's default rejection status (503; do not set `limit_req_status 429`
+here): the client reads the wait of a 429 from the JSON `retry_after` that only PHP sends, while a 503
+is an ordinary temporary failure that it backs off from (5 s doubling to 5 minutes), keeping the
+shoutbox on screen. Writes (`shouts/post`, edits, deletes, reactions) have their own PHP limits and the
+flood check.
 
 ## Centrifugo setup (Feature C)
 
@@ -683,7 +809,24 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
     cannot be released from outside; `ussAccSpaReloadAfter` bounds this.
   - Theme mode renders the style's full page on every SPA request, so that style loses the frame's
     server saving; its guest SPA replies hold what the guest HTML page holds.
-- **Unbundled JS.** The three scripts load separately (minified); there is no bundler.
+- **Shoutbox (1.2.0):**
+  - One room. There is no archive, search or "load older": only the newest `ussAccShoutboxDisplay`
+    shouts (10–100) are shown, and the retention options delete older ones.
+  - Mentions alert when a shout is created, not when it is edited. Editing a shout shows its raw BB code
+    in the composer (`[USER=n]name[/USER]`, `[IMG]…[/IMG]`).
+  - A ban stops live delivery at once (server unsubscribe), but a modified client that keeps its old
+    subscription token can resubscribe, and publish typing on the typing channel, until that token
+    expires (at most 15 minutes). Payloads are ids only and every sync re-checks the ban, so no shout
+    text reaches a banned member.
+  - A permission removed without saving the member (a group or permission edit) reaches live delivery at
+    the next token renewal (within 15 minutes); syncs and actions enforce it at once.
+  - Signals lost while the publisher's breaker is open (Centrifugo unreachable) are healed by the
+    2-minute safety sync or the next interaction. A poll that lands in the millisecond between a commit
+    and the room revision update sees "unchanged" and catches up on the next poll.
+  - Changes that affect only one viewer (ignoring or un-ignoring a member) show after the next change in
+    the room or a page load.
+  - Guests, when allowed, only poll; their replies are identical for every guest.
+- **Unbundled JS.** The scripts load separately (minified); there is no bundler.
 
 ## Not implemented
 

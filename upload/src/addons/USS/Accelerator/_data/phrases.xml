@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <phrases>
+  <phrase title="alert_opt_out.uss_acc_shout_mention" version_id="1020070" version_string="1.2.0"><![CDATA[Someone mentions you in the shoutbox]]></phrase>
+  <phrase title="alert_opt_out.uss_acc_shout_reaction" version_id="1020070" version_string="1.2.0"><![CDATA[Someone reacts to your shout]]></phrase>
+  <phrase title="cron_entry.ussAccShoutboxPurge" version_id="1020070" version_string="1.2.0"><![CDATA[USS Accelerator: purge old shouts]]></phrase>
+  <phrase title="mod_log.user_uss_acc_shout_ban" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox ban]]></phrase>
+  <phrase title="mod_log.user_uss_acc_shout_unban" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox ban lifted]]></phrase>
+  <phrase title="mod_log.uss_acc_shout_delete_hard" version_id="1020070" version_string="1.2.0"><![CDATA[Delete]]></phrase>
+  <phrase title="mod_log.uss_acc_shout_edit" version_id="1020070" version_string="1.2.0"><![CDATA[Edit]]></phrase>
+  <phrase title="nav.ussAccShoutbox" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox]]></phrase>
   <phrase title="option.ussAccActivityInterval" version_id="1000070" version_string="1.0.0"><![CDATA[Member activity write interval]]></phrase>
   <phrase title="option.ussAccDeferThreadWrites" version_id="1010170" version_string="1.1.1"><![CDATA[Defer thread view counter writes]]></phrase>
   <phrase title="option.ussAccEarlyFlush" version_id="1000070" version_string="1.0.0"><![CDATA[Send the response before background work]]></phrase>
@@ -33,6 +41,15 @@
   <phrase title="option.ussAccRenderCacheTtl" version_id="1000070" version_string="1.0.0"><![CDATA[Post HTML cache lifetime]]></phrase>
   <phrase title="option.ussAccServerTiming" version_id="1000070" version_string="1.0.0"><![CDATA[Server-Timing header]]></phrase>
   <phrase title="option.ussAccSessionElision" version_id="1000070" version_string="1.0.0"><![CDATA[Skip unchanged session writes]]></phrase>
+  <phrase title="option.ussAccShoutbox" version_id="1020070" version_string="1.2.0"><![CDATA[Enable the shoutbox]]></phrase>
+  <phrase title="option.ussAccShoutboxDisplay" version_id="1020070" version_string="1.2.0"><![CDATA[Shouts shown]]></phrase>
+  <phrase title="option.ussAccShoutboxEditWindow" version_id="1020070" version_string="1.2.0"><![CDATA[Own shout edit and delete time limit]]></phrase>
+  <phrase title="option.ussAccShoutboxFlood" version_id="1020070" version_string="1.2.0"><![CDATA[Seconds between shouts]]></phrase>
+  <phrase title="option.ussAccShoutboxKeep" version_id="1020070" version_string="1.2.0"><![CDATA[Keep at most]]></phrase>
+  <phrase title="option.ussAccShoutboxLive" version_id="1020070" version_string="1.2.0"><![CDATA[Live shoutbox updates]]></phrase>
+  <phrase title="option.ussAccShoutboxMaxAge" version_id="1020070" version_string="1.2.0"><![CDATA[Delete shouts older than]]></phrase>
+  <phrase title="option.ussAccShoutboxMaxLength" version_id="1020070" version_string="1.2.0"><![CDATA[Maximum shout length]]></phrase>
+  <phrase title="option.ussAccShoutboxPoll" version_id="1020070" version_string="1.2.0"><![CDATA[Polling interval]]></phrase>
   <phrase title="option.ussAccSpa" version_id="1000070" version_string="1.0.0"><![CDATA[SPA navigation]]></phrase>
   <phrase title="option.ussAccSpaAnalytics" version_id="1000070" version_string="1.0.0"><![CDATA[Page views for SPA navigation]]></phrase>
   <phrase title="option.ussAccSpaExclude" version_id="1000070" version_string="1.0.0"><![CDATA[Pages never loaded by SPA navigation]]></phrase>
@@ -76,6 +93,15 @@
   <phrase title="option_explain.ussAccRenderCacheTtl" version_id="1000070" version_string="1.0.0"><![CDATA[How long a cached post body is kept. Edits, attachment changes and changes to smilies, BB codes, media sites, options, phrases, templates or styles invalidate entries immediately; this is only a backstop.]]></phrase>
   <phrase title="option_explain.ussAccServerTiming" version_id="1000070" version_string="1.0.0"><![CDATA[Adds Server-Timing (total, dispatch and render time, query count, post cache hits) and X-USS-Acc headers to public pages, for benchmarking. Visible in the browser developer tools. Guests never get them: a guest page can be stored by the guest page cache together with its headers and replayed to every guest, so log in to measure.]]></phrase>
   <phrase title="option_explain.ussAccSessionElision" version_id="1000070" version_string="1.0.0"><![CDATA[Does not rewrite a member's session to the cache when its data has not changed and it was written within the last quarter of the session lifetime. An idle session may expire up to a quarter of the lifetime earlier than with core.]]></phrase>
+  <phrase title="option_explain.ussAccShoutbox" version_id="1020070" version_string="1.2.0"><![CDATA[One public chat room shown by the "Shoutbox" widget and at /shouts/. Permissions are under "Shoutbox permissions".]]></phrase>
+  <phrase title="option_explain.ussAccShoutboxDisplay" version_id="1020070" version_string="1.2.0"><![CDATA[The newest shouts kept on screen (10-100).]]></phrase>
+  <phrase title="option_explain.ussAccShoutboxEditWindow" version_id="1020070" version_string="1.2.0"><![CDATA[Minutes after posting; 0 = no limit. Moderators are never limited.]]></phrase>
+  <phrase title="option_explain.ussAccShoutboxFlood" version_id="1020070" version_string="1.2.0"><![CDATA[0 = no limit. Members with "Bypass flood check" are never limited.]]></phrase>
+  <phrase title="option_explain.ussAccShoutboxKeep" version_id="1020070" version_string="1.2.0"><![CDATA[The newest N shouts are kept; 0 = no limit.]]></phrase>
+  <phrase title="option_explain.ussAccShoutboxLive" version_id="1020070" version_string="1.2.0"><![CDATA[Deliver new shouts over the realtime WebSocket. When off, or while the socket is down, browsers poll instead.]]></phrase>
+  <phrase title="option_explain.ussAccShoutboxMaxAge" version_id="1020070" version_string="1.2.0"><![CDATA[Hours; 0 = keep regardless of age.]]></phrase>
+  <phrase title="option_explain.ussAccShoutboxMaxLength" version_id="1020070" version_string="1.2.0"><![CDATA[In characters of the stored message: mentions and GIF/image links count at their BB code length.]]></phrase>
+  <phrase title="option_explain.ussAccShoutboxPoll" version_id="1020070" version_string="1.2.0"><![CDATA[Seconds between checks when live updates are unavailable. Guests check at twice this interval.]]></phrase>
   <phrase title="option_explain.ussAccSpa" version_id="1000070" version_string="1.0.0"><![CDATA[Same-site links load only the page body as JSON (the request URL plus <code>_ussSpa=1</code>) and swap it into the open page, keeping the header, navigation, notices and loaded CSS and JavaScript. Anything the page cannot handle falls back to a normal full page load. <b>Members only</b> is recommended: guest SPA responses are guest-cacheable URLs stored under their own cache key, so <b>Members and guests</b> gives every guest page a second cache entry (and more renders on cache misses); guests then get link prefetch from the browser instead (see below). A link or one of its ancestors with <code>data-uss-spa="false"</code>, and any page whose template sets <code>&lt;xf:page option="ussAccForceFull" value="1" /&gt;</code>, always loads normally.]]></phrase>
   <phrase title="option_explain.ussAccSpaAnalytics" version_id="1000070" version_string="1.0.0"><![CDATA[How analytics learns about pages reached by SPA navigation. <b>History changes</b> sends nothing: Google Analytics 4 enhanced measurement ("page changes based on browser history events", on by default) and Google Tag Manager history triggers already count each SPA navigation, and the page title is already updated when they do; sending a page view as well would count it twice. <b>gtag page_view</b> calls <code>gtag('event', 'page_view')</code> with the page location and title, for setups with history tracking turned off. <b>dataLayer</b> pushes <code>{event: 'virtualPageView', page_location, page_title}</code> for a Tag Manager trigger. Replace-only and same-URL navigations are never counted.]]></phrase>
   <phrase title="option_explain.ussAccSpaExclude" version_id="1000070" version_string="1.0.0"><![CDATA[One entry per line. A plain entry is a route prefix relative to the board root (for example <code>/attachments/</code> or <code>misc/contact</code>); a line written as <code>/regular expression/</code> (flags allowed after the closing slash) that contains at least one regular expression special character, such as <code>/^\/forums\/staff\./</code>, is matched against the URL path and query string. Log in, log out, registration, the admin control panel, style and language choosers, account security, purchases, connected accounts, URLs with a CSRF token and file downloads are always excluded.]]></phrase>
@@ -88,6 +114,16 @@
   <phrase title="option_explain.ussAccViewTransitions" version_id="1000070" version_string="1.0.0"><![CDATA[Off by default. <b>SPA navigation only</b> cross-fades the page body when a link is followed by SPA navigation (never on back/forward). <b>All page loads</b> also enables the browser's cross-document transition for normal page loads. Both are skipped for visitors who prefer reduced motion. They cost no server time but add a frame of delay and some GPU work on low-end phones, and ads that load late can animate badly.]]></phrase>
   <phrase title="option_group.ussAccelerator" version_id="1000070" version_string="1.0.0"><![CDATA[USS Accelerator]]></phrase>
   <phrase title="option_group_description.ussAccelerator" version_id="1000070" version_string="1.0.0"><![CDATA[Speeds up pages that the nginx guest cache does not serve: members, guest cache bypasses and cache misses. Every feature has its own switch and falls back to core behaviour on any error.]]></phrase>
+  <phrase title="permission.ussAccShoutbox_ban" version_id="1020070" version_string="1.2.0"><![CDATA[Ban members from the shoutbox]]></phrase>
+  <phrase title="permission.ussAccShoutbox_deleteAny" version_id="1020070" version_string="1.2.0"><![CDATA[Delete any shout]]></phrase>
+  <phrase title="permission.ussAccShoutbox_deleteOwn" version_id="1020070" version_string="1.2.0"><![CDATA[Delete own shouts]]></phrase>
+  <phrase title="permission.ussAccShoutbox_editAny" version_id="1020070" version_string="1.2.0"><![CDATA[Edit any shout]]></phrase>
+  <phrase title="permission.ussAccShoutbox_editOwn" version_id="1020070" version_string="1.2.0"><![CDATA[Edit own shouts]]></phrase>
+  <phrase title="permission.ussAccShoutbox_post" version_id="1020070" version_string="1.2.0"><![CDATA[Post shouts]]></phrase>
+  <phrase title="permission.ussAccShoutbox_react" version_id="1020070" version_string="1.2.0"><![CDATA[React to shouts]]></phrase>
+  <phrase title="permission.ussAccShoutbox_view" version_id="1020070" version_string="1.2.0"><![CDATA[View the shoutbox]]></phrase>
+  <phrase title="permission_interface.ussAccShoutboxModeratorPermissions" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox moderator permissions]]></phrase>
+  <phrase title="permission_interface.ussAccShoutboxPermissions" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox permissions]]></phrase>
   <phrase title="uss_acc_administrators_only" version_id="1000070" version_string="1.0.0"><![CDATA[Administrators only]]></phrase>
   <phrase title="uss_acc_all_members" version_id="1000070" version_string="1.0.0"><![CDATA[All members]]></phrase>
   <phrase title="uss_acc_analytics_datalayer" version_id="1000070" version_string="1.0.0"><![CDATA[dataLayer virtualPageView event (Tag Manager)]]></phrase>
@@ -106,6 +142,7 @@
   <phrase title="uss_acc_live_x_are_typing" version_id="1010370" version_string="1.1.3"><![CDATA[{names} are typing...]]></phrase>
   <phrase title="uss_acc_live_x_is_typing" version_id="1010370" version_string="1.1.3"><![CDATA[{name} is typing...]]></phrase>
   <phrase title="uss_acc_live_x_more" version_id="1010070" version_string="1.1.0"><![CDATA[+{count}]]></phrase>
+  <phrase title="uss_acc_members_who_reacted_to_shout_by_x" version_id="1020070" version_string="1.2.0"><![CDATA[Members who reacted to the shout by {username}]]></phrase>
   <phrase title="uss_acc_messenger" version_id="1010070" version_string="1.1.0"><![CDATA[Messenger]]></phrase>
   <phrase title="uss_acc_messenger_classic_view" version_id="1010070" version_string="1.1.0"><![CDATA[Open in classic view]]></phrase>
   <phrase title="uss_acc_messenger_enter_to_send" version_id="1010070" version_string="1.1.0"><![CDATA[Enter to send]]></phrase>
@@ -132,8 +169,55 @@
   <phrase title="uss_acc_messenger_yesterday" version_id="1010070" version_string="1.1.0"><![CDATA[Yesterday]]></phrase>
   <phrase title="uss_acc_messenger_you_prefix" version_id="1010070" version_string="1.1.0"><![CDATA[You:]]></phrase>
   <phrase title="uss_acc_offline" version_id="1000070" version_string="1.0.0"><![CDATA[You appear to be offline. The page could not be loaded.]]></phrase>
+  <phrase title="uss_acc_push_x_mentioned_you_in_shout" version_id="1020070" version_string="1.2.0"><![CDATA[{name} mentioned you in the shoutbox.]]></phrase>
+  <phrase title="uss_acc_push_x_reacted_to_your_shout" version_id="1020070" version_string="1.2.0"><![CDATA[{name} reacted to your shout with {reaction}.]]></phrase>
   <phrase title="uss_acc_rt_api_url_not_loopback" version_id="1000070" version_string="1.0.0"><![CDATA[The realtime server API URL must use http:// on 127.0.0.1, ::1 or localhost, or https://. The API key must not cross the network in clear text.]]></phrase>
   <phrase title="uss_acc_rt_secret_too_short" version_id="1010270" version_string="1.1.2"><![CDATA[The realtime token secret must be at least {min} characters long (64 or more random characters are advised), or empty. A shorter secret counts as no secret and leaves realtime off.]]></phrase>
+  <phrase title="uss_acc_shout" version_id="1020070" version_string="1.2.0"><![CDATA[Shout]]></phrase>
+  <phrase title="uss_acc_shout_actions" version_id="1020070" version_string="1.2.0"><![CDATA[Shout actions]]></phrase>
+  <phrase title="uss_acc_shout_ban" version_id="1020070" version_string="1.2.0"><![CDATA[Ban from shoutbox]]></phrase>
+  <phrase title="uss_acc_shout_ban_end_must_be_future" version_id="1020070" version_string="1.2.0"><![CDATA[The ban end must be in the future.]]></phrase>
+  <phrase title="uss_acc_shout_ban_length" version_id="1020070" version_string="1.2.0"><![CDATA[Ban length]]></phrase>
+  <phrase title="uss_acc_shout_ban_lifted" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox ban lifted.]]></phrase>
+  <phrase title="uss_acc_shout_ban_permanent" version_id="1020070" version_string="1.2.0"><![CDATA[Permanently]]></phrase>
+  <phrase title="uss_acc_shout_ban_reason" version_id="1020070" version_string="1.2.0"><![CDATA[Reason]]></phrase>
+  <phrase title="uss_acc_shout_ban_saved" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox ban saved.]]></phrase>
+  <phrase title="uss_acc_shout_ban_until" version_id="1020070" version_string="1.2.0"><![CDATA[Until]]></phrase>
+  <phrase title="uss_acc_shout_ban_x" version_id="1020070" version_string="1.2.0"><![CDATA[Ban {name} from the shoutbox]]></phrase>
+  <phrase title="uss_acc_shout_banned_by" version_id="1020070" version_string="1.2.0"><![CDATA[Banned by]]></phrase>
+  <phrase title="uss_acc_shout_bans" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox bans]]></phrase>
+  <phrase title="uss_acc_shout_by_x" version_id="1020070" version_string="1.2.0"><![CDATA[Shout by {username}]]></phrase>
+  <phrase title="uss_acc_shout_cannot_ban_self" version_id="1020070" version_string="1.2.0"><![CDATA[You cannot ban yourself.]]></phrase>
+  <phrase title="uss_acc_shout_chars_left" version_id="1020070" version_string="1.2.0"><![CDATA[{count} characters left]]></phrase>
+  <phrase title="uss_acc_shout_connecting" version_id="1020070" version_string="1.2.0"><![CDATA[Connecting…]]></phrase>
+  <phrase title="uss_acc_shout_delete" version_id="1020070" version_string="1.2.0"><![CDATA[Delete shout]]></phrase>
+  <phrase title="uss_acc_shout_delete_confirm" version_id="1020070" version_string="1.2.0"><![CDATA[Please confirm that you want to delete this shout:]]></phrase>
+  <phrase title="uss_acc_shout_deleted" version_id="1020070" version_string="1.2.0"><![CDATA[Shout deleted.]]></phrase>
+  <phrase title="uss_acc_shout_edit_gone" version_id="1020070" version_string="1.2.0"><![CDATA[The shout you were editing was deleted.]]></phrase>
+  <phrase title="uss_acc_shout_edited" version_id="1020070" version_string="1.2.0"><![CDATA[edited]]></phrase>
+  <phrase title="uss_acc_shout_editing" version_id="1020070" version_string="1.2.0"><![CDATA[Editing shout]]></phrase>
+  <phrase title="uss_acc_shout_ends" version_id="1020070" version_string="1.2.0"><![CDATA[Ends]]></phrase>
+  <phrase title="uss_acc_shout_gif" version_id="1020070" version_string="1.2.0"><![CDATA[GIF]]></phrase>
+  <phrase title="uss_acc_shout_jump_new" version_id="1020070" version_string="1.2.0"><![CDATA[Jump to new shouts]]></phrase>
+  <phrase title="uss_acc_shout_lift_ban" version_id="1020070" version_string="1.2.0"><![CDATA[Lift ban]]></phrase>
+  <phrase title="uss_acc_shout_log_in_to_shout" version_id="1020070" version_string="1.2.0"><![CDATA[Log in or register to join the conversation.]]></phrase>
+  <phrase title="uss_acc_shout_new_from_x" version_id="1020070" version_string="1.2.0"><![CDATA[{name}: {message}]]></phrase>
+  <phrase title="uss_acc_shout_no_bans" version_id="1020070" version_string="1.2.0"><![CDATA[No members are banned from the shoutbox.]]></phrase>
+  <phrase title="uss_acc_shout_no_shouts" version_id="1020070" version_string="1.2.0"><![CDATA[No shouts yet. Say hello!]]></phrase>
+  <phrase title="uss_acc_shout_not_in_view" version_id="1020070" version_string="1.2.0"><![CDATA[This shout is no longer in the shoutbox.]]></phrase>
+  <phrase title="uss_acc_shout_paused_resume" version_id="1020070" version_string="1.2.0"><![CDATA[Updates paused. Click to resume.]]></phrase>
+  <phrase title="uss_acc_shout_sending" version_id="1020070" version_string="1.2.0"><![CDATA[Sending…]]></phrase>
+  <phrase title="uss_acc_shout_slow_down" version_id="1020070" version_string="1.2.0"><![CDATA[You are doing that too often. Please wait a moment.]]></phrase>
+  <phrase title="uss_acc_shout_today" version_id="1020070" version_string="1.2.0"><![CDATA[Today]]></phrase>
+  <phrase title="uss_acc_shout_unavailable" version_id="1020070" version_string="1.2.0"><![CDATA[The shoutbox is not available right now.]]></phrase>
+  <phrase title="uss_acc_shout_widget_height_explain" version_id="1020070" version_string="1.2.0"><![CDATA[Height of the shoutbox in pixels; 0 uses the default.]]></phrase>
+  <phrase title="uss_acc_shout_write" version_id="1020070" version_string="1.2.0"><![CDATA[Write a shout…]]></phrase>
+  <phrase title="uss_acc_shout_x_new" version_id="1020070" version_string="1.2.0"><![CDATA[{count} new]]></phrase>
+  <phrase title="uss_acc_shout_yesterday" version_id="1020070" version_string="1.2.0"><![CDATA[Yesterday]]></phrase>
+  <phrase title="uss_acc_shout_you_are_banned" version_id="1020070" version_string="1.2.0"><![CDATA[You have been banned from the shoutbox.]]></phrase>
+  <phrase title="uss_acc_shout_you_are_banned_until_x" version_id="1020070" version_string="1.2.0"><![CDATA[You have been banned from the shoutbox until {date}.]]></phrase>
+  <phrase title="uss_acc_shoutbox" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox]]></phrase>
+  <phrase title="uss_acc_shouts" version_id="1020070" version_string="1.2.0"><![CDATA[Shouts]]></phrase>
   <phrase title="uss_acc_spa_mode_all" version_id="1000070" version_string="1.0.0"><![CDATA[Members and guests]]></phrase>
   <phrase title="uss_acc_spa_mode_members" version_id="1000070" version_string="1.0.0"><![CDATA[Members only]]></phrase>
   <phrase title="uss_acc_spa_mode_off" version_id="1000070" version_string="1.0.0"><![CDATA[Off]]></phrase>
@@ -142,4 +226,11 @@
   <phrase title="uss_acc_units_bytes" version_id="1000070" version_string="1.0.0"><![CDATA[Bytes]]></phrase>
   <phrase title="uss_acc_view_transitions_all" version_id="1000070" version_string="1.0.0"><![CDATA[All page loads]]></phrase>
   <phrase title="uss_acc_view_transitions_spa" version_id="1000070" version_string="1.0.0"><![CDATA[SPA navigation only]]></phrase>
+  <phrase title="uss_acc_viewing_shoutbox" version_id="1020070" version_string="1.2.0"><![CDATA[Viewing the shoutbox]]></phrase>
+  <phrase title="uss_acc_x_mentioned_you_in_shout" version_id="1020070" version_string="1.2.0"><![CDATA[{name} mentioned you in a <a {shout_attributes}>shout</a>.]]></phrase>
+  <phrase title="uss_acc_x_reacted_to_your_shout_list" version_id="1020070" version_string="1.2.0"><![CDATA[{name} reacted to your shout.]]></phrase>
+  <phrase title="uss_acc_x_reacted_to_your_shout_with_y" version_id="1020070" version_string="1.2.0"><![CDATA[{name} reacted to your <a {shout_attributes}>shout</a> with {reaction}.]]></phrase>
+  <phrase title="uss_acc_x_reacted_to_ys_shout" version_id="1020070" version_string="1.2.0"><![CDATA[{name} reacted to {other}'s shout.]]></phrase>
+  <phrase title="widget_def.uss_acc_shoutbox" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox (USS Accelerator)]]></phrase>
+  <phrase title="widget_def_desc.uss_acc_shoutbox" version_id="1020070" version_string="1.2.0"><![CDATA[A live, Telegram-style chat room.]]></phrase>
 </phrases>

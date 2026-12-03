@@ -3,8 +3,10 @@
  *
  * Minimal Centrifugo v6 bidirectional JSON-protocol client over WebSocket (no centrifuge-js):
  *   connect with a JWT whose `channels` claim subscribes the member to the personal channel server-side
- *   (the client never subscribes to it itself), subscribe to thread / dm channels with subscription
- *   tokens, refresh/sub_refresh before expiry, reconnect with exponential backoff and full jitter.
+ *   (the client never subscribes to it itself), subscribe to thread / dm / shout channels with
+ *   subscription tokens, refresh/sub_refresh before expiry, reconnect with exponential backoff and
+ *   full jitter.  Channel kinds: '<prefix>:thread_<id>', '<prefix>:dm_<id>', '<prefix>:shout_<id>'
+ *   (the shoutbox room, 1.2.0; only through XF.UssAcc.Realtime.subscribe(), never a page marker).
  *
  * One socket per browser: the tab that holds the navigator.locks lock is the leader.  Other tabs tell
  * it which channels they need (XF.CrossTab) and receive every publication back the same way, so the
@@ -27,16 +29,18 @@
  *   - pages: at most one thread channel and one dm channel per page (markers); `uss-acc:navigated`
  *     (SPA) rescans them, so a channel the next page keeps stays subscribed.  Channels taken through
  *     XF.UssAcc.Realtime.subscribe() (the Messenger) stay until .unsubscribe().
- *   - tokens: a connect renews every stale thread / dm token in the same token request; an expired
- *     subscription (109 / 2501) is renewed once at once, then with the token backoff.  A channel the
- *     token endpoint no longer returns is revoked in every tab: older page tokens for it are ignored.
+ *   - tokens: a connect renews every stale thread / dm / shout token in the same token request; an
+ *     expired subscription (109 / 2501) is renewed once at once, then with the token backoff.  A
+ *     channel the token endpoint no longer returns is revoked in every tab: older page tokens for it
+ *     are ignored, and API listeners get a 'revoked' event ({t:'revoked'}, meta.channel = that channel).
  *
  * Trust: browsers publish only to the typing namespace '<prefix>_typing' (allow_publish_for_subscriber
- * there and nowhere else; each thread / dm channel has a typing twin with its own subscription token).
+ * there and nowhere else; each thread / dm / shout channel has a typing twin with its own subscription
+ * token).
  * Publications WITH Centrifugo client info are honoured only on those typing channels and only as
  * {t:'typing'}; the sender identity is taken from that signed info (connection token claim `info` =
  * {u, n, a}), never from the data.  Every other event type is honoured only from publications WITHOUT
- * client info (the server API) on the thread / dm / personal channels.  No typing namespace in the
+ * client info (the server API) on the thread / dm / shout / personal channels.  No typing namespace in the
  * config (cfg.live.tns) = typing is off.
  *
  * Live UI (C2): events are signals; HTML is always fetched from XenForo with the viewer's own session,
@@ -72,6 +76,7 @@
 	const EV_STOP = 'ussAccRtStop'
 	const MAX_TOKEN_CHANNELS = 20 // RealtimeController::MAX_THREADS: thread ids per token request
 	const MAX_TOKEN_DMS = 50 // RealtimeController::MAX_DMS: dm ids per token request
+	const MAX_TOKEN_SHOUTS = 1 // RealtimeController: only ShoutRepository::ROOM_ID is honoured in shout_ids
 	const SUB_TOKEN_TTL_S = 900 // Config::SUB_TOKEN_TTL_MAX: no subscription token lives longer
 	const MAX_FRAME_CHARS = 8000 // one outgoing frame; Centrifugo websocket.message_size_limit is 16384
 	const DISCONNECT_RECHECK = 4000 // Publisher::DISCONNECT_RECHECK: permissions changed, new tokens first
@@ -246,8 +251,9 @@
 	// '<prefix>_typing:thread_5' -> '<prefix>:thread_5'
 	const mainOf = ch => isTypingChannel(ch) ? chanPrefix + ch.slice(typingPrefix.length) : ch
 
-	// { kind: 'thread' | 'dm', id, typing } of '<prefix>:thread_<id>' / '<prefix>:dm_<id>' (or their
-	// typing twins) on this board, or null
+	// { kind: 'thread' | 'dm' | 'shout', id, typing } of '<prefix>:thread_<id>' / '<prefix>:dm_<id>' /
+	// '<prefix>:shout_<id>' (or their typing twins) on this board, or null.  scanMarkers only accepts
+	// thread and dm markers, so a shout channel comes from the subscribe() API alone.
 	const parseChannel = ch =>
 	{
 		const typing = isTypingChannel(ch)
@@ -255,7 +261,7 @@
 		{
 			return null
 		}
-		const m = /:(thread|dm)_(\d+)$/.exec(ch)
+		const m = /:(thread|dm|shout)_(\d+)$/.exec(ch)
 		if (!m)
 		{
 			return null
@@ -657,20 +663,21 @@
 	// ------------------------------------------------------------------ token endpoint
 
 	// the entries of [[channel, info], ...] (in order) that one token request renews: MAX_TOKEN_CHANNELS
-	// thread ids and MAX_TOKEN_DMS dm ids; a typing channel shares its main channel's id
+	// thread ids, MAX_TOKEN_DMS dm ids and MAX_TOKEN_SHOUTS shout ids; a typing channel shares its main
+	// channel's id
 	const tokenBatch = list =>
 	{
-		const threads = new Set()
-		const dms = new Set()
+		const sets = { thread: new Set(), dm: new Set(), shout: new Set() }
+		const caps = { thread: MAX_TOKEN_CHANNELS, dm: MAX_TOKEN_DMS, shout: MAX_TOKEN_SHOUTS }
 		const out = []
 		for (const entry of list)
 		{
 			const info = entry[1]
-			const isDm = info.kind === 'dm'
-			const ids = isDm ? dms : threads
+			const kind = (info.kind === 'dm' || info.kind === 'shout') ? info.kind : 'thread'
+			const ids = sets[kind]
 			if (!ids.has(info.id))
 			{
-				if (ids.size >= (isDm ? MAX_TOKEN_DMS : MAX_TOKEN_CHANNELS))
+				if (ids.size >= caps[kind])
 				{
 					continue
 				}
@@ -681,16 +688,22 @@
 		return out
 	}
 
-	// infos: [{ kind, id }]; thread ids and dm ids go in one request
+	// infos: [{ kind, id }]; thread ids, dm ids and shout ids go in one request (a shout id is never
+	// sent as a thread id: the reply's `shouts` map answers it)
 	const fetchTokens = async infos =>
 	{
 		const threadIds = []
 		const dmIds = []
+		const shoutIds = []
 		for (const info of infos || [])
 		{
 			if (info && info.kind === 'dm')
 			{
 				dmIds.push(info.id)
+			}
+			else if (info && info.kind === 'shout')
+			{
+				shoutIds.push(info.id)
 			}
 			else if (info && info.id)
 			{
@@ -703,6 +716,10 @@
 		if (dmIds.length)
 		{
 			params.dm_ids = Array.from(new Set(dmIds))
+		}
+		if (shoutIds.length)
+		{
+			params.shout_ids = Array.from(new Set(shoutIds))
 		}
 
 		const res = await XF.ajax('POST', cfg.tokenUrl, params, null, {
@@ -1235,10 +1252,10 @@
 	}
 
 	// the renewed subscription token for this channel from a token reply, or null when the thread /
-	// conversation is no longer viewable; { token, exp }
+	// conversation / shoutbox is no longer viewable; { token, exp }
 	const channelToken = (fresh, ch, info) =>
 	{
-		const map = fresh ? (info.kind === 'dm' ? fresh.dms : fresh.threads) : null
+		const map = fresh ? (info.kind === 'dm' ? fresh.dms : info.kind === 'shout' ? fresh.shouts : fresh.threads) : null
 		const main = map ? map[String(info.id)] : null
 		// a typing channel's token comes with its main channel's (same lifetime)
 		const t = main && info.typing ? main.typing : main
@@ -1262,6 +1279,9 @@
 		{
 			XF.CrossTab.trigger(EV_REVOKE, { uid: cfg.uid, ch, exp })
 		}
+		// API consumers (the shoutbox) learn that this channel cannot be live any more on their token;
+		// emit, not deliver: the page's own live UI has no use for it
+		emit('revoked', { t: 'revoked' }, { channel: ch })
 		// no typing without the channel itself (a recipient removed, a thread no longer viewable)
 		const tch = typingOf(ch)
 		if (tch && (desired.has(tch) || markerWants.has(tch) || apiWants.has(tch)))
@@ -6267,6 +6287,7 @@
 					const exp = parseInt(msg.exp, 10) || 0
 					revoked.set(msg.ch, Math.max(exp, revoked.get(msg.ch) || 0))
 					forgetRevoked(msg.ch)
+					emit('revoked', { t: 'revoked' }, { channel: msg.ch })
 				}
 			})
 			XF.CrossTab.on(EV_STOP, msg =>

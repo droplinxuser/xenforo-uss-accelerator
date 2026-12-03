@@ -1,6 +1,6 @@
-# USS Accelerator — XenForo 2.3 add-on design (v1.1.2)
+# USS Accelerator — XenForo 2.3 add-on design (v1.2.0)
 
-Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.1.2` (`version_id` 1010270),
+Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.0` (`version_id` 1020070),
 requires XenForo 2.3.0 (`2030070`) and PHP 8.5+.  Built for the `setup.sh` stack: compiled nginx with
 the guest `fastcgi_cache` (server-configs-nginx `h5bp/php_xf.conf`), source PHP-FPM 8.5 (static pool,
 OPcache JIT, `validate_timestamps=1`), MariaDB, Valkey on `/run/valkey/valkey.sock` used by
@@ -9,8 +9,9 @@ SV RedisCache for the XF cache **and sessions** (maxmemory-policy `allkeys-lru`)
 Guests on cacheable URLs never reach PHP.  This add-on targets everything else: logged-in members,
 guest cache bypasses, cache misses, and the page container work behind them.
 
-This document describes what **is implemented** in 1.1.2 (sections A, B, C, C2, request lifecycle)
-and keeps the design history (B2, B3) with a status on every item.  1.0.x and 1.1.0 were installed,
+This document describes what **is implemented** in 1.2.0 (sections A, B, C, C2, C3 native shoutbox,
+C4 shared chat style, request lifecycle) and keeps the design history (B2, B3) with a status on every
+item.  1.0.x and 1.1.0 were installed,
 linted with `php -l` and tested end to end on a XenForo 2.3.14 test forum; see "Verification" at
 the end.
 
@@ -22,7 +23,9 @@ xenforo-uss-accelerator/   (repository root)
   upload/src/addons/USS/Accelerator/
     addon.json  build.json  Setup.php
     _data/  (options, option_groups, phrases, code_event_listeners, class_extensions,
-             template_modifications, templates, routes .xml)
+             template_modifications, templates, routes .xml; 1.2.0 adds permissions,
+             permission_interface_groups, navigation, content_type_fields, cron,
+             widget_definitions .xml for C3)
     Defer.php                  post-response work queue (A1)
     Timing.php                 Server-Timing collector (A7)
     RenderCache.php            post BB code HTML cache (A6)
@@ -34,8 +37,28 @@ xenforo-uss-accelerator/   (repository root)
     Spa/Renderer.php           B: the 'ussspa' renderer (extends XF\Mvc\Renderer\Json)
     Spa/Frame.php              B: builds the frame + `uss` block from the page params
     Realtime/Config.php  Jwt.php  Tokens.php  Publisher.php              (C)
+    Realtime/RateLimit.php     per-minute request cap shared by live and shoutbox routes (C2, C3)
     Pub/Controller/RealtimeController.php                                (C)
-  upload/js/uss/accelerator/spa.js  realtime.js
+    Pub/Controller/LiveController.php  MessengerController.php           (C2)
+    Pub/Controller/ShoutController.php       shouts/ routes: page, sync, post, edit, delete,
+                                             react, reactions, report, ban, bans, lift-ban (C3)
+    Entity/Shout.php  Entity/ShoutBan.php    xf_uss_acc_shout, xf_uss_acc_shout_ban (C3)
+    Finder/ShoutFinder.php                   window query helpers (C3)
+    Repository/ShoutRepository.php          gates, window, rows, rev, purge (C3)
+    Repository/ShoutBanRepository.php       ban registry ussAccShoutBans (C3)
+    Service/Shout/PreparerService.php        BB code subset at save (C3)
+    Service/Shout/CreatorService.php  EditorService.php  DeleterService.php
+    Service/Shout/NotifierService.php        mention alerts (C3)
+    Service/Shout/BanService.php             ban / lift + moderator log (C3)
+    Service/Shout/SiropuImportService.php    one-time Siropu Shoutbox import (C3)
+    Cli/Command/ShoutboxImport.php           `uss-acc:shoutbox-import` (C3)
+    Widget/Shoutbox.php                      widget definition uss_acc_shoutbox (C3)
+    Alert/ShoutHandler.php  Reaction/ShoutHandler.php  Report/ShoutHandler.php
+    ModeratorLog/ShoutHandler.php  Spam/Cleaner/Shout.php   content type uss_acc_shout (C3)
+    Cron/Shoutbox.php                        purge + expired bans (C3)
+    Listener/Shoutbox.php                    bb_code_rules (hint uss_acc_shout), user rename /
+                                             merge / delete clean-up (C3)
+  upload/js/uss/accelerator/spa.js  realtime.js  messenger.js  shoutbox.js   (+ .min.js each)
 tools/build-xf-addon.sh        -> dist/USS-Accelerator-<ver>.zip (XenForo xf-addon:build-release)
                                   (with the PAGE_CONTAINER drift check, B3.13)
 ```
@@ -43,10 +66,11 @@ tools/build-xf-addon.sh        -> dist/USS-Accelerator-<ver>.zip (XenForo xf-add
 Every option, phrase, template and listener uses these prefixes:
 options `ussAcc*`, option group `ussAccelerator`, phrases `uss_acc_*` (and XF's `option.ussAcc*`,
 `option_explain.ussAcc*`, `option_group.ussAccelerator`, `option_group_description.ussAccelerator`),
-templates and template modifications `uss_acc_*`, route prefix `uss-acc`, JS namespace `XF.UssAcc`,
+templates and template modifications `uss_acc_*`, route prefixes `uss-acc`, `messenger` and `shouts`
+(C3), JS namespace `XF.UssAcc`,
 CSS class prefix `ussAcc-`, data attributes `data-uss-*`, DOM events `uss-acc:*`.  Option display
-order bands: performance 100–199, SPA 200–299, realtime 300–399.  Every phrase is `version_id`
-1000070.
+order bands: performance 100–199, SPA 200–299, realtime 300–399, Messenger 400–419, shoutbox
+420–499.  Phrases carry the `version_id` of the release that added or changed them (1.2.0: 1020070).
 
 ## Hard rules for all code
 
@@ -448,6 +472,18 @@ characters on save (`verifySecretOption`, phrase `uss_acc_rt_secret_too_short`).
   badge counts with one token request 1-21 s later (skipped when the connect already fetched one).  A
   `sub_refresh` refused with a non-temporary error stops driving the refresh timer for that channel;
   Centrifugo unsubscribes it at expiry and the per-channel backoff resubscribes it.
+* **Shoutbox channel kind (1.2.0, C3).**  realtime.js knows three subscription kinds, parsed from the
+  channel name by `parseChannel` (`/:(thread|dm|shout)_(\d+)$/`): `thread_<id>`, `dm_<id>` and
+  `shout_<id>` (only `shout_1` exists).  The token refresh batch carries a third set: the client sends
+  `shout_ids[]` (at most `MAX_TOKEN_SHOUTS` = 1, never mixed into `thread_ids`), and
+  `POST uss-acc/realtime-token/` always answers `shouts: {}` or `shouts: {'1': {channel, token, exp,
+  typing: {channel, token} | null}}` (`Tokens::shout()`, C3), next to `threads` and `dms`.
+* **`revoked` API event (1.2.0).**  When the client drops a channel because its token was refused or
+  revoked (`revokeChannel()`, or a follower tab told so over `XF.CrossTab`), it emits
+  `{t:'revoked'}` to API listeners with `meta.channel` = the revoked main or typing channel.  It goes
+  through `emit`, not `deliver`, so `Live.onEvent` never sees it.  The shoutbox uses it to sync once
+  and fall back to polling.  `state` events are emitted with `meta.channel === null`: API consumers
+  must not filter them on their channel.
 
 ## C2. Live threads, live direct messages, live notifications (1.1.0)
 
@@ -795,6 +831,304 @@ Options:
 
 Everything is under `ussAccRealtime`.
 
+## C3. Native shoutbox (1.2.0)
+
+One public chat room (widget + `shouts/` page) that replaces Siropu Shoutbox for the features the
+board uses: posting with a small BB code subset, mentions, likes, edit/delete, report, ban, typing,
+retention and a one-time import.  It reuses the add-on's realtime transport (C) and follows the same
+rules: signals only, HTML per viewer, members-only tokens, zero cost on pages without it.
+
+| Option | Type / default (order) | What |
+|---|---|---|
+| `ussAccShoutbox` | onoff / 1 (420) | feature switch (with `ussAccEnabled`) |
+| `ussAccShoutboxLive` | onoff / 1 (425) | live delivery over Centrifugo; off = polling.  A missing row reads as on (upgrade in progress) |
+| `ussAccShoutboxMaxLength` | spinbox 20–2000 / 280 (430) | stored message length (mentions, links at BB code length) |
+| `ussAccShoutboxFlood` | spinbox 0–600 s / 5 (435) | core `assertNotFlooding('uss_acc_shout', …)`; `general.bypassFloodCheck` skips it |
+| `ussAccShoutboxEditWindow` | spinbox ≥ 0 min / 0 (440) | own edit / delete window; 0 = none |
+| `ussAccShoutboxDisplay` | spinbox 10–100 / 50 (445) | window size (clamped to 10..`MAX_WINDOW`) |
+| `ussAccShoutboxPoll` | spinbox 3–300 s / 10 (450) | poll interval (guests ×2) |
+| `ussAccShoutboxMaxAge` | spinbox ≥ 0 h / 48 (460) | purge by age; 0 = off |
+| `ussAccShoutboxKeep` | spinbox ≥ 0 / 500 (465) | purge beyond the newest N; 0 = off |
+
+### Decisions
+
+| # | Decision | Reason |
+|---|----------|--------|
+| D1 | One room, no room column.  `ShoutRepository::ROOM_ID = 1` only names the channel `<p>:shout_1`. | The board uses one public room; `parseChannel` requires an id > 0. |
+| D2 | Content type `uss_acc_shout`; public route prefix `shouts`, not `shoutbox`. | `shoutbox` is Siropu's prefix: a duplicate prefix fails to import while Siropu is installed.  A route filter `shoutbox/` → `shouts/` can keep old links. |
+| D3 | Likes are XF reactions (`ReactionTrait`, reaction handler, core `ReactionPlugin`, `xf:react` / `xf:reactions`); `reactionsCounted()` = false. | Core gives toggle, list overlay, alert and opt-out for free; `updateContentReactions()` saves the entity, so `_postSave` publishes.  Shouts never change reaction score. |
+| D4 | Hard delete.  Moderator actions on others' shouts go to the XF moderator log (entity option `log_moderator`). | Simple; matches what the board needs. |
+| D5 | Bans in `xf_uss_acc_shout_ban`, mirrored into data-registry key `ussAccShoutBans` (`[user_id => end_date]`); no `xf_user` column. | No ALTER on a large `xf_user`; read lazily on shoutbox paths only. |
+| D6 | Realtime = signals only (ids).  Each viewer fetches HTML with its own session through ONE idempotent endpoint `POST shouts/sync`, which also serves polling and guests. | One code path for live, fallback and catch-up. |
+| D7 | The client mirrors the server window (newest N visible shouts) as `{id → ver}`; every non-short-circuited sync reply carries the full window index.  `ver` is a content hash (crc32 of the visible state), not a counter. | Any sync heals deletes, edits, reactions, purges and lost signals; a hash cannot lose concurrent updates. |
+| D8 | Typing uses the existing typing namespace and twin token, issued only to members who may post.  Presence is always off on the shout channel (`override.presence.value = false`). | No presence leak, no typing without post permission. |
+| D9 | Composer = plain `<textarea>` with core `textarea-handler user-mentioner emoji-completer`, plus smilie and GIF menus fed by core `editor/smilies-emoji`, `editor/insert-gif`, `editor/insert-gif-search`.  No Froala. | Telegram pill composer, lean. |
+| D10 | BB code subset `b i u s url img user` (+ smilies / emoji) enforced twice: at save (preparer: limit action strips other tags; autolink with unfurl, embed and title fetch off) and at render (`bb_code_rules` listener, hint `uss_acc_shout`, removes every other tag from the rule set). | Imported or foreign rows render disallowed tags as text. |
+| D11 | JS phrases travel in the root's `data-uss-shout` JSON and are merged into `XF.phrases` by shoutbox.js; nothing is added to `helper_js_global`. | Pages without a shoutbox stay byte-identical. |
+| D12 | Banned members see a ban notice instead of the shoutbox, get no tokens, and every action replies 403 `{banned: true}`. | Siropu parity. |
+| D13 | Guests: no access by default.  If granted `view`, guests read by polling only (2× interval), no tokens, no composer, PHP rate-limited per IP hash; their HTML is identical for every guest. | Guest pages stay cacheable and cheap. |
+| D14 | Feature gate `ussAccEnabled AND ussAccShoutbox`; live delivery also needs `Config::$shoutbox` (realtime enabled AND `ussAccShoutboxLive`). | Each feature has its own switch. |
+| D15 | Siropu import is CLI only (`php cmd.php uss-acc:shoutbox-import`); each part runs once (registry marker); no-op without Siropu's table. | Shell access; lean; no web-triggered bulk writes. |
+| D16 | Room revision `rev` (XF cache key `uss_acc_shout_rev`, bumped after commit) lets an unchanged sync reply `{same: true}` with zero queries and no render. | Boot syncs and polls become one cache read. |
+| D17 | Requests that return a window carry a client sequence number; an older reply is discarded entirely. | A slow sync can never undo a newer post or edit (no vanishing own shout). |
+| D18 | Built as four work packages with zero file overlap: server PHP + `_data` (except templates), client JS, templates + LESS, Messenger restyle + docs. | Parallel build; the template and phrase files each have one owner. |
+
+Out of scope (v1): rooms, archive / search, top or active users, `/commands`, AI, rules, popup, sound,
+"load older", attachments, news feed, search index, reverse order, cross-tab reply sharing.
+
+### Schema
+
+```
+xf_uss_acc_shout
+  shout_id        INT UNSIGNED NOT NULL AUTO_INCREMENT  PRIMARY KEY
+  user_id         INT UNSIGNED NOT NULL
+  username        VARCHAR(50)  NOT NULL
+  shout_date      INT UNSIGNED NOT NULL
+  message         TEXT         NOT NULL              -- prepared BB code
+  edit_date       INT UNSIGNED NOT NULL DEFAULT 0    -- last message edit ("edited")
+  ver             INT UNSIGNED NOT NULL DEFAULT 0    -- crc32 of the visible state (D7)
+  reaction_score  INT          NOT NULL DEFAULT 0    -- core reaction trio
+  reactions       BLOB NULL
+  reaction_users  BLOB NOT NULL
+  KEY shout_date (shout_date)
+  KEY user_id (user_id)
+
+xf_uss_acc_shout_ban
+  user_id      INT UNSIGNED NOT NULL PRIMARY KEY
+  ban_user_id  INT UNSIGNED NOT NULL DEFAULT 0
+  ban_date     INT UNSIGNED NOT NULL
+  end_date     INT UNSIGNED NOT NULL DEFAULT 0     -- 0 = permanent
+  reason       VARCHAR(255) NOT NULL DEFAULT ''
+  KEY end_date (end_date)
+```
+
+- Ids rise with time (inserts use `\XF::$time`; the importer only fills an empty table, ascending by
+  date), so "older than" = "id at or below", which the purge and `shout_trim` rely on.
+- `ver` = `crc32(json_encode([message, edit_date, reaction_score, reactions, reaction_users]))`, set in
+  `_preSave` on insert and every update; `edit_date` changes only when `message` does.
+- Registry `ussAccShoutBans`: `array<int user_id, int end_date>`, always stored.  Registry
+  `ussAccShoutImport`: `{shouts?, bans?, permissions?, widgets?}` (unix time each import part ran).
+- Cache key `uss_acc_shout_rev` (default cache context, TTL 86400): the room revision string.
+- Setup: install steps 2–3 and upgrade `1020070` steps 1–2 create both tables (guarded by
+  `tableExists`, not wrapped in try/catch: a schema failure must fail visibly), copy the default
+  permissions once and seed the ban registry.  Uninstall drops both tables, deletes both registry keys,
+  runs `uninstallContentTypeData(['uss_acc_shout'])` and removes the `uss_acc_shout_ban` /
+  `uss_acc_shout_unban` moderator log rows.
+- Permissions (`ussAccShoutbox`, flags): `view`, `post`, `editOwn`, `deleteOwn`, `react` (interface group
+  `ussAccShoutboxPermissions`), `editAny`, `deleteAny`, `ban` (moderator group
+  `ussAccShoutboxModeratorPermissions`).  Defaults are copied with `applyGlobalPermission()` from
+  `general.viewNode`, `forum.postReply`, `forum.editOwnPost`, `forum.deleteOwnPost`, `forum.react`,
+  `forum.editAnyPost`, `forum.deleteAnyPost`, `general.banUser`, only when no `ussAccShoutbox` entry
+  exists yet; then the guest group's entries are deleted (D13) and a permission rebuild is queued.
+- Content type `uss_acc_shout`: entity, alert (`mention`, `reaction`, opt-out), reaction (not counted,
+  no news feed), report (snapshot `{message, shout_id, shout_date, user}`; moderators act with
+  `editAny`, `deleteAny` or `ban`, read directly so it works while the feature is off), moderator log
+  (skips own content), spam cleaner (`deleteByUser`).  `bb_code_rules` (hint `uss_acc_shout`) enforces
+  D10 at render; `user_content_change_init` / `user_delete_clean_init` keep `user_id`, `username` and
+  `ban_user_id` current and drop a deleted member's ban row (the registry heals at the next cron).
+
+### Sync protocol
+
+All shoutbox data reaches the browser through `POST shouts/sync`, `shouts/post` and
+`shouts/<id>/edit` (POST), which return the same **WindowReply**:
+
+```
+{ status: 'ok',
+  html: { content: '<li class="js-ussShout" …>…</li>…', css, js },   // uss_acc_shoutbox_items
+  ussShout: { same, rev, now, today, yday, win: [[id, ver], …], canPost },
+  posted?: id, edited?: id }
+```
+
+- **Window.**  The server's window is the newest `ussAccShoutboxDisplay` shouts the viewer may see
+  (ignored members excluded), one query with `User` and the visitor's `Reactions` joined.  `win` lists
+  it ascending as `[id, ver]`.  The client sends what it holds as parallel `ids[]` / `vers[]` (≤ 100),
+  plus `need[]` (≤ 20, ids it must re-render).  The server renders only shouts that are new to the
+  client, whose `ver` differs, or that are in `need`; `html.content` holds only `li.js-ussShout` items
+  rendered as single-item groups without anchors: the client regroups and adds day pills and anchors.
+- **Content-hash `ver`** (D7).  Edits, reactions and unreactions change the hash; equal hashes mean
+  equal visible state, so concurrent updates are never lost the way a counter could lose them.
+- **Rev short-circuit** (D16).  `getRev()` is read before the window query.  A sync whose `rev` equals
+  the current one gets `{same: true}` with `html.content` empty and no `win` / `canPost`: zero queries,
+  no render.  `bumpRev()` runs after commit through `Defer::push` (CLI and cron through
+  `\XF::runOnce`), because a pre-commit bump would let a concurrent reader pair the new rev with the old
+  window.  Only boot, attach, visibility, poll and safety syncs send `rev`; signal-triggered syncs never
+  do, so a sync racing a bump cannot short-circuit past a shout the client already knows about.
+  Without a configured XF cache `rev` is `''` and the short-circuit is off.
+- **Sequencing** (D17).  Each window request gets `seq = ++Room.seq`; a reply with `seq <= appliedSeq`
+  is discarded entirely (a discarded sync sets `pending.sync`).  Post and edit are single-flight and
+  abort an in-flight sync (which is then re-requested).
+- **Tombstones.**  Ids removed by a `shout_del` signal or an overlay delete go into a FIFO set
+  (`TOMB_MAX` = 500) and never come back, even from a reply that was built before the delete.
+- **Floor.**  `shout_trim {upTo}` raises `floor`; ids at or below it are removed and never re-inserted.
+- **Stale items.**  A shout that left the window by ageing out below it (not deleted, not trimmed) is
+  removed at once when the view is pinned to the bottom; otherwise it is dimmed (`is-stale`) and removed
+  the next time the view is pinned, so a reader scrolled up does not lose the line being read.
+- **Apply.**  Existing items whose `data-e` (edit date) is unchanged are patched in place (reactions
+  bar and react control only, keeping open menus); others are replaced, keeping focus on the
+  equivalent control; new items are inserted in id order and animate only when `id > lastId` (older
+  backfills are silent).  Afterwards `vers` holds the ids present in every attached view; window ids
+  missing from all views go to `need`.
+- **Errors.**  429 → wait `retry_after`; 403 `{banned}` → ban notice, timers stopped, unsubscribed;
+  other 403 / 404 → "unavailable", no further requests; `status: 'error'` (validation) → inline notice,
+  text kept; network / 5xx → backoff 5 s doubling to 5 min (±20 %), "Connecting…" after 2 failures.
+  Core's error overlay is never used.
+
+Every reply of `ShoutController` sends `Cache-control: private, no-store, max-age=0`.  Rate limits
+(`Realtime\RateLimit::retryAfter`, the body of the old `LiveController::ussAccRateLimited`, same keys):
+sync per member `max(120, 2 × ussAccLiveFetchPerMinute)` per minute (0 = no cap when that option is 0),
+per guest IP hash 30; react / edit / delete POSTs 20 per minute unless the visitor has `editAny` or
+`deleteAny`; posting uses the flood check.
+
+### Events
+
+Main channel `<p>:shout_1`; typing twin `<p>_typing:shout_1` (`Config::typingChannel()`).  Ids only.
+Publishing happens only when `Config::get()->shoutbox && canPublish()`.
+
+| Event | Payload | Published from |
+|---|---|---|
+| `shout` | `{t, id, u}` (u = author, to skip own) | `Shout::_postSave` on insert |
+| `shout_up` | `{t, id, v}` (new `ver`) | `Shout::_postSave` on update when `ver` changed (edit, reaction) |
+| `shout_del` | `{t, id}` | `Shout::_postDelete` |
+| `shout_trim` | `{t, upTo}` | `ShoutRepository::purge()` (cron) |
+| `shout_resync` | `{t}` | `ShoutRepository::deleteByUser()` (spam clean-up), the Siropu import |
+| (server unsubscribe of main + twin) | — | `ShoutBan` save while active (`Publisher::queueUnsubscribe`) |
+| `typing` (twin) | `{t:'typing'}` from the browser; `meta.info = {u, n, …}` from the token | members who may post (rt throttles to 4 s) |
+
+Coalesce keys `shout:<id>`, `shout_up:<id>`, `shout_del:<id>`, `shout_trim`, `shout_resync`.  Client
+reactions: `shout` → sync after 0–1.2 s unless the id is held, tombstoned or below the floor (never
+ignored because `id <= lastId`: commits can arrive out of order); `shout_up` → sync after 0–3 s when
+the held `ver` differs; `shout_del` / `shout_trim` → removal without a fetch; `shout_resync`, `resync`
+→ sync after 0–min(10 s, 2 × poll); `revoked` → one sync, then poll mode.
+
+### Tokens
+
+`Tokens::shout(?Config $config = null): ?array` (members only):
+
+```
+null unless $config->shoutbox && visitor is a member && ShoutRepository::canView(visitor)  // includes the ban
+claims = {sub: "<user_id>", channel: <p>:shout_1, iat, exp: now + subTokenTtl,
+          override: {presence: {value: false}}}  (+ aud when configured)
+return {channel, token: Jwt::hs256(claims), exp,
+        typing: (typing on && ShoutRepository::canPost(visitor)) ? typingToken(channel) : null}
+```
+
+The page and widget get it in `cfg.rt = {channel, token, typing: <typing token string> | null}`;
+`POST uss-acc/realtime-token/` renews it through `shout_ids[]` (only `1` honoured) and always answers
+`shouts: {}` or `shouts: {'1': {…}}`.  A ban stops delivery at once (server unsubscribe of the main
+channel and the twin); a client that keeps the old token can resubscribe, and publish typing, until its
+`exp` (≤ 900 s).  Payloads are ids only and every sync re-checks the ban.
+
+### Client (`shoutbox.js`)
+
+A module singleton `XF.UssAcc.ShoutRoom` owns network, realtime, timers and state; each mounted root
+(`data-xf-init="uss-acc-shoutbox"`, widget or page) is a view that owns only its DOM.  Several widgets on
+one page share the Room; widgets hide themselves on the full page, so page anchors (`id="shout-<id>"`,
+page views only) are never duplicated.  Constants:
+
+| Constant | Value | Use |
+|---|---|---|
+| `JITTER_NEW_MS` | 1200 | `shout` → sync after random 0..1200 ms |
+| `JITTER_UP_MS` | 3000 | `shout_up` → sync after random 0..3000 ms |
+| `MIN_GAP_MS` | `min(2500, max(1500, poll × 250))` | minimum time between syncs (a shout right after a sync waits at most 2.5 s) |
+| `RECONNECT_MAX_MS` | 10000 | after reconnect / resync: random 0..min(10000, 2 × poll × 1000) |
+| `DOWN_TO_POLL_MS` | 20000 | socket down this long → poll mode |
+| `SAFETY_MS` | 120000 | live, visible, no sync for 2 min → one sync (±20 %) |
+| `IDLE_MS` | 600000 | poll mode without keydown / pointerdown / scroll for 10 min → paused |
+| `TOMB_MAX` | 500 | tombstone FIFO size |
+| `TYPING_SHOW_MS` | 6000 | typing name lifetime |
+| `BOTTOM_SLACK` | 48 px | "pinned to the bottom" tolerance |
+| `BACKOFF_MIN_MS` / `BACKOFF_MAX_MS` | 5000 / 300000 | error backoff, doubling, ±20 % |
+| `UNSUB_GRACE_MS` | 3000 | keep the subscription across an SPA hop |
+| `NOTICE_MS` | 6000 | inline notice lifetime |
+| `ANNOUNCE_MAX` | 3 | screen-reader announcements per apply, then "N new" |
+| `OFFLINE_AFTER` | 2 | failures before "Connecting…" |
+| `NARROW_PX` | 320 | root width below which `is-narrow` applies |
+| `ACTION_TTL_MS` | 60000 | overlay action record lifetime |
+
+Modes: `init` → `live` (subscribed) or `poll` (guest, realtime off, subscribe failed, socket down 20 s,
+`revoked`); `poll` → `paused` (idle) → `poll` (click); `banned` and `off` stop everything.  Mode is never
+decided from `isConnected()` before `subscribe()` resolves; the first live sync (random 0–500 ms, with
+`rev`) closes the gap between render and subscribe.  `state` events are handled unfiltered.  Requests
+use `XF.ajax(…, {skipDefault, skipError, global: false, signal})`.  Hidden tabs never sync (a pending
+sync runs when the tab becomes visible).  All JS-written text uses `textContent`; only server HTML goes
+through `XF.setupHtmlInsert`.  Scrolling keeps the bottom pinned or the first visible item anchored
+around every DOM change and in ResizeObserver callbacks (lazy images, textarea growth, keyboard).
+
+### SPA lifecycle
+
+- View listeners go through one recorded `listen()` helper.  `uss-acc:cleanup` whose `detail.nodes`
+  contains the root destroys the view: listeners and ResizeObservers removed, the view's edit / menu
+  requests aborted, `Room.release(view)`.
+- `Room.release()` with no views left starts `UNSUB_GRACE_MS`; if no view attaches in time it
+  unsubscribes the channel, calls every `off()`, clears all timers, aborts the in-flight request and
+  resets the state to `init`.  An SPA hop to another page with a shoutbox re-attaches within the grace
+  period and only runs one `rev` sync.
+- `Room.attach(view)` rebuilds `vers` as the intersection of what every attached view holds, so a view
+  that lacks an item makes the server re-render it.
+- `uss-acc:navigated` with `fromCache` and `pageshow` with `persisted` sync at once (with `rev`).
+- Every Room timer first drops views whose root is no longer connected (removed without
+  `uss-acc:cleanup`).  Only `setTimeout` chains are used, never `setInterval`.
+
+## C4. Shared chat style (1.2.0)
+
+The shoutbox and the Messenger share one stylesheet, `uss_acc_chat.less`: bubbles with tails, own
+messages at the inline end in the style's accent colours (`contentAccentBase`), others in the alternate
+content colours (`contentAltBase`), grouping by sender (name at the group's top, avatar at its bottom,
+tight inner corners, 2 px within and 10 px between groups), meta row with time / "edited" / ticks,
+sticky date pills, round jump button with count, pill composer with round send button, and the
+`ussAccChat-in` arrival animation on `is-new`.  `uss_acc_shoutbox.less` and `uss_acc_messenger.less`
+keep only what is specific to each.
+
+Rules:
+- Every colour, font and size comes from style properties, property accessors or mixins, so any style
+  and its XF 2.3 dark variation restyle it.  Colour maths (`fade()`, `mix()`) only on `@xf-*` values.
+  The bubble radius (14 px) is a deliberate fixed value.
+- Logical properties only (`margin-inline-*`, `inset-inline-*`, `border-start-start-radius`, …); the
+  tail and the send icon mirror with `& when (@rtl)`.
+- Motion: opacity / transform, 160–200 ms; `prefers-reduced-motion: reduce` disables all animation and
+  transition inside `.ussAccChat`.
+- Selectors are class-based (they work on `li`, `div` and `article`).  Consumer overrides use two
+  classes (`.ussAccShout .ussAccChat-…`, `.ussAccMsgr .ussAccChat-…`), so stylesheet load order never
+  matters.
+- Actions: visible on hover / focus-within / `is-actionsOpen` on hover devices.  A root with
+  `ussAccChat--tapActions` (the shoutbox) hides them on touch until a tap or long-press opens them;
+  the Messenger root has no such class, so its actions stay visible on touch.
+
+Messenger mapping.  The Messenger keeps every `js-*` class, `data-*` attribute, id, template name and
+state class that messenger.js reads; only classes are added:
+
+| Messenger element | + shared class |
+|---|---|
+| `article.ussAccMsgr-msg` (macro `bubble`), pending template outer `div` | `ussAccChat-msg` |
+| `.ussAccMsgr-msgAvatar` | `ussAccChat-avatar` |
+| `.ussAccMsgr-msgMain` | `ussAccChat-main` |
+| `.ussAccMsgr-bubble` | `ussAccChat-bubble` |
+| `.ussAccMsgr-msgName` | `ussAccChat-name` |
+| `.message-body.ussAccMsgr-msgBody` | `ussAccChat-body` |
+| `.ussAccMsgr-msgMeta` | `ussAccChat-meta` (a block row under the content: bodies can hold quotes and attachments) |
+| `a.ussAccMsgr-msgTime`, `span.ussAccMsgr-ticks` | `ussAccChat-time`, `ussAccChat-ticks` |
+| `.ussAccMsgr-msgActions` | `ussAccChat-actions` |
+| `.ussAccMsgr-chatInner` | `ussAccChat` (not `--tapActions`) |
+| `.ussAccMsgr-scrollWrap`, `-scroll`, `-msgs` | `ussAccChat-scrollWrap`, `-scroll`, `-msgs` |
+| day template outer / `ussAccMsgr-dayText` | `ussAccChat-day` / `ussAccChat-dayText` |
+| `.ussAccMsgr-jump`, `.ussAccMsgr-jumpCount` | `ussAccChat-jump`, `ussAccChat-jumpCount` |
+| `form.ussAccMsgr-composer` | `ussAccChat-composer` (Froala stays) |
+| send button | `ussAccChat-send`, now `button--iconOnly` with `fa-paper-plane` and a screen-reader label |
+
+Both Messenger templates include `uss_acc_chat.less`.  `uss_acc_messenger.less` lost the rules the
+shared sheet now owns (message grid and grouping, avatar and main column, bubble colours / border /
+radius / grouped corners, name, meta / time / ticks colours, day pill, jump button, hover reveal of the
+actions, and `.ussAccMsgr-msgs { gap }`, which would double the margins) and gained five rules scoped
+under `.ussAccMsgr`: `.ussAccMsgr .ussAccChat-msg { max-width: min(80%, 640px) }`, `.ussAccMsgr .ussAccChat-meta
+{ justify-content: flex-end }`, rounded Froala toolbar / wrapper corners inside `.ussAccChat-composer`
+(never `overflow: hidden` on `.fr-box`: it clips Froala popups), and `.ussAccMsgr .ussAccMsgr-composerBar
+{ align-items: center }` (centres the round send button).  The two-pane layout, list pane, header, peers, unread marker, history
+loader, attachments, phone one-pane rules and touch targets stay Messenger-only.  The only functional
+change in messenger.js: `appendInOrder()` (live and new messages only; history pages are placed
+elsewhere) adds `is-new` unless reduced motion is requested and removes it on `animationend` /
+`animationcancel`; the old WAAPI fade on those bubbles was dropped so the two animations do not
+overlap.
+
 
 ## B2. Refinements from a field survey (2026-12-02) — history with status
 Survey of a commercial XenForo 2.3 SPA add-on on a large live board (its ~250 KB client read in a
@@ -872,6 +1206,10 @@ Navigation API rewrite for 1.0.
   a diff and fails).  Without `XF_TEMPLATES_XML` the upstream check is skipped with a warning.
 
 ## Verification
+
+1.2.0 (unreleased): the native shoutbox (C3) and the shared chat style (C4) are still to be verified
+on the test forum with the shoutbox end-to-end plan (live, polling, guests, bans, import, SPA, light /
+dark / RTL / reduced motion, Messenger regression).
 
 1.1.2 (2026-12-03, XenForo 2.3.14 test forum, Centrifugo v6.10): upgrade from 1.1.1 (registry keys
 `ussAccRenderEpoch` / `ussAccFrameRegion` created, the old simple-cache set removed, every extension at

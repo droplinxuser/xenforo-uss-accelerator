@@ -4,6 +4,12 @@
  * uss_acc_messenger_message, rendered per viewer by USS\Accelerator\Pub\Controller\MessengerController);
  * this file only moves server-rendered HTML around.
  *
+ * Look (DESIGN.md C4): bubbles, grouping, day pills, meta row, jump button and composer pill come from
+ * the shared chat stylesheet uss_acc_chat.less (ussAccChat-* classes, also used by the shoutbox);
+ * uss_acc_messenger.less keeps only the Messenger's own layout.  This file only toggles state classes
+ * on bubbles: a newly arrived bubble gets is-new (the shared arrival animation), history pages never
+ * do.  fadeIn() remains for list rows and the pending bubble, which the shared sheet does not animate.
+ *
  * Live updates use the XF.UssAcc.Realtime API from realtime.js when it is present:
  *   on(type, fn) -> off fn, subscribe(channel, token) -> Promise, unsubscribe(channel),
  *   publishTyping(channel), presence(channel) -> Promise<[{u, n, a}]>, isConnected()
@@ -47,6 +53,46 @@
 	const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' ', 'Tab'])
 	const MAX_SUBSCRIPTIONS = 50 // matches RealtimeController::MAX_DMS (token refresh batch)
 	const SEARCH_LOCAL_MS = 120
+
+	/**
+	 * Height of fixed or sticky bars along the bottom of the window (a style's phone navigation bar, the
+	 * cookie notice) that would cover the end of the chat: the element at the bottom edge, or one of its
+	 * ancestors, that is fixed / sticky, starts in the lower half and reaches the bottom.
+	 */
+	const bottomInset = (root, viewport) =>
+	{
+		if (typeof document.elementsFromPoint !== 'function')
+		{
+			return 0
+		}
+		let inset = 0
+		const seen = new Set()
+		for (const x of [window.innerWidth * 0.25, window.innerWidth * 0.75])
+		{
+			for (let el of document.elementsFromPoint(x, viewport - 2))
+			{
+				for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement)
+				{
+					if (seen.has(el) || (root && root.contains(el)))
+					{
+						break
+					}
+					seen.add(el)
+					const pos = window.getComputedStyle(el).position
+					if (pos !== 'fixed' && pos !== 'sticky')
+					{
+						continue
+					}
+					const r = el.getBoundingClientRect()
+					if (r.height && r.top > viewport / 2 && r.bottom >= viewport - 1)
+					{
+						inset = Math.max(inset, viewport - r.top)
+					}
+				}
+			}
+		}
+		return Math.ceil(inset)
+	}
 	const SEARCH_SERVER_MS = 400
 	const ACTION_TTL_MS = 10 * 60 * 1000
 	const SEND_WAIT_MS = 3000 // Enter before XF.AjaxSubmit (lazy xf/form.js) has bound: wait this long at most
@@ -202,6 +248,41 @@
 			}
 			// to the element's own opacity (a pending bubble is dimmed): no snap when the fade ends
 			el.animate({ opacity: [0, getComputedStyle(el).opacity || 1] }, { duration: FADE_MS, easing: 'ease-out' })
+		}
+		catch (e)
+		{
+			// cosmetic only
+		}
+	}
+
+	/**
+	 * Marks a newly arrived bubble with is-new: uss_acc_chat.less runs its arrival animation
+	 * (ussAccChat-in) on that class.  The class goes on animationend (or animationcancel, e.g. the
+	 * bubble left the DOM mid-way), so a bubble moved or restyled later never replays it.  Reduced
+	 * motion: no class at all (the stylesheet also disables the animation then).
+	 */
+	const markNew = el =>
+	{
+		try
+		{
+			if (!el || !el.classList
+				|| (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches))
+			{
+				return
+			}
+			const done = e =>
+			{
+				if (e.target !== el)
+				{
+					return // an animation inside the bubble (an image, a reaction) bubbled up
+				}
+				el.classList.remove('is-new')
+				el.removeEventListener('animationend', done)
+				el.removeEventListener('animationcancel', done)
+			}
+			el.addEventListener('animationend', done)
+			el.addEventListener('animationcancel', done)
+			el.classList.add('is-new')
 		}
 		catch (e)
 		{
@@ -684,7 +765,7 @@
 			const sticky = document.querySelector('.p-navSticky')
 			const stickyH = sticky && getComputedStyle(sticky).position === 'sticky' ? sticky.getBoundingClientRect().height : 0
 			const top = Math.max(container.getBoundingClientRect().top - (useVv ? vv.offsetTop : 0), stickyH)
-			const h = Math.floor(viewport - top - 16)
+			const h = Math.floor(viewport - top - bottomInset(this.root, viewport) - 16)
 			// short screens (a phone in landscape) get a lower floor, so the composer stays on screen
 			const min = viewport < 600 ? 200 : 320
 			this.root.style.setProperty('--ussAccMsgr-h', Math.max(min, h) + 'px')
@@ -2098,8 +2179,8 @@
 						pending.replaceWith(n)
 						return
 					}
+					// arrival motion comes from the shared chat stylesheet (is-new), not fadeIn()
 					this.appendInOrder(n)
-					fadeIn(n)
 				})
 			})
 			releaseRemoved(replaced)
@@ -2148,8 +2229,13 @@
 			return nodes
 		}
 
+		/**
+		 * Appends a live (new) bubble in date order.  Only the 'after' path calls this: history pages go
+		 * above everything in placeBubbles() and never get here, so they never animate.
+		 */
 		appendInOrder (n)
 		{
+			markNew(n)
 			const msgs = this.chat.msgsEl
 			const date = toInt(n.getAttribute('data-date'))
 			const id = toInt(n.getAttribute('data-message-id'))

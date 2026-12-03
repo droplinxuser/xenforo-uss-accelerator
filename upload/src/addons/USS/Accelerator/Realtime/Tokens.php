@@ -2,6 +2,7 @@
 
 namespace USS\Accelerator\Realtime;
 
+use USS\Accelerator\Repository\ShoutRepository;
 use XF\Entity\ConversationMaster;
 use XF\Entity\ConversationUser;
 use XF\Entity\Thread;
@@ -277,6 +278,53 @@ final class Tokens
 			'exp' => $exp,
 			// closed conversation / no 'reply' permission: no publish grant (and so no typing display)
 			'typing' => ($config->typing && $master instanceof ConversationMaster && $master->canReply())
+				? self::typingToken($channel, $claims, $config) : null,
+		];
+	}
+
+	/**
+	 * Subscription token for the shoutbox room channel (1.2.0), only for a member (the visitor) who may
+	 * view the shoutbox; ShoutRepository::canView() includes the feature switch and the shout ban, so a
+	 * banned member gets none.  Presence is always off on this channel (the shoutbox shows no "who is
+	 * here"), whatever the presence option and the member's online-status setting say.
+	 *
+	 * The typing twin is a publish grant, so it goes only to members who may post shouts.
+	 *
+	 * Revocation: a ban unsubscribes the member at once (ShoutBan::_postSave); a client keeping this token
+	 * can resubscribe (and publish typing frames) until its exp, at most Config::SUB_TOKEN_TTL_MAX seconds.
+	 * Payloads are ids only and every shouts/sync re-checks the ban.
+	 *
+	 * @return array{channel: string, token: string, exp: int, typing: array{channel: string, token: string}|null}|null
+	 */
+	public static function shout(?Config $config = null): ?array
+	{
+		$config = $config ?: Config::get();
+		$user = \XF::visitor();
+		if (!$config->shoutbox || !$user->user_id || !ShoutRepository::canView($user))
+		{
+			return null;
+		}
+
+		$channel = $config->shoutChannel();
+		$now = \XF::$time;
+		$exp = $now + $config->subTokenTtl;
+		$claims = [
+			'sub' => (string) $user->user_id,
+			'channel' => $channel,
+			'iat' => $now,
+			'exp' => $exp,
+			'override' => ['presence' => ['value' => false]],
+		];
+		if ($config->audience !== '')
+		{
+			$claims['aud'] = $config->audience;
+		}
+
+		return [
+			'channel' => $channel,
+			'token' => Jwt::hs256($claims, $config->secret),
+			'exp' => $exp,
+			'typing' => ($config->typing && ShoutRepository::canPost($user))
 				? self::typingToken($channel, $claims, $config) : null,
 		];
 	}

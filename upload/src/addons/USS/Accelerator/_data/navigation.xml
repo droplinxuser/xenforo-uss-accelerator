@@ -1,2 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<navigation/>
+<navigation>
+  <navigation_entry navigation_id="ussAccShoutbox" display_order="650" navigation_type_id="basic" enabled="1"><![CDATA[{"link":"{{ link('shouts') }}","display_condition":"$xf.options.ussAccEnabled && $xf.options.ussAccShoutbox && $xf.visitor.hasPermission('ussAccShoutbox', 'view')","extra_attributes":[]}]]></navigation_entry>
+</navigation>

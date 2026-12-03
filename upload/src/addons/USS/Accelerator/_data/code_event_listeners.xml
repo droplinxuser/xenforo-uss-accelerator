@@ -4,6 +4,7 @@
   <listener event_id="app_pub_complete" execute_order="20" callback_class="USS\Accelerator\Listener\Spa" callback_method="appPubComplete" active="1" description="SPA: Clear-Site-Data on login/logout"/>
   <listener event_id="app_pub_start_end" execute_order="10" callback_class="USS\Accelerator\Listener\Spa" callback_method="appPubStartEnd" active="1" description="SPA: strip _ussSpa and flag an allowed SPA request"/>
   <listener event_id="app_registry_preload" execute_order="10" callback_class="USS\Accelerator\Listener\Perf" callback_method="appRegistryPreload" active="1" description="Feature A and SPA: preload the render epoch and the frame-region map"/>
+  <listener event_id="bb_code_rules" execute_order="10" callback_class="USS\Accelerator\Listener\Shoutbox" callback_method="bbCodeRules" active="1" hint="uss_acc_shout" description="Shoutbox: render shouts with the allowed BB code subset only"/>
   <listener event_id="controller_post_dispatch" execute_order="10" callback_class="USS\Accelerator\Listener\Perf" callback_method="threadPostDispatch" active="1" hint="XF\Pub\Controller\ThreadController" description="Feature A: batch post render cache fetch"/>
   <listener event_id="dispatcher_post_dispatch" execute_order="10" callback_class="USS\Accelerator\Listener\Spa" callback_method="dispatcherPostDispatch" active="1" description="SPA: render the final reply of an SPA request with the SPA frame renderer"/>
   <listener event_id="dispatcher_post_render" execute_order="10" callback_class="USS\Accelerator\Listener\Perf" callback_method="dispatcherPostRender" active="1" description="Feature A: Server-Timing render end"/>
@@ -37,4 +38,6 @@
   <listener event_id="entity_post_save" execute_order="10" callback_class="USS\Accelerator\Listener\Perf" callback_method="renderEpochSave" active="1" hint="XF\Entity\TemplateModification" description="Feature A: post render cache epoch"/>
   <listener event_id="entity_post_save" execute_order="10" callback_class="USS\Accelerator\Listener\Realtime" callback_method="alertPostSave" active="1" hint="XF\Entity\UserAlert" description="Realtime: alert_id of a new unviewed alert for the counts publish"/>
   <listener event_id="templater_setup" execute_order="10" callback_class="USS\Accelerator\Listener\Realtime" callback_method="templaterSetup" active="1" description="Realtime: template functions uss_acc_rt_config, uss_acc_rt_thread_token, uss_acc_rt_dm_token"/>
+  <listener event_id="user_content_change_init" execute_order="10" callback_class="USS\Accelerator\Listener\Shoutbox" callback_method="userContentChangeInit" active="1" description="Shoutbox: shout authors and ban moderators follow user rename, merge and delete"/>
+  <listener event_id="user_delete_clean_init" execute_order="10" callback_class="USS\Accelerator\Listener\Shoutbox" callback_method="userDeleteCleanInit" active="1" description="Shoutbox: remove a deleted member's shoutbox ban"/>
 </code_event_listeners>

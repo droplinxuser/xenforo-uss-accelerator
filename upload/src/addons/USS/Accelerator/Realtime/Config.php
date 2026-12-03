@@ -2,6 +2,8 @@
 
 namespace USS\Accelerator\Realtime;
 
+use USS\Accelerator\Repository\ShoutRepository;
+
 use function is_array, is_string, strlen;
 
 /**
@@ -54,6 +56,14 @@ final class Config
 
 	/** @var bool the Activity block reads Centrifugo presence (client-side only, no PHP) */
 	public $presence = false;
+
+	/**
+	 * Live shoutbox (1.2.0): realtime on, the shoutbox feature on (ussAccEnabled, ussAccShoutbox) and
+	 * ussAccShoutboxLive.  Gates the shout channel token and every shout signal; when off, browsers poll.
+	 *
+	 * @var bool
+	 */
+	public $shoutbox = false;
 
 	/** @var int live HTML fetches per member per minute (uss-acc/live/*); 0 = no limit */
 	public $fetchPerMinute = 60;
@@ -170,6 +180,12 @@ final class Config
 			$c->dmSeen = $c->liveDm && (!isset($options->ussAccLiveDmSeen) || !empty($options->ussAccLiveDmSeen));
 			$c->typing = $c->enabled && (!isset($options->ussAccLiveTyping) || !empty($options->ussAccLiveTyping));
 			$c->presence = $c->enabled && (!isset($options->ussAccLivePresence) || !empty($options->ussAccLivePresence));
+			// ussAccShoutboxLive (1.2.0) defaults to on when its row is missing (upgrade in progress); the
+			// feature switch itself does not, so the shoutbox stays off until its options exist
+			$c->shoutbox = $c->enabled
+				&& !empty($options->ussAccEnabled)
+				&& !empty($options->ussAccShoutbox)
+				&& (!isset($options->ussAccShoutboxLive) || !empty($options->ussAccShoutboxLive));
 			$perMinute = isset($options->ussAccLiveFetchPerMinute) ? (int) $options->ussAccLiveFetchPerMinute : 60;
 			$c->fetchPerMinute = max(0, min(600, $perMinute));
 		}
@@ -182,6 +198,7 @@ final class Config
 			$c->dmSeen = false;
 			$c->typing = false;
 			$c->presence = false;
+			$c->shoutbox = false;
 			\XF::logException($e, false, 'USS Accelerator: ');
 		}
 
@@ -326,6 +343,16 @@ final class Config
 	}
 
 	/**
+	 * Shoutbox room channel (1.2.0; one room, ShoutRepository::ROOM_ID).  Needs a subscription token
+	 * (Tokens::shout), issued to members who may view the shoutbox and are not shout-banned; presence is
+	 * always off on it.  Carries ids only: every viewer fetches the HTML through shouts/sync.
+	 */
+	public function shoutChannel(): string
+	{
+		return $this->prefix . ':shout_' . ShoutRepository::ROOM_ID;
+	}
+
+	/**
 	 * Typing namespace: '<prefix>_typing'.  The only namespace browsers may publish to (allow_publish_
 	 * for_subscriber), so a member can only ever send small typing frames there; the thread, dm and
 	 * personal channels of '<prefix>' carry server publications only.
@@ -336,8 +363,8 @@ final class Config
 	}
 
 	/**
-	 * The typing channel paired with a thread or dm channel: '<prefix>:thread_5' -> '<prefix>_typing:thread_5'.
-	 * Needs its own subscription token (Tokens::thread / Tokens::dm issue it with the main one).
+	 * The typing channel paired with a thread, dm or shout channel: '<prefix>:thread_5' -> '<prefix>_typing:thread_5'.
+	 * Needs its own subscription token (Tokens::thread / Tokens::dm / Tokens::shout issue it with the main one).
 	 */
 	public function typingChannel(string $channel): string
 	{

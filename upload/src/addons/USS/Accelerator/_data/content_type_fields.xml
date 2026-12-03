@@ -1,2 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<content_type_fields/>
+<content_type_fields>
+  <field content_type="uss_acc_shout" field_name="alert_handler_class">USS\Accelerator\Alert\ShoutHandler</field>
+  <field content_type="uss_acc_shout" field_name="entity">USS\Accelerator:Shout</field>
+  <field content_type="uss_acc_shout" field_name="moderator_log_handler_class">USS\Accelerator\ModeratorLog\ShoutHandler</field>
+  <field content_type="uss_acc_shout" field_name="phrase_plural">uss_acc_shouts</field>
+  <field content_type="uss_acc_shout" field_name="reaction_handler_class">USS\Accelerator\Reaction\ShoutHandler</field>
+  <field content_type="uss_acc_shout" field_name="report_handler_class">USS\Accelerator\Report\ShoutHandler</field>
+  <field content_type="uss_acc_shout" field_name="spam_handler_class">USS\Accelerator\Spam\Cleaner\Shout</field>
+</content_type_fields>

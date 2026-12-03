@@ -1,5 +1,747 @@
 <?xml version="1.0" encoding="utf-8"?>
 <templates>
+  <template type="admin" title="widget_def_options_uss_acc_shoutbox" version_id="1020070" version_string="1.2.0"><![CDATA[<hr class="formRowSep" />
+
+<xf:numberboxrow name="options[height]" value="{$options.height}" min="0" max="1200" step="20"
+	label="{{ phrase('height') }}"
+	explain="{{ phrase('uss_acc_shout_widget_height_explain') }}" />]]></template>
+  <template type="public" title="alert_uss_acc_shout_mention" version_id="1020070" version_string="1.2.0"><![CDATA[{{ phrase('uss_acc_x_mentioned_you_in_shout', {
+	'name': username_link($user, false, {'defaultname': $alert.username}),
+	'shout_attributes': 'href="' . link('shouts') . '#shout-' . $content.shout_id . '" class="fauxBlockLink-blockLink"'
+}) }}]]></template>
+  <template type="public" title="alert_uss_acc_shout_reaction" version_id="1020070" version_string="1.2.0"><![CDATA[{{ phrase('uss_acc_x_reacted_to_your_shout_with_y', {
+	'name': username_link($user, false, {'defaultname': $alert.username}),
+	'shout_attributes': 'href="' . link('shouts') . '#shout-' . $content.shout_id . '" class="fauxBlockLink-blockLink"',
+	'reaction': alert_reaction($extra.reaction_id)|preescaped
+}) }}]]></template>
+  <template type="public" title="push_uss_acc_shout_mention" version_id="1020070" version_string="1.2.0"><![CDATA[{{ phrase('uss_acc_push_x_mentioned_you_in_shout', {
+	'name': $alert.username
+}) }}
+<push:url>{{ link('canonical:shouts') }}#shout-{$content.shout_id}</push:url>]]></template>
+  <template type="public" title="push_uss_acc_shout_reaction" version_id="1020070" version_string="1.2.0"><![CDATA[{{ phrase('uss_acc_push_x_reacted_to_your_shout', {
+	'name': $alert.username,
+	'reaction': reaction_title($extra.reaction_id)
+}) }}
+<push:url>{{ link('canonical:shouts') }}#shout-{$content.shout_id}</push:url>]]></template>
+  <template type="public" title="reaction_item_uss_acc_shout" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:macro id="reaction_snippet" arg-reactionUser="!" arg-shout="!" arg-date="!" arg-fallbackName="{{ phrase('unknown_member') }}">
+	<div class="contentRow-title">
+		<xf:if is="$shout.user_id == $xf.visitor.user_id">
+			{{ phrase('uss_acc_x_reacted_to_your_shout_list', {
+				'name': username_link($reactionUser, false, {'defaultname': $fallbackName})
+			}) }}
+		<xf:else />
+			{{ phrase('uss_acc_x_reacted_to_ys_shout', {
+				'name': username_link($reactionUser, false, {'defaultname': $fallbackName}),
+				'other': $shout.username
+			}) }}
+		</xf:if>
+	</div>
+
+	<div class="contentRow-snippet"><a href="{{ link('shouts') }}#shout-{$shout.shout_id}">{{
+		snippet($shout.message, 100, {'stripQuote': true})
+	}}</a></div>
+
+	<div class="contentRow-minor"><xf:date time="{$date}" /></div>
+</xf:macro>
+
+<xf:macro id="reaction_snippet" arg-reactionUser="{$reaction.ReactionUser}" arg-shout="{$content}" arg-date="{$reaction.reaction_date}" />]]></template>
+  <template type="public" title="report_content_uss_acc_shout" version_id="1020070" version_string="1.2.0"><![CDATA[<div class="block-row block-row--separated">
+	{{ bb_code($report.content_info.message, 'uss_acc_shout', $content ?: $report.User) }}
+</div>]]></template>
+  <template type="public" title="uss_acc_chat.less" version_id="1020070" version_string="1.2.0"><![CDATA[// USS Accelerator shared chat look (DESIGN.md C4): the Telegram-style bubbles, grouping, tail, meta line, day
+// pill, jump button, typing line and pill composer used by both the shoutbox (uss_acc_shoutbox.less) and the
+// Messenger (uss_acc_messenger.less).  Rules:
+// - every colour, font and size comes from style properties, property accessors and XF's property mixins, so
+//   any style and its dark variation restyle it; colour maths (fade, mix) only on @xf-* values;
+// - logical properties only; the tail is mirrored with XF's @rtl guard;
+// - motion is opacity / transform, short and fixed, and none with prefers-reduced-motion;
+// - selectors are single classes (they work on li, div and article); a consumer overrides with two classes
+//   (.ussAccShout .ussAccChat-..., .ussAccMsgr .ussAccChat-...), so stylesheet load order never matters.
+
+@ussAccChat-radius: 14px; // Telegram's bubble radius: a deliberate fixed value, not a style property
+@ussAccChat-radiusTight: @xf-borderRadiusSmall; // the corner towards a neighbour from the same sender
+@ussAccChat-speed: 180ms;
+@ussAccChat-gap: 2px; // between bubbles of one group
+@ussAccChat-groupGap: 10px; // between groups
+@ussAccChat-avatar: 32px;
+
+// bubble colours as custom properties: the tail (::after) inherits the bubble's background, and a consumer
+// can retint both in one place
+.ussAccChat
+{
+	// own bubbles: a light tint of the style's link colour with the normal text colour (Telegram's tinted
+	// outgoing bubble); mixing with the content background keeps it light in light styles, dark in dark ones
+	--ussAccChat-ownBg: mix(@xf-linkColor, @xf-contentBg, 16%);
+	--ussAccChat-ownFg: @xf-textColor;
+	--ussAccChat-otherBg: @xf-contentAltBase--background-color;
+	--ussAccChat-otherFg: @xf-contentAltBase--color;
+	--ussAccChat-surface: mix(@xf-contentBg, @xf-pageBg, 70%);
+
+	// controls toggle the hidden attribute; core's .button (display: inline-flex) would otherwise win
+	[hidden],
+	&[hidden]
+	{
+		display: none !important;
+	}
+}
+
+// ------------------------------------------------ scroller and list
+
+.ussAccChat-scrollWrap
+{
+	position: relative;
+	flex: 1;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+}
+
+// the bottom padding keeps the last bubble clear of the absolutely placed typing line
+.ussAccChat-scroll
+{
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	background: var(--ussAccChat-surface);
+	padding: @xf-paddingMedium;
+	padding-block-end: calc(@xf-paddingMedium + 1.4em);
+	scroll-padding-block-end: 8px;
+}
+
+.ussAccChat-msgs
+{
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+}
+
+// date separator pill, centred on its own row.  Not sticky: sibling pills in one scroller all stick to the
+// same top and overlap each other.  Stretch + flex centring works in flex and grid lists alike.
+.ussAccChat-day
+{
+	align-self: stretch;
+	display: flex;
+	justify-content: center;
+	margin-block: 8px;
+	list-style: none;
+}
+
+.ussAccChat-dayText
+{
+	display: inline-block;
+	border-radius: 999px;
+	padding: 2px 10px;
+	font-size: @xf-fontSizeSmaller;
+	background: fade(@xf-textColor, 55%);
+	color: @xf-contentBg;
+}
+
+// ------------------------------------------------ messages
+
+// The avatar shares a grid row with the bubble only (bottom-aligned with it); the actions and the reactions bar
+// get rows of their own under the bubble, so a reaction arriving or the actions showing never moves the avatar.
+.ussAccChat-msg
+{
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	grid-template-areas: "avatar bubble" ". actions" ". reactions";
+	align-items: end;
+	column-gap: 6px;
+	max-width: ~"min(85%, 560px)";
+	align-self: flex-start;
+	margin-block-start: @ussAccChat-gap;
+	list-style: none;
+
+	&.is-groupStart
+	{
+		margin-block-start: @ussAccChat-groupGap;
+	}
+
+	&:first-child
+	{
+		margin-block-start: 0;
+	}
+
+	&.is-own
+	{
+		grid-template-columns: minmax(0, 1fr);
+		grid-template-areas: "bubble" "actions" "reactions";
+		align-self: flex-end;
+	}
+
+	// avatar once, at the group's bottom; name once, at the group's top
+	&.is-other:not(.is-groupEnd) .ussAccChat-avatar
+	{
+		visibility: hidden;
+	}
+
+	&.is-other:not(.is-groupStart) .ussAccChat-name
+	{
+		display: none;
+	}
+
+	&.is-pending
+	{
+		opacity: .7;
+	}
+
+	&.is-new
+	{
+		animation: ussAccChat-in @ussAccChat-speed ease-out both;
+	}
+
+	&.is-target .ussAccChat-bubble,
+	&.is-editing .ussAccChat-bubble
+	{
+		outline: 2px solid @xf-linkColor;
+		outline-offset: 2px;
+	}
+}
+
+.ussAccChat-avatar
+{
+	grid-area: avatar;
+	display: flex;
+
+	.avatar
+	{
+		width: @ussAccChat-avatar;
+		height: @ussAccChat-avatar;
+	}
+}
+
+// its children are placed in the message's grid
+.ussAccChat-main
+{
+	display: contents;
+
+	> *
+	{
+		min-width: 0;
+		justify-self: start;
+	}
+
+	> .ussAccChat-bubble
+	{
+		grid-area: bubble;
+	}
+
+	> .ussAccChat-actions
+	{
+		grid-area: actions;
+	}
+
+	> .reactionsBar
+	{
+		grid-area: reactions;
+	}
+
+	.is-own > & > *
+	{
+		justify-self: end;
+	}
+}
+
+@media (max-width: @xf-responsiveWide)
+{
+	.ussAccChat-msg
+	{
+		max-width: 92%;
+	}
+}
+
+// ------------------------------------------------ bubble
+
+.ussAccChat-bubble
+{
+	position: relative;
+	padding: 6px 10px;
+	border: 0;
+	border-radius: @ussAccChat-radius;
+	background: var(--ussAccChat-otherBg);
+	color: var(--ussAccChat-otherFg);
+	box-shadow: 0 1px 0 @xf-borderColorLight;
+	overflow-wrap: anywhere;
+
+	.is-own &
+	{
+		background: var(--ussAccChat-ownBg);
+		color: var(--ussAccChat-ownFg);
+
+		a:not(.button):not(.u-concealed)
+		{
+			color: @xf-linkColor;
+		}
+	}
+
+	// grouped bubbles: the corner towards the neighbour from the same sender is small
+	.is-other:not(.is-groupStart) &
+	{
+		border-start-start-radius: @ussAccChat-radiusTight;
+	}
+
+	.is-other:not(.is-groupEnd) &
+	{
+		border-end-start-radius: @ussAccChat-radiusTight;
+	}
+
+	.is-own:not(.is-groupStart) &
+	{
+		border-start-end-radius: @ussAccChat-radiusTight;
+	}
+
+	.is-own:not(.is-groupEnd) &
+	{
+		border-end-end-radius: @ussAccChat-radiusTight;
+	}
+
+	// the tail: the group's last bubble only; an 8x12 curve in the bubble's own background at its bottom
+	// corner, which becomes square.  The clip path is drawn for LTR and mirrored as a whole in RTL.
+	.is-groupEnd &::after
+	{
+		content: '';
+		position: absolute;
+		inset-block-end: 0;
+		width: 8px;
+		height: 12px;
+		background: inherit;
+
+		& when (@rtl)
+		{
+			transform: scaleX(-1);
+		}
+	}
+
+	.is-other.is-groupEnd &
+	{
+		border-end-start-radius: 0;
+
+		&::after
+		{
+			inset-inline-start: -6px;
+			clip-path: path('M8 0C8 6 5.5 10 0 12H8Z');
+		}
+	}
+
+	.is-own.is-groupEnd &
+	{
+		border-end-end-radius: 0;
+
+		&::after
+		{
+			inset-inline-end: -6px;
+			clip-path: path('M0 0C0 6 2.5 10 8 12H0Z');
+		}
+	}
+}
+
+.ussAccChat-name
+{
+	font-weight: @xf-fontWeightHeavy;
+	font-size: @xf-fontSizeSmaller;
+	margin-block-end: 2px;
+}
+
+.ussAccChat-body
+{
+	line-height: 1.35;
+
+	img.bbImage,
+	.bbImage
+	{
+		max-height: 240px;
+		border-radius: 8px;
+	}
+
+	.smilie
+	{
+		vertical-align: text-bottom;
+	}
+
+	.bbWrapper > :last-child
+	{
+		margin-block-end: 0;
+	}
+}
+
+// time, "edited" and ticks: small dimmed text at the bubble's bottom inline end
+.ussAccChat-meta
+{
+	display: flex;
+	justify-content: flex-end;
+	gap: 4px;
+	align-items: center;
+	margin-block-start: 2px;
+	font-size: @xf-fontSizeSmallest;
+	color: @xf-textColorDimmed;
+	white-space: nowrap;
+
+	.is-own &
+	{
+		color: mix(@xf-linkColor, @xf-textColorMuted, 45%);
+	}
+}
+
+.ussAccChat-time
+{
+	color: inherit;
+	text-decoration: none;
+}
+
+.ussAccChat-edited
+{
+	font-style: italic;
+}
+
+.ussAccChat-ticks
+{
+	color: inherit;
+
+	.is-seen &
+	{
+		color: @xf-textColorFeature;
+	}
+}
+
+// ------------------------------------------------ actions and reactions
+
+// hidden when it holds no control (a viewer who may do nothing with the message), also against the touch
+// rule below that opens a tapped message's actions.  Two rules, not one selector list: a browser without
+// :has() drops a whole list it cannot parse, and would then lose :empty too.
+.ussAccChat-actions
+{
+	display: flex;
+	gap: 2px;
+	font-size: @xf-fontSizeSmaller;
+
+	&:empty
+	{
+		display: none !important;
+	}
+
+	&:not(:has(a, button))
+	{
+		display: none !important;
+	}
+}
+
+// pointer devices: the actions appear with the message's hover / focus (visibility: no layout shift)
+@media (hover: hover)
+{
+	.ussAccChat-actions
+	{
+		visibility: hidden;
+	}
+
+	.ussAccChat-msg:hover .ussAccChat-actions,
+	.ussAccChat-msg:focus-within .ussAccChat-actions,
+	.ussAccChat-msg.is-actionsOpen .ussAccChat-actions
+	{
+		visibility: visible;
+	}
+}
+
+// touch: a tap (is-actionsOpen, set by the consumer's script) opens them; consumers without --tapActions keep
+// them visible
+@media (hover: none)
+{
+	.ussAccChat--tapActions .ussAccChat-actions
+	{
+		display: none;
+	}
+
+	.ussAccChat--tapActions .ussAccChat-msg.is-actionsOpen .ussAccChat-actions
+	{
+		display: flex;
+	}
+}
+
+.ussAccChat-action
+{
+	appearance: none;
+	background: none;
+	border: 0;
+	padding: 4px 6px;
+	border-radius: @xf-borderRadiusSmall;
+	color: @xf-textColorMuted;
+	cursor: pointer;
+
+	&:hover,
+	&:focus-visible
+	{
+		background: fade(@xf-textColor, 8%);
+		color: @xf-textColor;
+	}
+}
+
+.ussAccChat-msg .reactionsBar
+{
+	margin-block-start: 2px;
+	padding: 0;
+	border: 0;
+	font-size: @xf-fontSizeSmaller;
+
+	&:not(.is-active)
+	{
+		display: none;
+	}
+}
+
+@keyframes ussAccChat-in
+{
+	from { opacity: 0; transform: translateY(6px) scale(.98); }
+	to { opacity: 1; transform: none; }
+}
+
+// ------------------------------------------------ jump button, typing line, status
+
+.ussAccChat-jump
+{
+	position: absolute;
+	inset-inline-end: 12px;
+	inset-block-end: calc(12px + 1.4em);
+	width: 40px;
+	height: 40px;
+	padding: 0;
+	border: 0;
+	border-radius: 50%;
+	.xf-buttonDefault();
+	box-shadow: 0 1px 3px fade(@xf-textColor, 25%);
+	display: grid;
+	place-items: center;
+	cursor: pointer;
+
+	&[hidden]
+	{
+		display: none;
+	}
+
+	&:not([hidden])
+	{
+		animation: ussAccChat-in @ussAccChat-speed ease-out both;
+	}
+}
+
+.ussAccChat-jumpCount
+{
+	position: absolute;
+	inset-block-start: -6px;
+	inset-inline-end: -6px;
+	min-width: 18px;
+}
+
+// absolutely placed over the scroller's bottom padding: showing or clearing it never shifts the layout
+.ussAccChat-typing
+{
+	position: absolute;
+	inset-block-end: 0;
+	inset-inline: 0;
+	min-height: 1.4em;
+	padding-inline: @xf-paddingMedium;
+	font-size: @xf-fontSizeSmaller;
+	color: @xf-textColorDimmed;
+	font-style: italic;
+	.m-overflowEllipsis();
+	pointer-events: none;
+	opacity: 0;
+
+	&.is-active
+	{
+		opacity: 1;
+	}
+}
+
+.ussAccChat-status,
+.ussAccChat-notice
+{
+	padding: 4px @xf-paddingMedium;
+	font-size: @xf-fontSizeSmaller;
+	text-align: center;
+}
+
+.ussAccChat-status
+{
+	color: @xf-textColorDimmed;
+}
+
+.ussAccChat-notice
+{
+	.xf-contentHighlightBase();
+}
+
+// ------------------------------------------------ composer
+
+.ussAccChat-composer
+{
+	padding: 8px @xf-paddingMedium;
+	background: @xf-contentBg;
+	border-block-start: 1px solid @xf-borderColorFaint;
+}
+
+.ussAccChat-composerRow
+{
+	display: flex;
+	align-items: flex-end;
+	gap: 6px;
+}
+
+.ussAccChat-input
+{
+	flex: 1;
+	min-width: 0;
+	min-height: 40px;
+	max-height: 140px;
+	resize: none;
+	border-radius: 20px;
+	padding-block: 9px;
+	padding-inline: 14px;
+	line-height: 1.35;
+}
+
+// touch: at least 16px, so iOS Safari does not zoom into the composer on focus
+@media (pointer: coarse)
+{
+	.ussAccChat-input
+	{
+		font-size: ~"max(16px, @{xf-fontSizeNormal})";
+	}
+}
+
+.ussAccChat-count
+{
+	font-size: @xf-fontSizeSmallest;
+	color: @xf-textColorDimmed;
+	align-self: center;
+
+	&.is-over
+	{
+		color: @xf-errorColor;
+	}
+}
+
+.ussAccChat-toolBtn
+{
+	width: 40px;
+	height: 40px;
+	border-radius: 50%;
+	border: 0;
+	background: transparent;
+	color: @xf-textColorMuted;
+	display: grid;
+	place-items: center;
+	cursor: pointer;
+
+	&:hover,
+	&:focus-visible
+	{
+		color: @xf-linkColor;
+	}
+}
+
+.ussAccChat-gifLabel
+{
+	font-weight: @xf-fontWeightHeavy;
+	font-size: @xf-fontSizeSmallest;
+	border: 1px solid currentColor;
+	border-radius: 4px;
+	padding: 0 3px;
+}
+
+// the circular send button: the primary button colours without core's 80px primary minimum width
+.ussAccChat-send
+{
+	width: 40px;
+	height: 40px;
+	border-radius: 50%;
+	border: 0;
+	.xf-buttonPrimary();
+	min-width: 0;
+	padding: 0;
+	display: grid;
+	place-items: center;
+	cursor: pointer;
+
+	& when (@rtl)
+	{
+		.fa-paper-plane
+		{
+			transform: scaleX(-1);
+		}
+	}
+
+	&:disabled
+	{
+		opacity: .5;
+		cursor: default;
+	}
+}
+
+.ussAccChat-editBar
+{
+	display: flex;
+	gap: 8px;
+	align-items: center;
+	color: @xf-linkColor;
+	border-inline-start: 3px solid @xf-linkColor;
+	padding-inline-start: 8px;
+	margin-block-end: 6px;
+
+	&[hidden]
+	{
+		display: none;
+	}
+}
+
+.ussAccChat-editCancel
+{
+	margin-inline-start: auto;
+	background: none;
+	border: 0;
+	color: inherit;
+	cursor: pointer;
+}
+
+// the smilie menu is core's editor menu content: its editor-only rows do not apply to a textarea
+.ussAccChat-smilieMenu .menu-row--close,
+.ussAccChat-smilieMenu .js-emojiInsertedRow
+{
+	display: none;
+}
+
+.ussAccChat-empty,
+.ussAccChat-guest
+{
+	text-align: center;
+	padding: @xf-paddingLarge;
+	color: @xf-textColorMuted;
+}
+
+.ussAccChat-resume
+{
+	align-self: center;
+}
+
+// touch: comfortable tap targets for the small message actions
+@media (pointer: coarse)
+{
+	.ussAccChat-action
+	{
+		min-width: 36px;
+		min-height: 36px;
+	}
+}
+
+@media (prefers-reduced-motion: reduce)
+{
+	.ussAccChat *,
+	.ussAccChat *::after
+	{
+		animation: none !important;
+		transition: none !important;
+	}
+}]]></template>
   <template type="public" title="uss_acc_compat.less" version_id="1020070" version_string="1.2.0"><![CDATA[// USS Accelerator: compatibility fixes for third-party styles and add-ons, each scoped to that product's own
 // class names, so they do nothing anywhere else.
 
@@ -451,11 +1193,12 @@
 			args="{$templateOverrides.post_macro_args}" />
 	</xf:if>
 </xf:foreach>]]></template>
-  <template type="public" title="uss_acc_messenger" version_id="1010170" version_string="1.1.1"><![CDATA[<xf:comment>USS Accelerator Messenger (DESIGN.md C2).  mode "page": the full two-pane page (MessengerController::
+  <template type="public" title="uss_acc_messenger" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator Messenger (DESIGN.md C2).  mode "page": the full two-pane page (MessengerController::
 actionIndex, messenger/ and messenger/<id>/); mode "chat": only the chat pane (actionChat, JSON).  Built on
 XF's own block / avatar / button / menu / message / bbWrapper / badge / blockStatus classes so styles restyle
 it; every design value lives in uss_acc_messenger.less (style properties only).</xf:comment>
 <xf:css src="uss_acc_messenger.less" />
+<xf:css src="uss_acc_chat.less" />
 <xf:if is="$mode == 'chat'">
 	<xf:macro id="chat" arg-chat="{$chat}" arg-enterSend="{$enterSend}" />
 <xf:else />
@@ -532,9 +1275,9 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 		</div>
 
 		<template class="js-ussMsgrEmptyTpl"><xf:macro id="empty" /></template>
-		<template class="js-ussMsgrDayTpl"><div class="ussAccMsgr-day js-ussMsgrDay" role="separator"><span class="ussAccMsgr-dayText js-ussMsgrDayText"></span></div></template>
+		<template class="js-ussMsgrDayTpl"><div class="ussAccMsgr-day ussAccChat-day js-ussMsgrDay" role="separator"><span class="ussAccMsgr-dayText ussAccChat-dayText js-ussMsgrDayText"></span></div></template>
 		<template class="js-ussMsgrUnreadTpl"><div class="ussAccMsgr-unread" role="separator"><span class="ussAccMsgr-unreadText">{{ phrase('uss_acc_messenger_unread_messages') }}</span></div></template>
-		<template class="js-ussMsgrPendingTpl"><div class="ussAccMsgr-msg js-ussMsgrMsg is-own is-pending" aria-busy="true"><div class="ussAccMsgr-msgMain"><div class="ussAccMsgr-bubble"><div class="ussAccMsgr-pendingText js-ussMsgrPendingText"></div><div class="ussAccMsgr-msgMeta"><span class="ussAccMsgr-ticks" title="{{ phrase('uss_acc_messenger_sending')|for_attr }}"><xf:fa icon="fa-clock" /></span></div></div></div></div></template>
+		<template class="js-ussMsgrPendingTpl"><div class="ussAccMsgr-msg ussAccChat-msg js-ussMsgrMsg is-own is-pending" aria-busy="true"><div class="ussAccMsgr-msgMain ussAccChat-main"><div class="ussAccMsgr-bubble ussAccChat-bubble"><div class="ussAccMsgr-pendingText js-ussMsgrPendingText"></div><div class="ussAccMsgr-msgMeta ussAccChat-meta"><span class="ussAccMsgr-ticks ussAccChat-ticks" title="{{ phrase('uss_acc_messenger_sending')|for_attr }}"><xf:fa icon="fa-clock" /></span></div></div></div></div></template>
 	</div>
 </xf:if>
 
@@ -551,7 +1294,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 	<xf:set var="$conversation" value="{$chat.conversation}" />
 	<xf:set var="$userConv" value="{$chat.userConv}" />
 	<xf:set var="$rt" value="{{ uss_acc_rt_dm_token($userConv) }}" />
-	<div class="ussAccMsgr-chatInner js-ussMsgrChatInner"
+	<div class="ussAccMsgr-chatInner ussAccChat js-ussMsgrChatInner"
 		data-conversation-id="{$conversation.conversation_id}"
 		data-has-older="{{ $chat.hasOlder ? 1 : 0 }}"
 		data-seen-date="{$chat.seenDate}"
@@ -616,8 +1359,8 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 			</div>
 		</header>
 
-		<div class="ussAccMsgr-scrollWrap">
-			<div class="ussAccMsgr-scroll js-ussMsgrScroll lbContainer" tabindex="-1"
+		<div class="ussAccMsgr-scrollWrap ussAccChat-scrollWrap">
+			<div class="ussAccMsgr-scroll ussAccChat-scroll js-ussMsgrScroll lbContainer" tabindex="-1"
 				role="log" aria-label="{{ $conversation.title|for_attr }}"
 				data-xf-init="lightbox"
 				data-message-selector=".js-message"
@@ -627,7 +1370,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 					<xf:button class="button--link ussAccMsgr-olderButton js-ussMsgrOlderButton">{{ phrase('uss_acc_messenger_load_older') }}</xf:button>
 					<span class="ussAccMsgr-startText">{{ phrase('uss_acc_messenger_start_of_conversation') }}</span>
 				</div>
-				<div class="ussAccMsgr-msgs js-ussMsgrMsgs">
+				<div class="ussAccMsgr-msgs ussAccChat-msgs js-ussMsgrMsgs">
 					<xf:foreach loop="$chat.messages" value="$message">
 						<xf:macro id="uss_acc_messenger_message::bubble"
 							arg-message="{$message}"
@@ -636,10 +1379,10 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 					</xf:foreach>
 				</div>
 			</div>
-			<xf:button class="ussAccMsgr-jump js-ussMsgrJump" hidden="hidden"
+			<xf:button class="ussAccMsgr-jump ussAccChat-jump js-ussMsgrJump" hidden="hidden"
 				title="{{ phrase('uss_acc_messenger_jump_to_new')|for_attr }}">
 				<xf:fa icon="fa-arrow-down" /><span class="u-srOnly">{{ phrase('uss_acc_messenger_jump_to_new') }}</span>
-				<span class="badge badge--highlighted ussAccMsgr-jumpCount js-ussMsgrJumpCount" hidden></span>
+				<span class="badge badge--highlighted ussAccMsgr-jumpCount ussAccChat-jumpCount js-ussMsgrJumpCount" hidden></span>
 			</xf:button>
 		</div>
 
@@ -648,7 +1391,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 				ajax="true"
 				data-redirect="off"
 				draft="{{ link('direct-messages/draft', $conversation) }}"
-				class="ussAccMsgr-composer js-ussMsgrComposer"
+				class="ussAccMsgr-composer ussAccChat-composer js-ussMsgrComposer"
 				data-xf-init="{{ $chat.attachmentData ? 'attachment-manager' : '' }}">
 
 				<xf:editor name="message"
@@ -676,7 +1419,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 								arg-attachmentData="{$chat.attachmentData}"
 								arg-forceHash="{$conversation.draft_reply.attachment_hash}" />
 						</xf:if>
-						<xf:button type="submit" class="button--primary ussAccMsgr-send" fa="fa-paper-plane">{{ phrase('send') }}</xf:button>
+						<xf:button type="submit" class="button--primary button--iconOnly ussAccMsgr-send ussAccChat-send" fa="fa-paper-plane"><span class="u-srOnly">{{ phrase('send') }}</span></xf:button>
 					</span>
 				</div>
 			</xf:form>
@@ -688,21 +1431,17 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 		</xf:if>
 	</div>
 </xf:macro>]]></template>
-  <template type="public" title="uss_acc_messenger.less" version_id="1010170" version_string="1.1.1"><![CDATA[// USS Accelerator Messenger (DESIGN.md C2), two panes on XF's own direct messages.
+  <template type="public" title="uss_acc_messenger.less" version_id="1020070" version_string="1.2.0"><![CDATA[// USS Accelerator Messenger (DESIGN.md C2), two panes on XF's own direct messages.
 // Style auto-adaptation: every colour, font, size, radius, border and spacing comes from style
-// properties (@xf-*) and XF's property mixins (.xf-contentAltBase() ...), so any style and its dark
-// variation restyle it.  Own bubbles use the accented content colours, others the alternate content
-// colours.  Logical properties and XF's @rtl guard keep RTL right (own messages sit at the inline end).
+// properties (@xf-*) and XF's property mixins (.xf-contentBase() ...), so any style and its dark
+// variation restyle it.  The bubbles, grouping, tail, meta line, day pill and jump button are the
+// shared Telegram look of uss_acc_chat.less (DESIGN.md C4); this file keeps the two-pane layout and the
+// Messenger-only parts, and overrides the shared look with two classes (.ussAccMsgr .ussAccChat-...).
+// Logical properties and XF's @rtl guard keep RTL right (own messages sit at the inline end).
 // The pane height (--ussAccMsgr-h) is measured by messenger.js below the theme's own header.
 // Motion: opacity / transform only, short fixed durations, none with prefers-reduced-motion.
 
 @ussAccMsgr-speed: 200ms;
-
-@keyframes ussAccMsgr-fadeIn
-{
-	from { opacity: 0; }
-	to { opacity: 1; }
-}
 
 .ussAccMsgr
 {
@@ -1211,10 +1950,8 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 {
 	display: flex;
 	flex-direction: column;
-	gap: @xf-paddingSmall;
 }
 
-.ussAccMsgr-day,
 .ussAccMsgr-unread
 {
 	display: flex;
@@ -1222,148 +1959,22 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 	margin: @xf-paddingLarge 0 @xf-paddingMedium;
 }
 
-.ussAccMsgr-dayText,
 .ussAccMsgr-unreadText
 {
 	padding: @xf-paddingSmall @xf-paddingLarge;
 	border-radius: @xf-borderRadiusLarge;
 	font-size: @xf-fontSizeSmaller;
-}
-
-.ussAccMsgr-dayText
-{
-	.xf-minorBlockContent();
-	border-style: solid;
-	color: @xf-textColorMuted;
-}
-
-.ussAccMsgr-unreadText
-{
 	.xf-contentHighlightBase();
 }
 
 // ------------------------------------------------ bubbles
-
-// The avatar shares a grid row with the bubble only (bottom-aligned with it); the actions and the
-// reactions bar get rows of their own under the bubble, so a reaction arriving or the actions showing
-// never moves the avatar.
-.ussAccMsgr-msg
-{
-	display: grid;
-	grid-template-columns: auto minmax(0, 1fr);
-	grid-template-areas: "avatar bubble" ". actions" ". reactions";
-	align-items: end;
-	column-gap: @xf-paddingMedium;
-	max-width: 85%;
-	align-self: flex-start;
-
-	&.is-own
-	{
-		grid-template-columns: minmax(0, 1fr);
-		grid-template-areas: "bubble" "actions" "reactions";
-		align-self: flex-end;
-	}
-
-	&.is-groupStart:not(:first-child)
-	{
-		margin-top: @xf-paddingMedium;
-	}
-
-	&.is-other:not(.is-groupEnd) .ussAccMsgr-msgAvatar
-	{
-		visibility: hidden;
-	}
-
-	&.is-other:not(.is-groupStart) .ussAccMsgr-msgName
-	{
-		display: none;
-	}
-
-	&.is-pending
-	{
-		opacity: .7;
-	}
-}
-
-.ussAccMsgr-msgAvatar
-{
-	grid-area: avatar;
-	display: flex;
-}
-
-// its children are placed in the message's grid
-.ussAccMsgr-msgMain
-{
-	display: contents;
-
-	> *
-	{
-		min-width: 0;
-		justify-self: start;
-	}
-
-	> .ussAccMsgr-bubble
-	{
-		grid-area: bubble;
-	}
-
-	> .ussAccMsgr-msgActions
-	{
-		grid-area: actions;
-	}
-
-	> .reactionsBar
-	{
-		grid-area: reactions;
-	}
-
-	.is-own > & > *
-	{
-		justify-self: end;
-	}
-}
 
 .ussAccMsgr-bubble
 {
 	min-width: 0;
 	max-width: 100%;
 	padding: @xf-paddingMedium @xf-paddingLarge @xf-paddingSmall;
-	border: @xf-borderSize solid @xf-borderColorLight;
-	border-radius: @xf-borderRadiusLarge;
 	overflow-wrap: anywhere;
-	.xf-contentAltBase();
-
-	.is-own &
-	{
-		.xf-contentAccentBase();
-		border-color: @xf-borderColorAccentContent;
-
-		a:not(.button):not(.u-concealed)
-		{
-			.xf-contentAccentLink();
-		}
-	}
-
-	// grouped bubbles: the corner towards the neighbour from the same sender is small
-	.is-other:not(.is-groupStart) &
-	{
-		border-start-start-radius: @xf-borderRadiusSmall;
-	}
-
-	.is-other:not(.is-groupEnd) &
-	{
-		border-end-start-radius: @xf-borderRadiusSmall;
-	}
-
-	.is-own:not(.is-groupStart) &
-	{
-		border-start-end-radius: @xf-borderRadiusSmall;
-	}
-
-	.is-own:not(.is-groupEnd) &
-	{
-		border-end-end-radius: @xf-borderRadiusSmall;
-	}
 
 	.message-userContent,
 	.message-body
@@ -1390,13 +2001,6 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 	}
 }
 
-.ussAccMsgr-msgName
-{
-	font-size: @xf-fontSizeSmaller;
-	font-weight: @xf-fontWeightHeavy;
-	margin-bottom: @xf-paddingSmall;
-}
-
 .ussAccMsgr-pendingText
 {
 	white-space: pre-wrap;
@@ -1410,17 +2014,6 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 	gap: @xf-paddingSmall;
 	margin-top: @xf-paddingSmall;
 	font-size: @xf-fontSizeSmallest;
-	color: @xf-textColorMuted;
-
-	.is-own &
-	{
-		color: @xf-textColorAccentContent;
-	}
-
-	.ussAccMsgr-msgTime
-	{
-		color: inherit;
-	}
 }
 
 .ussAccMsgr-ticks
@@ -1434,8 +2027,6 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 
 	.is-seen &
 	{
-		color: @xf-textColorFeature;
-
 		.ussAccMsgr-tickSent { display: none; }
 		.ussAccMsgr-tickSeen { display: inline-block; }
 	}
@@ -1466,18 +2057,6 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 	{
 		color: @xf-textColorMuted;
 	}
-
-	// pointer devices: the actions appear with the bubble's hover / focus; touch keeps them visible
-	@media (hover: hover)
-	{
-		visibility: hidden;
-
-		.ussAccMsgr-msg:hover &,
-		.ussAccMsgr-msg:focus-within &
-		{
-			visibility: visible;
-		}
-	}
 }
 
 .ussAccMsgr-msg .reactionsBar
@@ -1488,25 +2067,38 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 	font-size: @xf-fontSizeSmaller;
 }
 
-.ussAccMsgr-jump
+// ------------------------------------------------ shared chat look: Messenger adjustments
+
+// Messenger bubbles can hold quotes and attachments: a little wider, and the meta keeps its own row under
+// the block content
+.ussAccMsgr .ussAccChat-msg
 {
-	position: absolute;
-	inset-block-end: @xf-paddingLarge;
-	inset-inline-end: @xf-paddingLarge;
-	z-index: 1;
-	border-radius: 50%;
+	max-width: ~"min(80%, 640px)";
+}
 
-	&:not([hidden])
-	{
-		animation: ussAccMsgr-fadeIn @ussAccMsgr-speed ease-out;
-	}
+.ussAccMsgr .ussAccChat-meta
+{
+	justify-content: flex-end;
+}
 
-	.ussAccMsgr-jumpCount
-	{
-		position: absolute;
-		inset-block-start: -(@xf-paddingMedium);
-		inset-inline-end: -(@xf-paddingSmall);
-	}
+// the editor follows the bubble radius (uss_acc_chat.less's @ussAccChat-radius is not visible here); never
+// overflow: hidden on .fr-box, which would clip Froala's popups
+.ussAccMsgr .ussAccChat-composer .fr-toolbar
+{
+	border-start-start-radius: 14px;
+	border-start-end-radius: 14px;
+}
+
+.ussAccMsgr .ussAccChat-composer .fr-wrapper
+{
+	border-end-start-radius: 14px;
+	border-end-end-radius: 14px;
+}
+
+// centred against the circular send button
+.ussAccMsgr .ussAccMsgr-composerBar
+{
+	align-items: center;
 }
 
 // ------------------------------------------------ composer
@@ -1586,7 +2178,8 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 		display: inline-flex;
 	}
 
-	.ussAccMsgr-msg
+	// two classes: out-ranks the .ussAccMsgr .ussAccChat-msg width above
+	.ussAccMsgr .ussAccChat-msg
 	{
 		max-width: 92%;
 	}
@@ -1658,7 +2251,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 		transition: none !important;
 	}
 }]]></template>
-  <template type="public" title="uss_acc_messenger_message" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:comment>USS Accelerator Messenger bubbles (DESIGN.md C2).  As a template: the bubbles of a messenger/<id>/messages
+  <template type="public" title="uss_acc_messenger_message" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator Messenger bubbles (DESIGN.md C2).  As a template: the bubbles of a messenger/<id>/messages
 reply (history, new messages, refreshed bubbles); the bubble macro is also used by uss_acc_messenger.  The body
 is XF's own renderer (bb_code context conversation_message, message_macros::attachments, xf:react, xf:reactions);
 the bubble is a thin layer around message-userContent / message-body / bbWrapper.  Date separators and sender
@@ -1670,9 +2263,10 @@ grouping are added by messenger.js across pages.</xf:comment>
 
 <xf:macro id="bubble" arg-message="!" arg-conversation="!" arg-seenDate="0">
 	<xf:css src="message.less" />
+	<xf:css src="uss_acc_chat.less" />
 	<xf:set var="$isOwn" value="{{ $message.user_id == $xf.visitor.user_id }}" />
 	<xf:set var="$isSeen" value="{{ $isOwn AND $seenDate AND $message.message_date <= $seenDate }}" />
-	<article class="ussAccMsgr-msg js-ussMsgrMsg js-message{{ $isOwn ? ' is-own' : ' is-other' }}{{ $isSeen ? ' is-seen' : '' }}{{ $message.isIgnored() ? ' is-ignored' : '' }}"
+	<article class="ussAccMsgr-msg ussAccChat-msg js-ussMsgrMsg js-message{{ $isOwn ? ' is-own' : ' is-other' }}{{ $isSeen ? ' is-seen' : '' }}{{ $message.isIgnored() ? ' is-ignored' : '' }}"
 		id="ussAccMsgr-{$message.message_id}"
 		data-message-id="{$message.message_id}"
 		data-user-id="{$message.user_id}"
@@ -1680,14 +2274,14 @@ grouping are added by messenger.js across pages.</xf:comment>
 		data-day="{{ date($message.message_date) }}"
 		data-author="{{ $message.User ? $message.User.username : $message.username }}">
 		<xf:if is="!$isOwn">
-			<div class="ussAccMsgr-msgAvatar">
+			<div class="ussAccMsgr-msgAvatar ussAccChat-avatar">
 				<xf:avatar user="{$message.User}" size="xs" defaultname="{$message.username}" />
 			</div>
 		</xf:if>
-		<div class="ussAccMsgr-msgMain">
-			<div class="ussAccMsgr-bubble">
+		<div class="ussAccMsgr-msgMain ussAccChat-main">
+			<div class="ussAccMsgr-bubble ussAccChat-bubble">
 				<xf:if is="!$isOwn">
-					<div class="ussAccMsgr-msgName"><xf:username user="{$message.User}" defaultname="{$message.username}" /></div>
+					<div class="ussAccMsgr-msgName ussAccChat-name"><xf:username user="{$message.User}" defaultname="{$message.username}" /></div>
 				</xf:if>
 
 				<xf:if is="$message.isIgnored()">
@@ -1698,7 +2292,7 @@ grouping are added by messenger.js across pages.</xf:comment>
 					data-lb-id="message-{$message.message_id}"
 					data-lb-caption-title="{{ $message.User ? $message.User.username : $message.username }}"
 					data-lb-caption-desc="{{ date_time($message.message_date) }}">
-					<div class="message-body ussAccMsgr-msgBody">
+					<div class="message-body ussAccMsgr-msgBody ussAccChat-body">
 						{{ bb_code($message.message, 'conversation_message', $message) }}
 					</div>
 					<xf:if is="$message.attach_count">
@@ -1709,11 +2303,11 @@ grouping are added by messenger.js across pages.</xf:comment>
 					</xf:if>
 				</div>
 
-				<div class="ussAccMsgr-msgMeta">
-					<a href="{{ link('direct-messages/replies', $message) }}" class="ussAccMsgr-msgTime u-concealed" rel="nofollow"
+				<div class="ussAccMsgr-msgMeta ussAccChat-meta">
+					<a href="{{ link('direct-messages/replies', $message) }}" class="ussAccMsgr-msgTime ussAccChat-time u-concealed" rel="nofollow"
 						title="{{ date_time($message.message_date)|for_attr }}">{{ time($message.message_date) }}</a>
 					<xf:if is="$isOwn">
-						<span class="ussAccMsgr-ticks js-ussMsgrTicks"
+						<span class="ussAccMsgr-ticks ussAccChat-ticks js-ussMsgrTicks"
 							title="{{ ($isSeen ? phrase('uss_acc_messenger_seen') : phrase('uss_acc_messenger_sent'))|for_attr }}">
 							<xf:fa icon="fa-check" class="ussAccMsgr-tickSent" />
 							<xf:fa icon="fa-check-double" class="ussAccMsgr-tickSeen" />
@@ -1722,7 +2316,7 @@ grouping are added by messenger.js across pages.</xf:comment>
 				</div>
 			</div>
 
-			<div class="ussAccMsgr-msgActions">
+			<div class="ussAccMsgr-msgActions ussAccChat-actions">
 				<xf:react content="{$message}" link="direct-messages/replies/react" list="< .js-message | .js-reactionsList" />
 				<xf:if is="$message.canEdit()">
 					<a href="{{ link('direct-messages/replies/edit', $message) }}" class="ussAccMsgr-msgAction actionBar-action actionBar-action--edit js-ussMsgrOverlay"
@@ -1804,6 +2398,439 @@ grouping are added by messenger.js across pages.</xf:comment>
   <template type="public" title="uss_acc_realtime_js" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
 	<xf:css src="uss_acc_live.less" />
 	<xf:js src="uss/accelerator/realtime.js" min="1" />
+</xf:if>]]></template>
+  <template type="public" title="uss_acc_shout_ban" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:title>{{ phrase('uss_acc_shout_ban_x', {'name': $user.username}) }}</xf:title>
+
+<xf:set var="$activeBan" value="{{ ($ban AND $ban.isActive()) ? $ban : null }}" />
+
+<xf:form action="{{ link('shouts/ban', $shout) }}" ajax="true" class="block">
+	<div class="block-container">
+		<div class="block-body">
+			<xf:if is="$activeBan">
+				<xf:formrow label="{{ phrase('uss_acc_shout_ends') }}">
+					{{ $activeBan.end_date ? date_time($activeBan.end_date) : phrase('never') }}
+				</xf:formrow>
+			</xf:if>
+
+			<xf:radiorow name="length" value="{{ ($activeBan AND $activeBan.end_date) ? 'until' : 'permanent' }}"
+				label="{{ phrase('uss_acc_shout_ban_length') }}">
+
+				<xf:option value="permanent" label="{{ phrase('uss_acc_shout_ban_permanent') }}" />
+				<xf:option value="until" label="{{ phrase('uss_acc_shout_ban_until') }}">
+					<xf:dateinput name="end_date" value="{{ ($activeBan AND $activeBan.end_date) ? date($activeBan.end_date, 'picker') : '' }}" />
+				</xf:option>
+			</xf:radiorow>
+
+			<xf:textboxrow name="reason" value="{$ban.reason}" maxlength="255"
+				label="{{ phrase('uss_acc_shout_ban_reason') }}" />
+		</div>
+		<xf:submitrow icon="save" />
+	</div>
+</xf:form>]]></template>
+  <template type="public" title="uss_acc_shout_bans" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator shoutbox bans (DESIGN.md C3): shouts/bans, for members with the shoutbox "ban"
+permission.  Lifting a ban posts to shouts/lift-ban, which returns here.</xf:comment>
+<xf:title>{{ phrase('uss_acc_shout_bans') }}</xf:title>
+<xf:breadcrumb href="{{ link('shouts') }}">{{ phrase('uss_acc_shoutbox') }}</xf:breadcrumb>
+<xf:head option="metaNoindex"><meta name="robots" content="noindex" /></xf:head>
+
+<xf:if is="$bans is not empty">
+	<div class="block">
+		<div class="block-container">
+			<div class="block-body">
+				<xf:datalist data-xf-init="responsive-data-list">
+					<xf:datarow rowtype="header">
+						<xf:cell>{{ phrase('member') }}</xf:cell>
+						<xf:cell>{{ phrase('uss_acc_shout_banned_by') }}</xf:cell>
+						<xf:cell>{{ phrase('date') }}</xf:cell>
+						<xf:cell>{{ phrase('uss_acc_shout_ends') }}</xf:cell>
+						<xf:cell>{{ phrase('uss_acc_shout_ban_reason') }}</xf:cell>
+						<xf:cell>{{ phrase('action') }}</xf:cell>
+					</xf:datarow>
+					<xf:foreach loop="$bans" value="$ban">
+						<xf:datarow>
+							<xf:cell>{{ username_link($ban.User, true, {'defaultname': phrase('unknown_member')}) }}</xf:cell>
+							<xf:cell>
+								<xf:if is="$ban.BanUser">
+									{{ username_link($ban.BanUser, false) }}
+								<xf:else />
+									{{ phrase('n_a') }}
+								</xf:if>
+							</xf:cell>
+							<xf:cell>{{ date_time($ban.ban_date) }}</xf:cell>
+							<xf:cell>{{ $ban.end_date ? date_time($ban.end_date) : phrase('never') }}</xf:cell>
+							<xf:cell>{$ban.reason}</xf:cell>
+							<xf:cell class="dataList-cell--min">
+								<xf:form action="{{ link('shouts/lift-ban') }}" ajax="true">
+									<input type="hidden" name="user_id" value="{$ban.user_id}" />
+									<xf:button type="submit" class="button--link">{{ phrase('uss_acc_shout_lift_ban') }}</xf:button>
+								</xf:form>
+							</xf:cell>
+						</xf:datarow>
+					</xf:foreach>
+				</xf:datalist>
+			</div>
+		</div>
+		<xf:pagenav page="{$page}" perpage="{$perPage}" total="{$total}"
+			link="shouts/bans"
+			wrapperclass="block-outer block-outer--after" />
+	</div>
+<xf:else />
+	<div class="blockMessage">{{ phrase('uss_acc_shout_no_bans') }}</div>
+</xf:if>]]></template>
+  <template type="public" title="uss_acc_shout_delete" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:title>{{ phrase('uss_acc_shout_delete') }}</xf:title>
+
+<xf:form action="{{ link('shouts/delete', $shout) }}" ajax="true" class="block">
+	<div class="block-container">
+		<div class="block-body">
+			<xf:inforow rowtype="confirm">
+				{{ phrase('uss_acc_shout_delete_confirm') }}
+				<strong>{{ snippet($shout.message, 100, {'stripBbCode': true}) }}</strong>
+			</xf:inforow>
+		</div>
+		<xf:submitrow icon="delete" rowtype="simple" />
+	</div>
+</xf:form>]]></template>
+  <template type="public" title="uss_acc_shoutbox" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator shoutbox (DESIGN.md C3).  Macros only: "shoutbox" is the whole room (used by the
+uss_acc_shoutbox_widget widget and the uss_acc_shoutbox_page page), "composer" its pill composer, "banned" the notice a
+shoutbox-banned member sees instead.  shoutbox.js reads the room's configuration from data-uss-shout and drives every
+js-ussShout* hook below; the look is the shared uss_acc_chat.less plus uss_acc_shoutbox.less (style properties only).
+The scroller is not a live region: new shouts are announced through the polite js-ussShoutAnnounce region only.</xf:comment>
+
+<xf:macro id="shoutbox" arg-params="!" arg-mode="widget" arg-height="0">
+	<xf:css src="uss_acc_chat.less" />
+	<xf:css src="uss_acc_shoutbox.less" />
+	<xf:js src="xf/form.js" min="1" />
+	<xf:js src="uss/accelerator/shoutbox.js" min="1" />
+
+	<div class="ussAccShout ussAccShout--{$mode} ussAccChat ussAccChat--tapActions"
+		data-xf-init="uss-acc-shoutbox"
+		data-uss-shout="{{ $params.cfg|json }}"{{ ($mode == 'widget' AND $height) ? ' style="--ussAccShout-h: ' . $height . 'px"' : '' }}>
+		<div class="ussAccChat-scrollWrap">
+			<div class="ussAccChat-scroll js-ussShoutScroll" role="region" tabindex="0"
+				aria-label="{{ phrase('uss_acc_shoutbox')|for_attr }}"
+				data-xf-init="lightbox"
+				data-message-selector=".js-ussShout"
+				data-lb-id="uss-acc-shoutbox"
+				data-lb-universal="{$xf.options.lightBoxUniversal}">
+				<ol class="ussAccChat-msgs js-ussShoutList">
+					<xf:foreach loop="$params.rows" value="$row">
+						<xf:macro id="uss_acc_shoutbox_items::row" arg-row="{$row}" arg-anchor="{{ $mode == 'page' }}" />
+					</xf:foreach>
+				</ol>
+				<div class="ussAccChat-empty js-ussShoutEmpty"{{ $params.rows ? ' hidden' : '' }}>{{ phrase('uss_acc_shout_no_shouts') }}</div>
+			</div>
+			<div class="ussAccChat-typing js-ussShoutTyping" aria-live="polite"></div>
+			<button type="button" class="ussAccChat-jump js-ussShoutJump" hidden
+				aria-label="{{ phrase('uss_acc_shout_jump_new')|for_attr }}">
+				<xf:fa icon="fa-arrow-down" /><span class="badge badge--highlighted ussAccChat-jumpCount js-ussShoutJumpCount" hidden></span>
+			</button>
+		</div>
+
+		<div class="u-srOnly js-ussShoutAnnounce" role="status" aria-live="polite"></div>
+		<div class="ussAccChat-status js-ussShoutStatus" role="status" hidden>{{ phrase('uss_acc_shout_connecting') }}</div>
+		<div class="ussAccChat-notice js-ussShoutNotice" role="alert" hidden></div>
+		<button type="button" class="button button--link ussAccChat-resume js-ussShoutResume" hidden>{{ phrase('uss_acc_shout_paused_resume') }}</button>
+
+		<xf:if is="$params.canPost">
+			<xf:macro id="composer" arg-params="{$params}" />
+		<xf:elseif is="!$xf.visitor.user_id" />
+			<div class="ussAccChat-guest"><a href="{{ link('login') }}" data-xf-click="overlay">{{ phrase('uss_acc_shout_log_in_to_shout') }}</a></div>
+		</xf:if>
+
+		<template class="js-ussShoutDayTpl"><li class="ussAccChat-day" role="separator"><span class="ussAccChat-dayText"></span></li></template>
+		<template class="js-ussShoutPendingTpl"><li class="ussAccChat-msg is-own is-pending is-groupStart is-groupEnd" aria-busy="true"><div class="ussAccChat-main"><div class="ussAccChat-bubble"><div class="ussAccChat-body"><span class="js-ussShoutPendingText"></span><span class="ussAccChat-meta"><span class="ussAccChat-ticks" title="{{ phrase('uss_acc_shout_sending')|for_attr }}"><xf:fa icon="fa-clock" /></span></span></div></div></div></li></template>
+	</div>
+</xf:macro>
+
+<xf:macro id="composer" arg-params="!">
+	<form action="{{ link('shouts/post') }}" method="post" class="ussAccChat-composer js-ussShoutForm">
+		<div class="ussAccChat-editBar js-ussShoutEditBar" hidden>
+			<xf:fa icon="fa-pen" /> <span>{{ phrase('uss_acc_shout_editing') }}</span>
+			<button type="button" class="ussAccChat-editCancel js-ussShoutEditCancel"
+				aria-label="{{ phrase('cancel')|for_attr }}"><xf:fa icon="fa-times" /></button>
+		</div>
+		<div class="ussAccChat-composerRow">
+			<span class="ussAccChat-tool">
+				<button type="button" class="ussAccChat-toolBtn js-ussShoutSmilies"
+					data-xf-click="menu" aria-expanded="false" aria-haspopup="true"
+					aria-label="{{ phrase('smilies')|for_attr }}"><xf:fa icon="fa-smile" /></button>
+				<div class="menu menu--emoji ussAccChat-smilieMenu" data-menu="menu" aria-hidden="true">
+					<div class="menu-content js-ussShoutSmilieContent"><div class="menu-row">{{ phrase('loading') }}</div></div>
+				</div>
+			</span>
+			<xf:if is="$params.cfg.gif">
+				<span class="ussAccChat-tool">
+					<button type="button" class="ussAccChat-toolBtn js-ussShoutGifs"
+						data-xf-click="menu" aria-expanded="false" aria-haspopup="true"
+						aria-label="{{ phrase('insert_gif')|for_attr }}"><span class="ussAccChat-gifLabel">{{ phrase('uss_acc_shout_gif') }}</span></button>
+					<div class="menu menu--gif ussAccChat-gifMenu" data-menu="menu" aria-hidden="true">
+						<div class="menu-content js-ussShoutGifContent"><div class="menu-row">{{ phrase('loading') }}</div></div>
+					</div>
+				</span>
+			</xf:if>
+			<textarea name="message" rows="1" class="input ussAccChat-input js-ussShoutInput"
+				data-xf-init="textarea-handler user-mentioner emoji-completer" autocomplete="off"
+				placeholder="{{ phrase('uss_acc_shout_write')|for_attr }}"
+				aria-label="{{ phrase('uss_acc_shout_write')|for_attr }}"></textarea>
+			<span class="ussAccChat-count js-ussShoutCount" aria-live="polite" hidden></span>
+			<button type="submit" class="ussAccChat-send js-ussShoutSend" disabled
+				aria-label="{{ phrase('send')|for_attr }}"><xf:fa icon="fa-paper-plane" /></button>
+		</div>
+		<xf:csrf />
+	</form>
+</xf:macro>
+
+<xf:macro id="banned" arg-banEnd="!">
+	<div class="blockMessage blockMessage--error ussAccShout-banned">
+		{{ $banEnd ? phrase('uss_acc_shout_you_are_banned_until_x', {'date': date_time($banEnd)}) : phrase('uss_acc_shout_you_are_banned') }}
+	</div>
+</xf:macro>]]></template>
+  <template type="public" title="uss_acc_shoutbox.less" version_id="1020070" version_string="1.2.0"><![CDATA[// USS Accelerator shoutbox (DESIGN.md C3): the shoutbox-only layer over the shared uss_acc_chat.less.  Every
+// override is scoped with two classes (.ussAccShout .ussAccChat-...), so the load order of the two stylesheets
+// never matters.  Heights: the widget's height option sets --ussAccShout-h inline; on the full page shoutbox.js
+// measures it below the theme's header.
+
+.ussAccShout
+{
+	display: flex;
+	flex-direction: column;
+	height: var(--ussAccShout-h, 420px);
+	min-height: 240px;
+}
+
+// the page's scroller keeps its scroll to itself; a widget's hands it on to the page at its ends
+.ussAccShout--page
+{
+	height: var(--ussAccShout-h, 70vh);
+	min-height: 360px;
+
+	.ussAccChat-scroll
+	{
+		overscroll-behavior: contain;
+	}
+}
+
+.ussAccShout--widget .ussAccChat-scroll
+{
+	overscroll-behavior: auto;
+}
+
+.ussAccShout .ussAccChat-bubble
+{
+	position: relative;
+}
+
+// shouts are short: the time sits on the last text line (the bbWrapper runs inline, the meta floats to the
+// inline end), as in Telegram
+.ussAccShout .ussAccChat-body > .bbWrapper
+{
+	display: inline;
+}
+
+.ussAccShout .ussAccChat-meta
+{
+	float: inline-end;
+	margin-inline-start: 8px;
+	margin-block-start: .35em;
+}
+
+// the actions are an overlay pill on the bubble's top edge (they sit inside the bubble in the markup)
+.ussAccShout .ussAccChat-actions
+{
+	position: absolute;
+	inset-block-start: -14px;
+	inset-inline-end: 4px;
+	z-index: 2;
+	.xf-contentBase();
+	border-radius: 999px;
+	box-shadow: 0 1px 3px fade(@xf-textColor, 25%);
+	padding: 2px 4px;
+
+	// core's reaction link loses its action bar box
+	.actionBar-action
+	{
+		margin: 0;
+		padding: 4px 6px;
+		border: 0;
+	}
+}
+
+// inside an own (accented) bubble the pill's links keep the pill's colours, not the accented link colour
+// (one class more than the shared .is-own .ussAccChat-bubble link rule)
+.ussAccShout .ussAccChat-bubble .ussAccChat-actions a:not(.button):not(.u-concealed)
+{
+	color: @xf-textColorMuted;
+
+	&:hover,
+	&:focus-visible
+	{
+		color: @xf-textColor;
+	}
+}
+
+// a shout that left the server window while the list was being reconciled
+.ussAccShout .ussAccChat-msg.is-stale
+{
+	opacity: .55;
+}
+
+// narrow containers (sidebar widgets, phones): smaller avatars and tools, wider bubbles
+.ussAccShout.is-narrow
+{
+	.ussAccChat-avatar .avatar
+	{
+		width: 24px;
+		height: 24px;
+	}
+
+	.ussAccChat-toolBtn
+	{
+		width: 32px;
+		height: 32px;
+	}
+
+	.ussAccChat-msg
+	{
+		max-width: 92%;
+	}
+}
+
+.p-body-sidebar .ussAccShout
+{
+	.ussAccChat-scroll
+	{
+		padding-inline: @xf-paddingSmall;
+	}
+}
+
+.ussAccShout-banned
+{
+	margin: 0;
+}]]></template>
+  <template type="public" title="uss_acc_shoutbox_items" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator shoutbox items (DESIGN.md C3).  As a template: the shouts of a shouts/sync, shouts/post or
+shouts/<id>/edit reply, each a complete group of one (groupStart and groupEnd set, no day pill, no id attribute):
+shoutbox.js regroups the list, adds day pills and anchors after every insert.  The "row" macro is the initial
+render (day pill, grouping and page-mode anchor decided by ShoutRepository::decorate with the same rule).  The
+body is XF's own renderer (bb_code context uss_acc_shout, whose rule set the add-on cuts to b i u s url img user),
+xf:react and xf:reactions; the action controls sit inside the bubble (an overlay pill in the shoutbox).</xf:comment>
+<xf:foreach loop="$shouts" value="$shout">
+	<xf:macro id="shout" arg-shout="{$shout}" />
+</xf:foreach>
+
+<xf:macro id="row" arg-row="!" arg-anchor="{{ false }}">
+	<xf:if is="$row.dayStart">
+		<xf:set var="$dayKey" value="{{ $row.shout.getDayKey() }}" />
+		<li class="ussAccChat-day" role="separator"><span class="ussAccChat-dayText"><xf:if is="$dayKey == date($xf.time, 'Y-m-d')">{{ phrase('uss_acc_shout_today') }}<xf:elseif is="$dayKey == date($xf.time - 86400, 'Y-m-d')" />{{ phrase('uss_acc_shout_yesterday') }}<xf:else />{{ date($row.shout.shout_date) }}</xf:if></span></li>
+	</xf:if>
+	<xf:macro id="shout"
+		arg-shout="{$row.shout}"
+		arg-groupStart="{$row.groupStart}"
+		arg-groupEnd="{$row.groupEnd}"
+		arg-anchor="{$anchor}" />
+</xf:macro>
+
+<xf:macro id="shout" arg-shout="!" arg-groupStart="1" arg-groupEnd="1" arg-anchor="{{ false }}">
+	<xf:set var="$isOwn" value="{{ $shout.isOwn() }}" />
+	<li class="ussAccChat-msg js-ussShout {{ $isOwn ? 'is-own' : 'is-other' }}{{ $groupStart ? ' is-groupStart' : '' }}{{ $groupEnd ? ' is-groupEnd' : '' }}"
+		{{ $anchor ? 'id="shout-' . $shout.shout_id . '"' : '' }}
+		data-id="{$shout.shout_id}"
+		data-v="{$shout.ver}"
+		data-e="{$shout.edit_date}"
+		data-user-id="{$shout.user_id}"
+		data-username="{$shout.username}"
+		data-date="{$shout.shout_date}"
+		data-day="{{ $shout.getDayKey() }}"
+		data-day-label="{{ date($shout.shout_date) }}"{{ $shout.canEdit() ? ' data-can-edit="1"' : '' }}>
+		<xf:if is="!$isOwn">
+			<div class="ussAccChat-avatar"><xf:avatar user="{$shout.User}" size="xs" defaultname="{$shout.username}" /></div>
+		</xf:if>
+		<div class="ussAccChat-main">
+			<div class="ussAccChat-bubble">
+				<xf:if is="!$isOwn">
+					<div class="ussAccChat-name"><xf:username user="{$shout.User}" defaultname="{$shout.username}" rich="true" /></div>
+				</xf:if>
+				<div class="ussAccChat-body lbContainer js-lbContainer" dir="auto"
+					data-lb-id="shout-{$shout.shout_id}"
+					data-lb-caption-title="{$shout.username}"
+					data-lb-caption-desc="{{ date_time($shout.shout_date) }}">
+					{{ bb_code($shout.message, 'uss_acc_shout', $shout) }}
+					<span class="ussAccChat-meta">
+						<xf:if is="$shout.edit_date"><span class="ussAccChat-edited">{{ phrase('uss_acc_shout_edited') }}</span></xf:if>
+						<time class="ussAccChat-time" datetime="{{ date($shout.shout_date, 'c') }}"
+							title="{{ date_time($shout.shout_date)|for_attr }}">{{ time($shout.shout_date) }}</time>
+					</span>
+				</div>
+				<div class="ussAccChat-actions" role="group" aria-label="{{ phrase('uss_acc_shout_actions')|for_attr }}">
+					<xf:if is="$shout.canMention()">
+						<button type="button" class="ussAccChat-action" data-shout-action="mention"
+							aria-label="{{ phrase('reply')|for_attr }}"><xf:fa icon="fa-reply" /></button>
+					</xf:if>
+					<span class="js-ussShoutReact"><xf:react content="{$shout}" link="shouts/react" list="< .js-ussShout | .js-reactionsList" /></span>
+					<xf:if is="$shout.canEdit()">
+						<button type="button" class="ussAccChat-action" data-shout-action="edit"
+							aria-label="{{ phrase('edit')|for_attr }}"><xf:fa icon="fa-pen" /></button>
+					</xf:if>
+					<xf:if is="$shout.canDelete()">
+						<a href="{{ link('shouts/delete', $shout) }}" class="ussAccChat-action js-ussShoutOverlay" data-shout-action="delete"
+							data-xf-click="overlay" data-cache="false"
+							aria-label="{{ phrase('delete')|for_attr }}"><xf:fa icon="fa-trash-alt" /></a>
+					</xf:if>
+					<xf:if is="$shout.canReport()">
+						<a href="{{ link('shouts/report', $shout) }}" class="ussAccChat-action js-ussShoutOverlay" data-shout-action="report"
+							data-xf-click="overlay" data-cache="false"
+							aria-label="{{ phrase('report_verb')|for_attr }}"><xf:fa icon="fa-flag" /></a>
+					</xf:if>
+					<xf:if is="$shout.canBan()">
+						<a href="{{ link('shouts/ban', $shout) }}" class="ussAccChat-action js-ussShoutOverlay" data-shout-action="ban"
+							data-xf-click="overlay" data-cache="false"
+							aria-label="{{ phrase('uss_acc_shout_ban')|for_attr }}"><xf:fa icon="fa-ban" /></a>
+					</xf:if>
+				</div>
+			</div>
+			<div class="reactionsBar js-reactionsList{{ $shout.reactions ? ' is-active' : '' }}">
+				<xf:reactions content="{$shout}" link="shouts/reactions" />
+			</div>
+		</div>
+	</li>
+</xf:macro>]]></template>
+  <template type="public" title="uss_acc_shoutbox_page" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator shoutbox page (DESIGN.md C3): shouts/ (ShoutController::actionIndex).  shoutbox.js sizes the
+room to the viewport below the theme's header (--ussAccShout-h); shouts carry #shout-<id> anchors here only.</xf:comment>
+<xf:title>{{ phrase('uss_acc_shoutbox') }}</xf:title>
+<xf:head option="metaNoindex"><meta name="robots" content="noindex" /></xf:head>
+
+<xf:if is="$canManageBans">
+	<xf:pageaction>
+		<xf:button href="{{ link('shouts/bans') }}" fa="fa-ban">{{ phrase('uss_acc_shout_bans') }}</xf:button>
+	</xf:pageaction>
+</xf:if>
+
+<div class="block">
+	<div class="block-container">
+		<div class="block-body">
+			<xf:if is="$params">
+				<xf:macro id="uss_acc_shoutbox::shoutbox" arg-params="{$params}" arg-mode="page" />
+			<xf:else />
+				<xf:macro id="uss_acc_shoutbox::banned" arg-banEnd="{$banEnd}" />
+			</xf:if>
+		</div>
+	</div>
+</div>]]></template>
+  <template type="public" title="uss_acc_shoutbox_widget" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator shoutbox widget (DESIGN.md C3), rendered by USS\Accelerator\Widget\Shoutbox in XF's own
+widget block markup, so any widget position or page node (xf:widget key) can hold it.  On the full shoutbox page
+the widget hides itself: one room per page keeps ids, handlers and the subscription single.</xf:comment>
+<xf:if is="$xf.reply.template != 'uss_acc_shoutbox_page'">
+	<div class="block"{{ widget_data($widget) }}>
+		<div class="block-container">
+			<h3 class="block-minorHeader"><a href="{{ link('shouts') }}">{$title}</a></h3>
+			<div class="block-body">
+				<xf:if is="$params">
+					<xf:macro id="uss_acc_shoutbox::shoutbox" arg-params="{$params}" arg-mode="widget" arg-height="{$height}" />
+				<xf:else />
+					<xf:macro id="uss_acc_shoutbox::banned" arg-banEnd="{$banEnd}" />
+				</xf:if>
+			</div>
+		</div>
+	</div>
 </xf:if>]]></template>
   <template type="public" title="uss_acc_spa_frame" version_id="1000070" version_string="1.0.0"><![CDATA[<xf:comment>uss-acc-page-container-region-sha256: 40d26d2e09c9f7971cabce96ae908988c35499f0f18e5a0127ab4ca39524fb98 (XenForo 2.3.14)
 USS Accelerator SPA frame (Feature B). The block from the container_breadcrumb_top_above ad to the container_breadcrumb_bottom_below ad is a copy of the public PAGE_CONTAINER (XenForo 2.3.14) .p-body-inner region without the notices; local macros are called as PAGE_CONTAINER::..., and each ad position is wrapped in the same data-uss-ad element the uss_acc_spa_ad_slots modification adds to PAGE_CONTAINER. Rendered by USS\Accelerator\Spa\Frame with the params Pub\App::renderPageHtml passes to PAGE_CONTAINER.
