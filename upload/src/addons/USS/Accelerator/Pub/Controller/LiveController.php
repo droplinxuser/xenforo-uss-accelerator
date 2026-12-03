@@ -23,7 +23,7 @@ use function count;
 
 /**
  * C2 live HTML, rendered per viewer.  Route: prefix uss-acc, sub_name live, format "live/", so
- *   POST uss-acc/live/post        (post_id or post_ids "1,2,3" [+ thread_id, mark_read]: up to 20 posts
+ *   POST uss-acc/live/post        (post_id or post_ids "1,2,3" [+ thread_id, mark_read, page_last]: up to 20 posts
  *                                 of one thread, or thread_id + after_date [+ after_id]: catch-up
  *                                 ids) -> actionPost
  *   POST uss-acc/live/dm-message  (message_id[, mark_read], or conversation_id + after_date
@@ -170,6 +170,9 @@ class LiveController extends AbstractController
 	 * threads/new-posts did): the thread is marked read up to the newest rendered post's date, never
 	 * backwards, and alerts about the rendered posts are marked read (ThreadController::
 	 * getNewPostsReplyInternal()).  JSON param mark_read:true when the read date moved.
+	 *
+	 * page_last (1.2.2, live inserts): posts on a later page than that post are left out; JSON param
+	 * beyond lists their ids (ussAccBeyondPage()).
 	 */
 	protected function ussAccPostBatch(string $raw): AbstractReply
 	{
@@ -237,10 +240,15 @@ class LiveController extends AbstractController
 		}
 
 		$gone = array_values(array_diff_key($ids, $posts));
+		$beyond = $thread ? $this->ussAccBeyondPage($posts, $thread, $this->filter('page_last', 'uint')) : [];
 		if (!$posts)
 		{
 			$reply = $this->message('');
 			$reply->setJsonParam('gone', $gone);
+			if ($beyond)
+			{
+				$reply->setJsonParam('beyond', $beyond);
+			}
 
 			return $this->ussAccPrivate($reply);
 		}
@@ -281,12 +289,57 @@ class LiveController extends AbstractController
 			'post_ids' => array_map('intval', array_keys($posts)),
 			'gone' => $gone,
 		]);
+		if ($beyond)
+		{
+			$reply->setJsonParam('beyond', $beyond);
+		}
 		if ($marked)
 		{
 			$reply->setJsonParam('mark_read', true);
 		}
 
 		return $this->ussAccPrivate($reply);
+	}
+
+	/**
+	 * page_last (a live insert: the newest post the page shows): the posts that belong to a later page
+	 * than that one by XF's own paging (position / messagesPerPage, as thread_view pages them) are taken
+	 * out of $posts, so they are neither rendered nor marked read, and their ids are returned.  The client
+	 * then stops growing the page past its size and shows XF's notice linking them.  One primary-key read
+	 * at most (none when the anchor is in the batch); nothing without page_last (re-renders, older clients).
+	 *
+	 * @param array<int, Post> $posts
+	 *
+	 * @return list<int>
+	 */
+	protected function ussAccBeyondPage(array &$posts, Thread $thread, int $pageLast): array
+	{
+		if (!$pageLast || !$posts)
+		{
+			return [];
+		}
+
+		/** @var Post|null $anchor */
+		$anchor = $posts[$pageLast] ?? $this->em()->find(Post::class, $pageLast);
+		if (!$anchor || (int) $anchor->thread_id !== (int) $thread->thread_id)
+		{
+			return [];
+		}
+
+		$perPage = max(1, (int) $this->options()->messagesPerPage);
+		$lastPage = intdiv((int) $anchor->position, $perPage);
+
+		$beyond = [];
+		foreach ($posts AS $id => $post)
+		{
+			if (intdiv((int) $post->position, $perPage) > $lastPage)
+			{
+				$beyond[] = (int) $id;
+				unset($posts[$id]);
+			}
+		}
+
+		return $beyond;
 	}
 
 	/**
