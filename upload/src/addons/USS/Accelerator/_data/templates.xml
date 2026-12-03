@@ -663,6 +663,17 @@
 	place-items: center;
 	cursor: pointer;
 
+	// an xf:button send (the Messenger's) also carries core's .button / .button--primary / .button--iconOnly rules,
+	// whose 80px primary minimum width outranks one class and stretched the circle into an oval
+	&.button,
+	&.button.button--primary,
+	&.button.button--iconOnly
+	{
+		width: 40px;
+		min-width: 0;
+		padding: 0;
+	}
+
 	& when (@rtl)
 	{
 		.fa-paper-plane
@@ -2606,7 +2617,7 @@ The scroller is not a live region: new shouts are announced through the polite j
 		{{ $banEnd ? phrase('uss_acc_shout_you_are_banned_until_x', {'date': date_time($banEnd)}) : phrase('uss_acc_shout_you_are_banned') }}
 	</div>
 </xf:macro>]]></template>
-  <template type="public" title="uss_acc_shoutbox.less" version_id="1020070" version_string="1.2.0"><![CDATA[// USS Accelerator shoutbox (DESIGN.md C3): the shoutbox-only layer over the shared uss_acc_chat.less.  Every
+  <template type="public" title="uss_acc_shoutbox.less" version_id="1020170" version_string="1.2.1"><![CDATA[// USS Accelerator shoutbox (DESIGN.md C3): the shoutbox-only layer over the shared uss_acc_chat.less.  Every
 // override is scoped with two classes (.ussAccShout .ussAccChat-...), so the load order of the two stylesheets
 // never matters.  Heights: the widget's height option sets --ussAccShout-h inline; on the full page shoutbox.js
 // measures it below the theme's header.
@@ -2666,6 +2677,20 @@ The scroller is not a live region: new shouts are announced through the polite j
 	border-radius: 999px;
 	box-shadow: 0 1px 3px fade(@xf-textColor, 25%);
 	padding: 2px 4px;
+	// sized by its icons, not by the bubble it sits in: on a short shout the bubble is narrower than the pill
+	width: max-content;
+	white-space: nowrap;
+	align-items: center;
+
+	.ussAccChat-action,
+	.actionBar-action
+	{
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		line-height: 1;
+		border-radius: 999px;
+	}
 
 	// core's reaction link loses its action bar box
 	.actionBar-action
@@ -2673,6 +2698,33 @@ The scroller is not a live region: new shouts are announced through the polite j
 		margin: 0;
 		padding: 4px 6px;
 		border: 0;
+	}
+
+	.js-ussShoutReact
+	{
+		display: contents;
+	}
+
+	// touch: the reaction link gets the same tap target as the other actions
+	@media (pointer: coarse)
+	{
+		.actionBar-action
+		{
+			min-width: 36px;
+			min-height: 36px;
+		}
+	}
+
+	// an icon-only pill like its other actions: the reaction's name ("Like", or the chosen reaction) stays for
+	// screen readers
+	.reaction-text
+	{
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
 	}
 }
 

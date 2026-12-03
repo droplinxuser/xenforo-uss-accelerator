@@ -12,6 +12,12 @@ Fixes:
   menu's full height (core's 250px scroller), so XF opens the menu above the composer when there is no room below.
 - **A failed smilie or GIF menu load left "Loading" showing.** The reason (for example XF's "GIPHY integration is
   not currently available" when the server cannot reach GIPHY) now shows inside the menu, and the next open retries.
+- **Shout action pill broke on short shouts.** The hover pill sat inside the bubble and took its width, so on a
+  short shout the reaction link's "Like" label wrapped one letter per line and stretched every button. The pill is
+  now sized by its icons, its buttons are centred on one line, the reaction link is icon-only like the other actions
+  (its name stays for screen readers), and on touch screens it has the same 36px tap target.
+- **Messenger send button was an oval.** As an `xf:button` it also carried core's primary button rules, whose 80px
+  minimum width outranked the chat style; the send button is a 40px circle again.
 
 ## 1.2.0 (2026-12-03)
 
