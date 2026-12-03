@@ -154,7 +154,10 @@ session and permissions, so nothing leaves PHP without the viewer's own permissi
 without live UI run no extra queries.
 
 - **Live threads** (`ussAccLiveThreads`). On a thread's last page, new replies appear without a
-  reload: `POST uss-acc/live/post` renders them by the ids the event carries. Whenever the page could
+  reload: `POST uss-acc/live/post` renders them by the ids the event carries. The last page stops at
+  the thread's page size (XF's messages per page, by post position): later replies show XF's
+  "Messages have been posted" notice linking the next page. A reply that lands below the part of the
+  page being read shows a "New replies below" button. Whenever the page could
   have missed events (its first subscription after the page was rendered, a back/forward page from
   the SPA cache, a reconnect, a channel resubscribed on a live connection) it asks the same route for
   the thread's post ids from 60 s before the newest post shown and renders the ones it lacks, so a
@@ -190,7 +193,7 @@ without live UI run no extra queries.
 - **Live notifications** (`ussAccLiveToast`, `ussAccLiveToastPosition`, `ussAccLiveToastDuration`,
   `ussAccLiveToastAvatar`, `ussAccLiveSound`, `ussAccLiveDesktop`). A new alert shows a toast in the
   visible tab, rendered with XF's own alerts popup template (`POST uss-acc/live/alert`, at most once
-  per 10 s). It marks nothing viewed or read. Toasts avoid sticky headers, the cookie notice and
+  per 5 s; alerts that arrive together stack, up to 3 toasts). It marks nothing viewed or read. Toasts avoid sticky headers, the cookie notice and
   composer buttons; no toast for an alert about a post the page is inserting live. Sound and desktop
   notifications are off by default.
 - **Messenger** (`ussAccMessenger`: `realtime` = on when realtime is on (default), `always`, `off`;

@@ -662,8 +662,8 @@ client publications (`Publication.info.conn_info`) and presence entries (`Client
 - **Counts:** on a `counts` event with a new `alert_id`, the leader tab updates the badges (exists).
 - **Toast:** the leader tab fetches the newest unviewed alerts through `POST uss-acc/live/alert` (core
   `account_alerts_popup` template; unlike XF's `account/alerts-popup` it marks nothing viewed or read, so
-  the alerts badge keeps its count), once per burst and at most once every 10 s, and shows an XF
-  flash-style toast with the newest alert (`ussAccLiveToast`, default on).
+  the alerts badge keeps its count), at most once every 5 s, and shows an XF flash-style toast for every
+  alert claimed since the previous fetch (the newest 3 at most, oldest first; `ussAccLiveToast`, default on).
 - **Optional extras:**
   - a sound (`ussAccLiveSound`, default off);
   - a desktop Notification when the tab is hidden and the user has granted permission

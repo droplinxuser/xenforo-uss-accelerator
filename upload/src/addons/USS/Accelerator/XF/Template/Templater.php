@@ -2,6 +2,7 @@
 
 namespace USS\Accelerator\XF\Template;
 
+use USS\Accelerator\Entity\Shout;
 use USS\Accelerator\RenderCache;
 use XF\Entity\ConversationMessage;
 use XF\Entity\Post;
@@ -11,8 +12,8 @@ use function array_diff_key, array_key_exists, array_keys, array_merge, array_re
 
 /**
  * DESIGN.md A6: post body render cache hook (and, since 1.1.0, direct message bodies in the
- * 'conversation_message' context, C2). See USS\Accelerator\RenderCache for the key recipe and the
- * list of viewer-dependent inputs.
+ * 'conversation_message' context, C2, and since 1.2.2 shout bodies in the 'uss_acc_shout' context,
+ * C3). See USS\Accelerator\RenderCache for the key recipe and the list of viewer-dependent inputs.
  *
  * Side effects are captured as everything the render requested, not as the change against what was
  * already on the page: includeCss/includeJs are cleared for the render and merged back afterwards,
@@ -41,6 +42,11 @@ class Templater extends XFCP_Templater
 					$context === 'conversation_message'
 					&& $content instanceof ConversationMessage
 					&& RenderCache::messagesActive()
+				)
+				|| (
+					$context === 'uss_acc_shout'
+					&& $content instanceof Shout
+					&& RenderCache::shoutsActive()
 				)
 			)
 			|| $type !== 'html'

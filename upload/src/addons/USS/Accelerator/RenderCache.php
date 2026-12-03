@@ -4,6 +4,7 @@ namespace USS\Accelerator;
 
 use Psr\Cache\CacheItemInterface;
 use Symfony\Component\Cache\Adapter\AdapterInterface;
+use USS\Accelerator\Entity\Shout;
 use USS\Accelerator\XF\Template\Templater as AccTemplater;
 use XF\Entity\ConversationMessage;
 use XF\Entity\Post;
@@ -38,6 +39,19 @@ use function array_flip, array_intersect_key, array_keys, array_unique, array_va
  *  - the tag whitelist is checked against the 'conversation_message' rule set;
  *  - only in requests whose controller recorded its messages with recordMessages() (the Messenger,
  *    one batched fetch); the core conversation view renders through core as before.
+ *
+ * Shouts (context 'uss_acc_shout', 1.2.2, C3): the room's initial render (ShoutRepository::
+ * getViewParams, widget and shouts/ page) records its window with recordShouts(), one batched fetch.
+ * Read from Entity/Shout.php getBbCodeRenderOptions and Listener/Shoutbox.php bbCodeRules:
+ *  - attachments are always empty, viewAttachments is always false and unfurls are off
+ *    (allowUnfurl false): no "va", "cv" or "uf" parts, and an unfurl="true" option never looks
+ *    anything up;
+ *  - the rule set is cut to PreparerService::ALLOWED_TAGS (b i u s url img user): no [quote]
+ *    ("ig") and no [media] ("tp"); the whitelist is checked against the 'uss_acc_shout' rule set;
+ *  - per-shout parts: "ct" = "sh", the shout id, edit_date, the message hash and the author's
+ *    isLinkTrusted() ("lt"), as for posts;
+ *  - only in requests that called recordShouts(); a sync, post or edit reply (a POST, never
+ *    cached) renders through core as before.
  *
  * ======================================================================================
  * Viewer-dependent inputs of the core HTML BB code render, and how the key covers each
@@ -202,6 +216,16 @@ final class RenderCache
 	 */
 	private static bool $messagesActive = false;
 
+	/**
+	 * Shouts recorded by the room's initial render (recordShouts()), same batch.
+	 *
+	 * @var array<int, Shout>
+	 */
+	private static array $batchShouts = [];
+
+	/** Shout bodies are only cached in requests that called recordShouts() (see $messagesActive). */
+	private static bool $shoutsActive = false;
+
 	private static bool $batchDone = false;
 
 	/** @var array<string, CacheItemInterface> */
@@ -335,6 +359,43 @@ final class RenderCache
 	}
 
 	/**
+	 * The room's initial render (ShoutRepository::getViewParams): remember the shouts about to be
+	 * rendered so the first body render fetches every entry with one getItems().
+	 *
+	 * @param iterable<Shout> $shouts
+	 */
+	public static function recordShouts(iterable $shouts): void
+	{
+		if (!self::isEnabled())
+		{
+			return;
+		}
+
+		self::$shoutsActive = true;
+
+		foreach ($shouts AS $shout)
+		{
+			if ($shout instanceof Shout && $shout->shout_id)
+			{
+				self::$batchShouts[$shout->shout_id] = $shout;
+			}
+		}
+
+		if (self::$batchShouts)
+		{
+			self::$batchDone = false;
+		}
+	}
+
+	/**
+	 * True once the room recorded its shouts in this request (see $shoutsActive).
+	 */
+	public static function shoutsActive(): bool
+	{
+		return self::$shoutsActive;
+	}
+
+	/**
 	 * True once the Messenger recorded its messages in this request (see $messagesActive).
 	 */
 	public static function messagesActive(): bool
@@ -343,7 +404,7 @@ final class RenderCache
 	}
 
 	/**
-	 * @param Post|ConversationMessage $content
+	 * @param Post|ConversationMessage|Shout $content
 	 *
 	 * @return array{key: string, entry: array|null, other: array|null}|null null = not cacheable,
 	 *         render through core; "other" = a stored entry of the other lightbox variant
@@ -365,7 +426,7 @@ final class RenderCache
 			return null;
 		}
 
-		if (!self::$batchDone && (self::$batchPosts || self::$batchMessages))
+		if (!self::$batchDone && (self::$batchPosts || self::$batchMessages || self::$batchShouts))
 		{
 			self::prefetchBatch($templater);
 		}
@@ -611,11 +672,12 @@ final class RenderCache
 		self::$batchDone = true;
 		$posts = self::$batchPosts;
 		self::$batchPosts = [];
-		if (self::$batchMessages)
+		if (self::$batchMessages || self::$batchShouts)
 		{
-			// separate arrays: a post and a direct message may share an id
-			$posts = [...array_values($posts), ...array_values(self::$batchMessages)];
+			// separate arrays: a post, a direct message and a shout may share an id
+			$posts = [...array_values($posts), ...array_values(self::$batchMessages), ...array_values(self::$batchShouts)];
 			self::$batchMessages = [];
+			self::$batchShouts = [];
 		}
 
 		$keys = [];
@@ -714,7 +776,7 @@ final class RenderCache
 	}
 
 	/**
-	 * @param Post|ConversationMessage $post
+	 * @param Post|ConversationMessage|Shout $post
 	 *
 	 * @return string|null null = this call is not cacheable
 	 */
@@ -729,6 +791,11 @@ final class RenderCache
 		{
 			$id = (int) $post->post_id;
 			$memoKey = $id;
+		}
+		else if ($post instanceof Shout)
+		{
+			$id = (int) $post->shout_id;
+			$memoKey = 's' . $id;
 		}
 		else
 		{
@@ -765,10 +832,15 @@ final class RenderCache
 	/**
 	 * Key for a post body, or a direct message body (see the class docblock for how it differs).
 	 *
-	 * @param Post|ConversationMessage $content
+	 * @param Post|ConversationMessage|Shout $content
 	 */
 	private static function buildKey(Entity $content, string $bbCode, array $options, string $global): ?string
 	{
+		if ($content instanceof Shout)
+		{
+			return self::buildShoutKey($content, $bbCode, $options, $global);
+		}
+
 		$isMessage = $content instanceof ConversationMessage;
 
 		if (!self::tagsAllowed($bbCode, $isMessage ? 'conversation_message' : 'post'))
@@ -913,6 +985,44 @@ final class RenderCache
 	}
 
 	/**
+	 * Key for a shout body (see the class docblock): no attachments, unfurls, quotes or media in the
+	 * shout rule set, so only the content parts and the author's link trust remain.
+	 */
+	private static function buildShoutKey(Shout $shout, string $bbCode, array $options, string $global): ?string
+	{
+		if (!self::tagsAllowed($bbCode, 'uss_acc_shout'))
+		{
+			return null;
+		}
+
+		$optionsPart = self::normalise($options);
+		if ($optionsPart === false)
+		{
+			return null;
+		}
+
+		$author = $shout->User;
+		$parts = [
+			'g' => $global,
+			'ct' => 'sh',
+			'id' => (int) $shout->shout_id,
+			'ed' => (int) $shout->edit_date,
+			'm' => hash('xxh128', $bbCode),
+			'op' => $optionsPart,
+			'lt' => ($author && $author->isLinkTrusted()) ? 1 : 0,
+		];
+
+		$json = json_encode($parts);
+		if ($json === false)
+		{
+			// invalid UTF-8 somewhere in the parts: not cached (see buildKey)
+			return null;
+		}
+
+		return self::KEY_PREFIX . sha1($json);
+	}
+
+	/**
 	 * Request-wide key parts, computed once per templater (a second templater in the same request
 	 * may use another style or language). The probe re-checks the parts a templater or the request
 	 * can switch later (setStyle()/setLanguage(), \XF::asVisitor()).
@@ -1045,8 +1155,8 @@ final class RenderCache
 	}
 
 	/**
-	 * Every BB code tag the context's rule set ('post' or 'conversation_message') knows must be in
-	 * the whitelist.
+	 * Every BB code tag the context's rule set ('post', 'conversation_message' or 'uss_acc_shout')
+	 * knows must be in the whitelist.
 	 */
 	private static function tagsAllowed(string $bbCode, string $context = 'post'): bool
 	{

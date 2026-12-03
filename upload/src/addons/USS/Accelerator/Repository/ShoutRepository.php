@@ -8,6 +8,7 @@ use USS\Accelerator\Finder\ShoutFinder;
 use USS\Accelerator\Realtime\Config;
 use USS\Accelerator\Realtime\Publisher;
 use USS\Accelerator\Realtime\Tokens;
+use USS\Accelerator\RenderCache;
 use XF\Entity\User;
 use XF\Mvc\Entity\Repository;
 use XF\Repository\ReactionRepository;
@@ -94,6 +95,8 @@ class ShoutRepository extends Repository
 		'uss_acc_shout_sending' => [],
 		'uss_acc_shout_slow_down' => [],
 		'uss_acc_live_x_is_typing' => ['name' => '{name}'],
+		'uss_acc_live_x_and_y_are_typing' => ['name1' => '{name1}', 'name2' => '{name2}'],
+		'uss_acc_live_x_y_and_z_are_typing' => ['name1' => '{name1}', 'name2' => '{name2}', 'name3' => '{name3}'],
 		'uss_acc_live_x_are_typing' => ['names' => '{names}'],
 		'uss_acc_live_several_typing' => [],
 	];
@@ -233,9 +236,11 @@ class ShoutRepository extends Repository
 	 * every change, shoutbox.js regroup): a shout continues the group of the previous one when it is by
 	 * the same member, on the same day (visitor timezone) and less than GROUP_GAP seconds later.
 	 *
+	 * `day` is that day key (Shout::getDayKey()), so the row macro does not format it again.
+	 *
 	 * @param list<Shout> $ascending
 	 *
-	 * @return list<array{shout: Shout, groupStart: bool, groupEnd: bool, dayStart: bool}>
+	 * @return list<array{shout: Shout, groupStart: bool, groupEnd: bool, dayStart: bool, day: string}>
 	 */
 	public function decorate(array $ascending): array
 	{
@@ -261,8 +266,51 @@ class ShoutRepository extends Repository
 				'groupStart' => $i === 0 || !$same($i - 1, $i),
 				'groupEnd' => $i === $count - 1 || !$same($i, $i + 1),
 				'dayStart' => $i === 0 || $days[$i - 1] !== $days[$i],
+				'day' => $days[$i],
 			];
 		}
+
+		return $rows;
+	}
+
+	/**
+	 * Adds `author` to the rows (null for the visitor's own shouts): the avatar and the name link exactly as the
+	 * shout macro's xf:avatar and xf:username render them (the same template functions and arguments),
+	 * rendered once per author and name instead of once per shout.  A window holds dozens of shouts by a
+	 * handful of members.  Built right before the room renders (getViewParams), with the templater that
+	 * renders it.
+	 *
+	 * @param list<array{shout: Shout}> $rows
+	 *
+	 * @return list<array>
+	 */
+	protected function addAuthorHtml(array $rows): array
+	{
+		$templater = $this->app()->templater();
+		$memo = [];
+		foreach ($rows AS &$row)
+		{
+			/** @var Shout $shout */
+			$shout = $row['shout'];
+			if ($shout->isOwn())
+			{
+				// own shouts show neither (the macro's isOwn)
+				$row['author'] = null;
+				continue;
+			}
+
+			$key = $shout->user_id . '|' . $shout->username;
+			if (!isset($memo[$key]))
+			{
+				$user = $shout->User;
+				$memo[$key] = [
+					'avatar' => $templater->func('avatar', [$user, 'xs', false, ['defaultname' => $shout->username]]),
+					'name' => $templater->func('username_link', [$user, true, ['defaultname' => $shout->username]]),
+				];
+			}
+			$row['author'] = $memo[$key];
+		}
+		unset($row);
 
 		return $rows;
 	}
@@ -366,14 +414,16 @@ class ShoutRepository extends Repository
 	}
 
 	/**
-	 * Everything the shoutbox macro needs for the visitor: rows, the composer flag and the client config
-	 * (data-uss-shout).  The revision is read BEFORE the window, so a change committed in between makes
-	 * the boot sync answer in full instead of short-circuiting past it.  Guests get identical output
-	 * (no token, no user id, no ignore list).
+	 * Everything the shoutbox macro needs for the visitor: rows, the composer flag, the client config
+	 * (data-uss-shout) and the default reaction (the room's action controls template, whose reaction
+	 * trigger is the one xf:react renders for a shout the visitor has not reacted to).  The revision is
+	 * read BEFORE the window, so a change committed in between makes the boot sync answer in full
+	 * instead of short-circuiting past it.  Guests get identical output (no token, no user id, no ignore
+	 * list).
 	 *
 	 * @param string $mode 'widget' or 'page'
 	 *
-	 * @return array{rows: list<array>, canPost: bool, cfg: array<string, mixed>, maxLength: int}
+	 * @return array{rows: list<array>, canPost: bool, cfg: array<string, mixed>, maxLength: int, reaction: array}
 	 */
 	public function getViewParams(string $mode): array
 	{
@@ -385,6 +435,8 @@ class ShoutRepository extends Repository
 
 		$rev = $this->getRev();
 		$shouts = $this->getWindow($visitor);
+		// the bodies come from the render cache with one batched fetch (RenderCache, shouts)
+		RenderCache::recordShouts($shouts);
 
 		$lastId = 0;
 		foreach ($shouts AS $shout)
@@ -447,10 +499,11 @@ class ShoutRepository extends Repository
 		];
 
 		return [
-			'rows' => $this->decorate($shouts),
+			'rows' => $this->addAuthorHtml($this->decorate($shouts)),
 			'canPost' => $canPost,
 			'cfg' => $cfg,
 			'maxLength' => $maxLength,
+			'reaction' => $this->app()->container('reactionDefault'),
 		];
 	}
 

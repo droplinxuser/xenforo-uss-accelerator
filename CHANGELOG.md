@@ -1,5 +1,85 @@
 # Changelog
 
+## 1.2.2 (2026-12-03)
+
+From an in-depth UI, UX and performance pass on a production copy: five independent testers (shoutbox, Messenger,
+SPA navigation, live threads and alerts, performance) on desktop and phone, light and dark, with every finding
+reproduced by a second tester before it was fixed.
+
+SPA navigation:
+- Leaving a page with a tags or labels field no longer starts an endless loop of console errors (the token input is
+  now torn down with the page).
+- Memory: a page parsed in theme mode is released after use. A theme's audio player or video embeds kept a full copy
+  of every visited page alive until the 50-navigation reload (about 130 MB after 46 navigations on the test board).
+- XF handlers on pages that are swapped out (editor, draft autosave timer, horizontal scrollers, quote selection,
+  multi-quote, lightbox) no longer leave window and document listeners or intervals behind.
+- Shorter main-thread tasks per navigation on phones: the theme page parse and the swap run as separate tasks, and
+  the section sub-navigation scroller is set up after the first paint instead of forcing an extra layout.
+- Back and forward restore the exact scroll position even when the reader scrolled just before pressing Back.
+- XFMG media thumbnails open through the SPA when the XFMG lightbox is off (previously always a full page load).
+- The page heading that receives focus after a navigation (for screen readers) no longer shows a heavy focus box.
+
+Shoutbox:
+- Mention and emoji suggestions open above the composer when there is no room below, and stay inside the screen on
+  phones.
+- A member banned while the room is open sees the ban notice with its end date, and the room shrinks to fit it.
+- The shoutbox page re-fits when content above it (ad slots, notices) changes height, also after SPA navigation.
+- Image shouts show the time under the image instead of at its top corner.
+- Editing a shout with a mention shows @name instead of BB code.
+- Over the length limit the counter reads "N characters too many" and Send is disabled; on phones the counter sits on
+  its own line.
+- Keyboard users reach the composer in a few Tab presses; links inside a shout enter the tab order only when that
+  shout is focused.
+- The action pill no longer covers the time of the shout above.
+- The empty-room message is centred; the bans page breadcrumb no longer repeats "Shoutbox".
+- The ban overlay preselects a temporary ban until tomorrow instead of a permanent ban.
+- A shout or edit that fails to send says so and keeps the text; "Connecting…" appears only for real connection
+  trouble.
+- The list no longer flashes the oldest shouts before jumping to the newest.
+- Typing line for two or three members reads "A and B are typing..." / "A, B and C are typing...".
+- Performance: new-shout fetches wait while no shoutbox is on screen, passive widgets spread their fetches wider, and
+  sync requests read a lighter [id, ver] window index.
+- Performance: the forum home's server time for the shoutbox widget (50 shouts) fell from about 22 ms to 9-10 ms.
+  The hidden action pill is no longer rendered for every shout: each shout carries only the actions the visitor may
+  take, and the controls are built from one copy per room the first time the pill opens (hover, focus, tap, Enter or
+  F10); shouts the visitor has reacted to keep their server-rendered reaction trigger. Shout bodies use the BB code
+  render cache (one batched fetch per room, with `ussAccRenderCache` on), and avatar and name link render once per
+  author.
+
+Messenger:
+- On phones a long draft no longer pushes the Send button and "Enter to send" out of view: the editor stops at 150px
+  and scrolls inside itself.
+- A message you send from another device while this tab is scrolled up appears when you return to the bottom.
+- Back no longer shows an old HTTP-cached copy (Messenger pages are sent no-store); a page restored from the SPA or
+  back/forward cache refreshes edits and reactions on the newest messages.
+- Search no longer shows an empty "More results" heading when the only match is already in the list.
+- Larger touch targets for Like/Edit/Report and "Enter to send"; the back button no longer shows in the desktop
+  two-pane view.
+- Message actions and "Enter to send" are readable in dark styles.
+- The composer no longer jumps in height while the editor loads; sending an empty message does nothing instead of
+  opening an error overlay.
+- On phones an open chat hides the breadcrumb and page title, giving the messages about 150px more height.
+- The pane refits when an ad, a notice or the page header above it changes height.
+- A conversation opens at the newest message without first showing the oldest ones.
+
+Chat look (shoutbox and Messenger): better contrast for own-message time and "edited" in dark styles, and a softer,
+more visible bubble edge.
+
+Live threads, alerts and presence:
+- Alerts that arrive together now stack (up to 3 toasts from one fetch) instead of showing one every 10 s and
+  dropping those in between; the alerts fetch gap is now 5 s.
+- No toast for a watched-thread reply or reaction about a post the page has just inserted live, also when alerts
+  link the thread permalink (#post-N or /post-N).
+- In dark variations the toast card has a visible edge, a lifted surface and a deeper shadow.
+- Once the last page reaches the thread's page size, new replies are no longer added to it: XF's "Messages have been
+  posted... View them?" notice links the next page, as on earlier pages.
+- A "New replies below" button appears when a reply arrives below the part of the page you are reading.
+- Activity block: no blank typing line under "Viewing now" and no blank viewers line above a lone typing line; once
+  the last viewer leaves and the block is out of view, it gives its space back without moving what you are reading.
+- A member who starts typing appears in "Viewing now" within about a second instead of after the next presence poll.
+- The "New" (unread) marker stays on a post when a live edit or state change re-renders it.
+- Typing: two and three names read "A and B are typing..." and "A, B and C are typing..." (new phrases).
+
 ## 1.2.1 (2026-12-03)
 
 Fixes:

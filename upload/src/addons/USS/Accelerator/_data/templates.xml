@@ -2761,6 +2761,7 @@ The scroller is not a live region: new shouts are announced through the polite j
 			<div class="ussAccChat-guest"><a href="{{ link('login') }}" data-xf-click="overlay">{{ phrase('uss_acc_shout_log_in_to_shout') }}</a></div>
 		</xf:if>
 
+		<template class="js-ussShoutActionsTpl"><xf:macro id="uss_acc_shoutbox_items::actions" arg-shoutId="{$params.cfg.sentinel}" arg-reaction="{$params.reaction}" /></template>
 		<template class="js-ussShoutDayTpl"><li class="ussAccChat-day" role="separator"><span class="ussAccChat-dayText"></span></li></template>
 		<template class="js-ussShoutPendingTpl"><li class="ussAccChat-msg is-own is-pending is-groupStart is-groupEnd" aria-busy="true"><div class="ussAccChat-main"><div class="ussAccChat-bubble"><div class="ussAccChat-body"><span class="js-ussShoutPendingText"></span><span class="ussAccChat-meta"><span class="ussAccChat-ticks" title="{{ phrase('uss_acc_shout_sending')|for_attr }}"><xf:fa icon="fa-clock" /></span></span></div></div></div></li></template>
 	</div>
@@ -3033,30 +3034,43 @@ The scroller is not a live region: new shouts are announced through the polite j
 {
 	margin: 0;
 }]]></template>
-  <template type="public" title="uss_acc_shoutbox_items" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator shoutbox items (DESIGN.md C3).  As a template: the shouts of a shouts/sync, shouts/post or
+  <template type="public" title="uss_acc_shoutbox_items" version_id="1020270" version_string="1.2.2"><![CDATA[<xf:comment>USS Accelerator shoutbox items (DESIGN.md C3).  As a template: the shouts of a shouts/sync, shouts/post or
 shouts/<id>/edit reply, each a complete group of one (groupStart and groupEnd set, no day pill, no id attribute):
 shoutbox.js regroups the list, adds day pills and anchors after every insert.  The "row" macro is the initial
 render (day pill, grouping and page-mode anchor decided by ShoutRepository::decorate with the same rule).  The
 body is XF's own renderer (bb_code context uss_acc_shout, whose rule set the add-on cuts to b i u s url img user),
-xf:react and xf:reactions; the action controls sit inside the bubble (an overlay pill in the shoutbox).</xf:comment>
+xf:react and xf:reactions; the action controls sit inside the bubble (an overlay pill in the shoutbox).  The pill is
+hidden until a shout is hovered, focused or tapped, so a shout carries only the letters of the actions the visitor may
+take (data-acts: m mention, r react, e edit, d delete, p report, b ban) and the room renders the "actions" macro once,
+for the shout id ShoutRepository::SENTINEL; shoutbox.js (buildActions) copies the permitted controls into a shout's
+pill when it is first shown, with the shout's id in their links.  A shout the visitor has reacted to carries its own
+xf:react (it shows the chosen reaction).</xf:comment>
 <xf:foreach loop="$shouts" value="$shout">
 	<xf:macro id="shout" arg-shout="{$shout}" />
 </xf:foreach>
 
 <xf:macro id="row" arg-row="!" arg-anchor="{{ false }}">
 	<xf:if is="$row.dayStart">
-		<xf:set var="$dayKey" value="{{ $row.shout.getDayKey() }}" />
+		<xf:set var="$dayKey" value="{$row.day}" />
 		<li class="ussAccChat-day" role="separator"><span class="ussAccChat-dayText"><xf:if is="$dayKey == date($xf.time, 'Y-m-d')">{{ phrase('uss_acc_shout_today') }}<xf:elseif is="$dayKey == date($xf.time - 86400, 'Y-m-d')" />{{ phrase('uss_acc_shout_yesterday') }}<xf:else />{{ date($row.shout.shout_date) }}</xf:if></span></li>
 	</xf:if>
 	<xf:macro id="shout"
 		arg-shout="{$row.shout}"
 		arg-groupStart="{$row.groupStart}"
 		arg-groupEnd="{$row.groupEnd}"
-		arg-anchor="{$anchor}" />
+		arg-anchor="{$anchor}"
+		arg-day="{$row.day}"
+		arg-author="{$row.author}" />
 </xf:macro>
 
-<xf:macro id="shout" arg-shout="!" arg-groupStart="1" arg-groupEnd="1" arg-anchor="{{ false }}">
+<xf:comment>$day and $author are optional: the initial render passes the day key and the author's avatar and name
+link, each rendered once per author (ShoutRepository::decorate, addAuthorHtml); a sync renders them here.</xf:comment>
+<xf:macro id="shout" arg-shout="!" arg-groupStart="1" arg-groupEnd="1" arg-anchor="{{ false }}" arg-day="" arg-author="{{ [] }}">
 	<xf:set var="$isOwn" value="{{ $shout.isOwn() }}" />
+	<xf:set var="$canEdit" value="{{ $shout.canEdit() }}" />
+	<xf:set var="$dateTime" value="{{ date_time($shout.shout_date) }}" />
+	<xf:set var="$canReact" value="{{ $shout.canReact() }}" />
+	<xf:set var="$reacted" value="{{ $canReact AND $shout.getReactionContent() }}" />
 	<li class="ussAccChat-msg js-ussShout {{ $isOwn ? 'is-own' : 'is-other' }}{{ $groupStart ? ' is-groupStart' : '' }}{{ $groupEnd ? ' is-groupEnd' : '' }}"
 		{{ $anchor ? 'id="shout-' . $shout.shout_id . '"' : '' }}
 		data-id="{$shout.shout_id}"
@@ -3065,59 +3079,62 @@ xf:react and xf:reactions; the action controls sit inside the bubble (an overlay
 		data-user-id="{$shout.user_id}"
 		data-username="{$shout.username}"
 		data-date="{$shout.shout_date}"
-		data-day="{{ $shout.getDayKey() }}"
-		data-day-label="{{ date($shout.shout_date) }}"{{ $shout.canEdit() ? ' data-can-edit="1"' : '' }}>
+		data-day="{{ $day ? $day : $shout.getDayKey() }}"
+		data-day-label="{{ date($shout.shout_date) }}"{{ $canEdit ? ' data-can-edit="1"' : '' }}
+		data-acts="{{ ($shout.canMention() ? 'm' : '') . (($canReact AND !$reacted) ? 'r' : '') . ($canEdit ? 'e' : '') . ($shout.canDelete() ? 'd' : '') . ($shout.canReport() ? 'p' : '') . ($shout.canBan() ? 'b' : '') }}">
 		<xf:if is="!$isOwn">
-			<div class="ussAccChat-avatar"><xf:avatar user="{$shout.User}" size="xs" defaultname="{$shout.username}" /></div>
+			<div class="ussAccChat-avatar"><xf:if is="$author">{$author.avatar|raw}<xf:else /><xf:avatar user="{$shout.User}" size="xs" defaultname="{$shout.username}" /></xf:if></div>
 		</xf:if>
 		<div class="ussAccChat-main">
 			<div class="ussAccChat-bubble">
 				<xf:if is="!$isOwn">
-					<div class="ussAccChat-name"><xf:username user="{$shout.User}" defaultname="{$shout.username}" rich="true" /></div>
+					<div class="ussAccChat-name"><xf:if is="$author">{$author.name|raw}<xf:else /><xf:username user="{$shout.User}" defaultname="{$shout.username}" rich="true" /></xf:if></div>
 				</xf:if>
 				<div class="ussAccChat-body lbContainer js-lbContainer" dir="auto"
 					data-lb-id="shout-{$shout.shout_id}"
 					data-lb-caption-title="{$shout.username}"
-					data-lb-caption-desc="{{ date_time($shout.shout_date) }}">
+					data-lb-caption-desc="{$dateTime}">
 					{{ bb_code($shout.message, 'uss_acc_shout', $shout) }}
 					<span class="ussAccChat-meta">
 						<xf:if is="$shout.edit_date"><span class="ussAccChat-edited">{{ phrase('uss_acc_shout_edited') }}</span></xf:if>
 						<time class="ussAccChat-time" datetime="{{ date($shout.shout_date, 'c') }}"
-							title="{{ date_time($shout.shout_date)|for_attr }}">{{ time($shout.shout_date) }}</time>
+							title="{$dateTime|for_attr}">{{ time($shout.shout_date) }}</time>
 					</span>
 				</div>
-				<div class="ussAccChat-actions" role="group" aria-label="{{ phrase('uss_acc_shout_actions')|for_attr }}">
-					<xf:if is="$shout.canMention()">
-						<button type="button" class="ussAccChat-action" data-shout-action="mention"
-							aria-label="{{ phrase('reply')|for_attr }}"><xf:fa icon="fa-reply" /></button>
-					</xf:if>
-					<span class="js-ussShoutReact"><xf:react content="{$shout}" link="shouts/react" list="< .js-ussShout | .js-reactionsList" /></span>
-					<xf:if is="$shout.canEdit()">
-						<button type="button" class="ussAccChat-action" data-shout-action="edit"
-							aria-label="{{ phrase('edit')|for_attr }}"><xf:fa icon="fa-pen" /></button>
-					</xf:if>
-					<xf:if is="$shout.canDelete()">
-						<a href="{{ link('shouts/delete', $shout) }}" class="ussAccChat-action js-ussShoutOverlay" data-shout-action="delete"
-							data-xf-click="overlay" data-cache="false"
-							aria-label="{{ phrase('delete')|for_attr }}"><xf:fa icon="fa-trash-alt" /></a>
-					</xf:if>
-					<xf:if is="$shout.canReport()">
-						<a href="{{ link('shouts/report', $shout) }}" class="ussAccChat-action js-ussShoutOverlay" data-shout-action="report"
-							data-xf-click="overlay" data-cache="false"
-							aria-label="{{ phrase('report_verb')|for_attr }}"><xf:fa icon="fa-flag" /></a>
-					</xf:if>
-					<xf:if is="$shout.canBan()">
-						<a href="{{ link('shouts/ban', $shout) }}" class="ussAccChat-action js-ussShoutOverlay" data-shout-action="ban"
-							data-xf-click="overlay" data-cache="false"
-							aria-label="{{ phrase('uss_acc_shout_ban')|for_attr }}"><xf:fa icon="fa-ban" /></a>
-					</xf:if>
-				</div>
+				<div class="ussAccChat-actions" role="group" aria-label="{{ phrase('uss_acc_shout_actions')|for_attr }}"><xf:if is="$reacted"><span class="js-ussShoutReact"><xf:react content="{$shout}" link="shouts/react" list="< .js-ussShout | .js-reactionsList" /></span></xf:if></div>
 			</div>
 			<div class="reactionsBar js-reactionsList{{ $shout.reactions ? ' is-active' : '' }}">
 				<xf:reactions content="{$shout}" link="shouts/reactions" />
 			</div>
 		</div>
 	</li>
+</xf:macro>
+
+<xf:macro id="actions" arg-shoutId="!" arg-reaction="!">
+	<xf:comment>Every action control of a shout, for the shout id $shoutId (the room's js-ussShoutActionsTpl, see
+	above).  The reaction trigger is core's react template with the arguments xf:react passes for a shout the visitor
+	has not reacted to (the default reaction, its id in the link).</xf:comment>
+	<xf:set var="$content" value="{{ {'shout_id': $shoutId} }}" />
+	<button type="button" class="ussAccChat-action" data-shout-action="mention"
+		aria-label="{{ phrase('reply')|for_attr }}"><xf:fa icon="fa-reply" /></button>
+	<span class="js-ussShoutReact"><xf:include template="react">
+		<xf:set var="$link" value="shouts/react" />
+		<xf:set var="$params" value="{{ {'reaction_id': $reaction.reaction_id} }}" />
+		<xf:set var="$class" value="actionBar-action actionBar-action--reaction" />
+		<xf:set var="$list" value="< .js-ussShout | .js-reactionsList" />
+		<xf:set var="$hasReaction" value="{{ false }}" />
+	</xf:include></span>
+	<button type="button" class="ussAccChat-action" data-shout-action="edit"
+		aria-label="{{ phrase('edit')|for_attr }}"><xf:fa icon="fa-pen" /></button>
+	<a href="{{ link('shouts/delete', $content) }}" class="ussAccChat-action js-ussShoutOverlay" data-shout-action="delete"
+		data-xf-click="overlay" data-cache="false"
+		aria-label="{{ phrase('delete')|for_attr }}"><xf:fa icon="fa-trash-alt" /></a>
+	<a href="{{ link('shouts/report', $content) }}" class="ussAccChat-action js-ussShoutOverlay" data-shout-action="report"
+		data-xf-click="overlay" data-cache="false"
+		aria-label="{{ phrase('report_verb')|for_attr }}"><xf:fa icon="fa-flag" /></a>
+	<a href="{{ link('shouts/ban', $content) }}" class="ussAccChat-action js-ussShoutOverlay" data-shout-action="ban"
+		data-xf-click="overlay" data-cache="false"
+		aria-label="{{ phrase('uss_acc_shout_ban')|for_attr }}"><xf:fa icon="fa-ban" /></a>
 </xf:macro>]]></template>
   <template type="public" title="uss_acc_shoutbox_page" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator shoutbox page (DESIGN.md C3): shouts/ (ShoutController::actionIndex).  shoutbox.js sizes the
 room to the viewport below the theme's header (--ussAccShout-h); shouts carry #shout-<id> anchors here only.</xf:comment>

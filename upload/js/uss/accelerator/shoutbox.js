@@ -90,6 +90,16 @@
 	const SHOUT_CONTROLS = 'a, button'
 	// the controls Enter / F10 on a focused shout opens and focuses, in this order
 	const SHOUT_ACTIONS = '.ussAccChat-actions a, .ussAccChat-actions button, .js-ussShoutReact a, .js-ussShoutReact button'
+	// a shout's data-acts letters (uss_acc_shoutbox_items::shout) and the control of the room's actions template
+	// (uss_acc_shoutbox_items::actions) each one stands for, in the pill's order
+	const ACTS = [
+		['m', '[data-shout-action="mention"]'],
+		['r', '.js-ussShoutReact'],
+		['e', '[data-shout-action="edit"]'],
+		['d', '[data-shout-action="delete"]'],
+		['p', '[data-shout-action="report"]'],
+		['b', '[data-shout-action="ban"]'],
+	]
 
 	// ------------------------------------------------------------------ helpers
 
@@ -1930,6 +1940,7 @@
 			this.gifContent = cfg.gif ? this.$('.js-ussShoutGifContent') : null
 			this.dayTpl = this.$('template.js-ussShoutDayTpl')
 			this.pendingTpl = this.$('template.js-ussShoutPendingTpl')
+			this.actionsTpl = this.$('template.js-ussShoutActionsTpl')
 
 			if (this.mode === 'page')
 			{
@@ -2082,6 +2093,15 @@
 			this.listen(root, 'contextmenu', e => this.onContextMenu(e))
 			this.listen(root, 'keydown', e => this.onKeydown(e))
 			this.listen(root, 'focusin', e => this.onFocusIn(e))
+			// hover shows a shout's actions (CSS): build them as the pointer enters it, before that paints
+			this.listen(this.list, 'pointerover', e =>
+			{
+				const li = e.target && e.target.closest ? e.target.closest('li.js-ussShout') : null
+				if (li && li.hasAttribute('data-acts'))
+				{
+					this.ensureActions(li)
+				}
+			}, { passive: true })
 			this.listen(document, 'click', e => this.onDocumentClick(e))
 
 			if (this.mode === 'page')
@@ -2543,6 +2563,26 @@
 						releaseRemoved(old.filter(n => n.nodeType === Node.ELEMENT_NODE))
 						out.push(oldBar)
 					}
+					if (existing.hasAttribute('data-acts'))
+					{
+						// actions not built yet: take the server's letters and its trigger (a reacted shout)
+						// as they are
+						const oldBox = existing.querySelector('.ussAccChat-actions')
+						const newBox = node.querySelector('.ussAccChat-actions')
+						if (oldBox && newBox)
+						{
+							const old = Array.from(oldBox.children)
+							oldBox.replaceChildren(...Array.from(newBox.childNodes))
+							releaseRemoved(old)
+							out.push(oldBox)
+						}
+						existing.setAttribute('data-acts', node.getAttribute('data-acts') || '')
+					}
+					else
+					{
+						// built: build the new state too, so its reaction trigger can take the old one's place
+						this.buildActions(node)
+					}
 					const oldReact = existing.querySelector('.js-ussShoutReact')
 					const newReact = node.querySelector('.js-ussShoutReact')
 					if (oldReact && newReact)
@@ -2579,6 +2619,11 @@
 					{
 						node.classList.add(cls)
 					}
+				}
+				if (!existing.hasAttribute('data-acts'))
+				{
+					// the old one's actions were built (shown, or focused): so are the new one's
+					this.buildActions(node)
 				}
 				existing.replaceWith(node)
 				releaseRemoved([existing])
@@ -2865,9 +2910,14 @@
 			{
 				text = phrase('uss_acc_live_x_is_typing', { '{name}': names[0] })
 			}
-			else if (names.length >= 2 && names.length <= 3)
+			else if (names.length === 2)
 			{
-				text = phrase('uss_acc_live_x_are_typing', { '{names}': names.join(', ') })
+				// "A and B" / "A, B and C" have their own phrases: a joined list cannot say "and" in every language
+				text = phrase('uss_acc_live_x_and_y_are_typing', { '{name1}': names[0], '{name2}': names[1] })
+			}
+			else if (names.length === 3)
+			{
+				text = phrase('uss_acc_live_x_y_and_z_are_typing', { '{name1}': names[0], '{name2}': names[1], '{name3}': names[2] })
 			}
 			else if (names.length > 3)
 			{
@@ -3051,6 +3101,10 @@
 		toggleActions (li, force)
 		{
 			const open = force === undefined ? !li.classList.contains('is-actionsOpen') : force
+			if (open)
+			{
+				this.ensureActions(li)
+			}
 			for (const other of this.root.querySelectorAll('.js-ussShout.is-actionsOpen'))
 			{
 				if (other !== li)
@@ -3060,6 +3114,79 @@
 			}
 			li.classList.toggle('is-actionsOpen', open)
 			this.actionsTop = this.scroll.scrollTop
+		}
+
+		/**
+		 * Builds a shout's action controls (inside mutate, or on a detached node), once: the server sends only
+		 * the letters of what the visitor may do with it (data-acts, see ACTS) and, once per room, every control
+		 * for the shout id cfg.sentinel (template js-ussShoutActionsTpl), instead of rendering the hidden pill
+		 * for every shout.  The reaction trigger of a shout the visitor has reacted to (it shows the chosen
+		 * reaction) comes rendered with the shout and is kept.  The copies are the server's markup with the
+		 * shout's id in their links: XF's reaction handler reads its href when activated.  Returns the actions
+		 * element when it was built (its contents still to activate), else null.
+		 */
+		buildActions (li)
+		{
+			const acts = li.getAttribute('data-acts')
+			if (acts === null)
+			{
+				return null
+			}
+			li.removeAttribute('data-acts')
+			const box = li.querySelector('.ussAccChat-actions')
+			if (!box)
+			{
+				return null
+			}
+			const served = box.querySelector('.js-ussShoutReact')
+			const tpl = this.actionsTpl && this.actionsTpl.content
+			const id = String(shoutId(li))
+			const sentinel = String(this.cfg.sentinel || 2147483647)
+			const controls = []
+			for (const [letter, sel] of ACTS)
+			{
+				if (letter === 'r' && served)
+				{
+					controls.push(served)
+					continue
+				}
+				const source = acts.includes(letter) && tpl ? Array.from(tpl.children).find(c => c.matches(sel)) : null
+				if (!source)
+				{
+					if (letter === 'r')
+					{
+						// no trigger (an own shout, no react permission): the empty slot xf:react leaves, which a
+						// sync can fill (upsert)
+						const slot = document.createElement('span')
+						slot.className = 'js-ussShoutReact'
+						controls.push(slot)
+					}
+					continue
+				}
+				const copy = source.cloneNode(true)
+				for (const a of [copy, ...copy.querySelectorAll('[href]')])
+				{
+					const href = a.getAttribute('href')
+					if (href)
+					{
+						a.setAttribute('href', href.split(sentinel).join(id))
+					}
+				}
+				controls.push(copy)
+			}
+			box.replaceChildren(...controls)
+			return box
+		}
+
+		/** buildActions() for a shout in the list: activated, and in the tab order only while it has focus. */
+		ensureActions (li)
+		{
+			const box = this.buildActions(li)
+			if (box)
+			{
+				activateAll([box])
+				this.setControlsTabbable(li, li.contains(document.activeElement))
+			}
 		}
 
 		closeActions ()
@@ -3086,6 +3213,8 @@
 			{
 				return
 			}
+			// focus shows the shout's actions (CSS :focus-within)
+			this.ensureActions(li)
 			for (const other of this.items())
 			{
 				if (other !== li)
@@ -3148,6 +3277,7 @@
 			}
 			else if (e.key === 'Enter' || e.key === 'F10')
 			{
+				this.ensureActions(t)
 				const ctl = t.querySelector(SHOUT_ACTIONS)
 				e.preventDefault()
 				this.toggleActions(t, true)
