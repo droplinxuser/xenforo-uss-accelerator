@@ -3389,6 +3389,30 @@
 			return true
 		}
 
+		/**
+		 * Puts a single row into a menu that has not loaded: the tall loading placeholder (which XF measures when
+		 * it places the menu) or, after a failed load, the reason in place of a "Loading" that would never end.
+		 */
+		menuState (container, text, isError)
+		{
+			const row = document.createElement('div')
+			row.className = 'menu-row ' + (isError ? 'ussAccChat-menuError' : 'ussAccChat-menuLoading')
+			row.textContent = text
+			const old = Array.from(container.children)
+			container.replaceChildren(row)
+			releaseRemoved(old)
+			if (isError)
+			{
+				this.repositionMenu(container)
+			}
+		}
+
+		menuFailed (container, data)
+		{
+			const text = data && data.errors ? Room.firstError(data) : ''
+			this.menuState(container, text || XF.phrase('oops_we_ran_into_some_problems'), true)
+		}
+
 		repositionMenu (el)
 		{
 			const menu = el ? el.closest('[data-menu]') : null
@@ -3405,11 +3429,16 @@
 				return
 			}
 			this.menusReady.smilies = true
+			if (this.smilieContent.querySelector('.ussAccChat-menuError'))
+			{
+				this.menuState(this.smilieContent, XF.phrase('loading'))
+			}
 			const res = await this.ajax('get', this.cfg.smiliesUrl)
 			const data = res && res.data
 			if (!data || data.status !== 'ok' || !data.html)
 			{
 				this.menusReady.smilies = false // try again on the next open
+				this.menuFailed(this.smilieContent, data)
 				return
 			}
 			if (!await this.fillMenu(this.smilieContent, data.html))
@@ -3508,15 +3537,16 @@
 				return
 			}
 			this.menusReady.gifs = true
+			if (this.gifContent.querySelector('.ussAccChat-menuError'))
+			{
+				this.menuState(this.gifContent, XF.phrase('loading'))
+			}
 			const res = await this.ajax('get', this.cfg.gifUrl)
 			const data = res && res.data
 			if (!data || data.status !== 'ok' || !data.html)
 			{
-				this.menusReady.gifs = false
-				if (data && data.errors)
-				{
-					this.notice(Room.firstError(data))
-				}
+				this.menusReady.gifs = false // try again on the next open
+				this.menuFailed(this.gifContent, data)
 				return
 			}
 			if (!await this.fillMenu(this.gifContent, data.html))

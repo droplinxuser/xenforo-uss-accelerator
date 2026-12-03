@@ -48,7 +48,7 @@
   <template type="public" title="report_content_uss_acc_shout" version_id="1020070" version_string="1.2.0"><![CDATA[<div class="block-row block-row--separated">
 	{{ bb_code($report.content_info.message, 'uss_acc_shout', $content ?: $report.User) }}
 </div>]]></template>
-  <template type="public" title="uss_acc_chat.less" version_id="1020070" version_string="1.2.0"><![CDATA[// USS Accelerator shared chat look (DESIGN.md C4): the Telegram-style bubbles, grouping, tail, meta line, day
+  <template type="public" title="uss_acc_chat.less" version_id="1020170" version_string="1.2.1"><![CDATA[// USS Accelerator shared chat look (DESIGN.md C4): the Telegram-style bubbles, grouping, tail, meta line, day
 // pill, jump button, typing line and pill composer used by both the shoutbox (uss_acc_shoutbox.less) and the
 // Messenger (uss_acc_messenger.less).  Rules:
 // - every colour, font and size comes from style properties, property accessors and XF's property mixins, so
@@ -708,6 +708,24 @@
 .ussAccChat-smilieMenu .js-emojiInsertedRow
 {
 	display: none;
+}
+
+// XF sizes and places a menu (opening it upwards when it would pass the viewport bottom) from its height at open,
+// before the content arrives: the placeholder takes the height of core's .menu-scroller (max-height 250px) so the
+// filled menu lands where XF put it, above the composer when there is no room below
+.ussAccChat-menuLoading
+{
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	min-height: 250px;
+	color: @xf-textColorMuted;
+}
+
+.ussAccChat-menuError
+{
+	color: @xf-textColorMuted;
+	text-align: center;
 }
 
 .ussAccChat-empty,
@@ -2490,7 +2508,7 @@ permission.  Lifting a ban posts to shouts/lift-ban, which returns here.</xf:com
 		<xf:submitrow icon="delete" rowtype="simple" />
 	</div>
 </xf:form>]]></template>
-  <template type="public" title="uss_acc_shoutbox" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator shoutbox (DESIGN.md C3).  Macros only: "shoutbox" is the whole room (used by the
+  <template type="public" title="uss_acc_shoutbox" version_id="1020170" version_string="1.2.1"><![CDATA[<xf:comment>USS Accelerator shoutbox (DESIGN.md C3).  Macros only: "shoutbox" is the whole room (used by the
 uss_acc_shoutbox_widget widget and the uss_acc_shoutbox_page page), "composer" its pill composer, "banned" the notice a
 shoutbox-banned member sees instead.  shoutbox.js reads the room's configuration from data-uss-shout and drives every
 js-ussShout* hook below; the look is the shared uss_acc_chat.less plus uss_acc_shoutbox.less (style properties only).
@@ -2543,6 +2561,9 @@ The scroller is not a live region: new shouts are announced through the polite j
 </xf:macro>
 
 <xf:macro id="composer" arg-params="!">
+	<xf:comment>The smilie and GIF menus are core's editor menu content (menu--emoji / menu--gif, emojiList): their
+	layout lives in core editor.less, which pages without an editor do not load.</xf:comment>
+	<xf:css src="editor.less" />
 	<form action="{{ link('shouts/post') }}" method="post" class="ussAccChat-composer js-ussShoutForm">
 		<div class="ussAccChat-editBar js-ussShoutEditBar" hidden>
 			<xf:fa icon="fa-pen" /> <span>{{ phrase('uss_acc_shout_editing') }}</span>
@@ -2555,7 +2576,7 @@ The scroller is not a live region: new shouts are announced through the polite j
 					data-xf-click="menu" aria-expanded="false" aria-haspopup="true"
 					aria-label="{{ phrase('smilies')|for_attr }}"><xf:fa icon="fa-smile" /></button>
 				<div class="menu menu--emoji ussAccChat-smilieMenu" data-menu="menu" aria-hidden="true">
-					<div class="menu-content js-ussShoutSmilieContent"><div class="menu-row">{{ phrase('loading') }}</div></div>
+					<div class="menu-content js-ussShoutSmilieContent"><div class="menu-row ussAccChat-menuLoading">{{ phrase('loading') }}</div></div>
 				</div>
 			</span>
 			<xf:if is="$params.cfg.gif">
@@ -2564,7 +2585,7 @@ The scroller is not a live region: new shouts are announced through the polite j
 						data-xf-click="menu" aria-expanded="false" aria-haspopup="true"
 						aria-label="{{ phrase('insert_gif')|for_attr }}"><span class="ussAccChat-gifLabel">{{ phrase('uss_acc_shout_gif') }}</span></button>
 					<div class="menu menu--gif ussAccChat-gifMenu" data-menu="menu" aria-hidden="true">
-						<div class="menu-content js-ussShoutGifContent"><div class="menu-row">{{ phrase('loading') }}</div></div>
+						<div class="menu-content js-ussShoutGifContent"><div class="menu-row ussAccChat-menuLoading">{{ phrase('loading') }}</div></div>
 					</div>
 				</span>
 			</xf:if>

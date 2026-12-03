@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.1 (2026-12-03)
+
+Fixes:
+- **Shoutbox smilie and GIF menus unstyled on pages without an editor.** The menus reuse core's editor menu content
+  (`menu--emoji`, `menu--gif`, `emojiList`), whose layout lives in core `editor.less`. Forum and widget pages
+  without an editor never loaded it, so the smilies showed as a bulleted vertical list. The shoutbox composer
+  now requires `editor.less`, so the menus take the core grid, sticky headers and any theme customisation.
+- **Shoutbox smilie and GIF menus opened below the composer on phones**, under the theme's fixed bottom bar. XF
+  places a menu from its height when it opens, which was the one-line "Loading" row; the placeholder now has the
+  menu's full height (core's 250px scroller), so XF opens the menu above the composer when there is no room below.
+- **A failed smilie or GIF menu load left "Loading" showing.** The reason (for example XF's "GIPHY integration is
+  not currently available" when the server cannot reach GIPHY) now shows inside the menu, and the next open retries.
+
 ## 1.2.0 (2026-12-03)
 
 Native shoutbox (new; DESIGN.md C3):
