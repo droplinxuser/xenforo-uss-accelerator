@@ -6,6 +6,7 @@
   <permission permission_group_id="ussAccShoutbox" permission_id="editAny" permission_type="flag" depend_permission_id="view" interface_group_id="ussAccShoutboxModeratorPermissions" display_order="110"/>
   <permission permission_group_id="ussAccShoutbox" permission_id="editOwn" permission_type="flag" depend_permission_id="post" interface_group_id="ussAccShoutboxPermissions" display_order="30"/>
   <permission permission_group_id="ussAccShoutbox" permission_id="post" permission_type="flag" depend_permission_id="view" interface_group_id="ussAccShoutboxPermissions" display_order="20"/>
+  <permission permission_group_id="ussAccShoutbox" permission_id="prune" permission_type="flag" depend_permission_id="view" interface_group_id="ussAccShoutboxModeratorPermissions" display_order="140"/>
   <permission permission_group_id="ussAccShoutbox" permission_id="react" permission_type="flag" depend_permission_id="view" interface_group_id="ussAccShoutboxPermissions" display_order="50"/>
   <permission permission_group_id="ussAccShoutbox" permission_id="view" permission_type="flag" interface_group_id="ussAccShoutboxPermissions" display_order="10"/>
 </permissions>

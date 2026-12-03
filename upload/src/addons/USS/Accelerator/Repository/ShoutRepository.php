@@ -90,6 +90,8 @@ class ShoutRepository extends Repository
 		'uss_acc_shout_chars_left' => ['count' => '{count}'],
 		'uss_acc_shout_chars_over' => ['count' => '{count}'],
 		'uss_acc_shout_not_sent' => [],
+		'uss_acc_shout_prune_confirm' => [],
+		'uss_acc_shout_pruned' => [],
 		'uss_acc_shout_edit_not_saved' => [],
 		'uss_acc_shout_new_from_x' => ['name' => '{name}', 'message' => '{message}'],
 		'uss_acc_shout_sending' => [],
@@ -478,6 +480,7 @@ class ShoutRepository extends Repository
 			'uid' => $userId,
 			'guest' => !$userId,
 			'banned' => false,
+			'canPrune' => $userId > 0 && $visitor->hasPermission('ussAccShoutbox', 'prune'),
 			'lastId' => $lastId,
 			'rev' => $rev,
 			'today' => $language->date(\XF::$time, 'Y-m-d'),
@@ -490,6 +493,7 @@ class ShoutRepository extends Repository
 			'rt' => $rt,
 			'syncUrl' => $router->buildLink('shouts/sync'),
 			'postUrl' => $router->buildLink('shouts/post'),
+			'pruneUrl' => $router->buildLink('shouts/prune'),
 			'editUrl' => $router->buildLink('shouts/edit', ['shout_id' => self::SENTINEL]),
 			'sentinel' => self::SENTINEL,
 			'smiliesUrl' => $router->buildLink('editor/smilies-emoji'),
@@ -563,6 +567,48 @@ class ShoutRepository extends Repository
 		{
 			self::bumpRev();
 			self::publish('shout_trim', ['t' => 'shout_trim', 'upTo' => $upTo]);
+		}
+
+		return $total;
+	}
+
+	/**
+	 * Delete every shout in the room (moderator `/prune`).  Ids are captured once so a shout posted
+	 * while the batches run is not accidentally removed; the largest captured id is the prune floor the
+	 * clients receive, so an in-flight sync cannot bring the old window back.  Reactions and alerts go
+	 * with their shouts.
+	 *
+	 * @return int shouts deleted
+	 */
+	public function prune(): int
+	{
+		$db = $this->db();
+		$upTo = (int) $db->fetchOne('SELECT MAX(shout_id) FROM xf_uss_acc_shout');
+		if ($upTo <= 0)
+		{
+			return 0;
+		}
+
+		$total = 0;
+		do
+		{
+			$ids = $db->fetchAllColumn(
+				'SELECT shout_id FROM xf_uss_acc_shout WHERE shout_id <= ? ORDER BY shout_id LIMIT ' . self::PURGE_BATCH,
+				$upTo
+			);
+			if (!$ids)
+			{
+				break;
+			}
+
+			$total += $this->deleteIds($ids);
+		}
+		while (count($ids) === self::PURGE_BATCH);
+
+		if ($total)
+		{
+			self::bumpRev();
+			self::publish('shout_prune', ['t' => 'shout_prune', 'upTo' => $upTo]);
 		}
 
 		return $total;

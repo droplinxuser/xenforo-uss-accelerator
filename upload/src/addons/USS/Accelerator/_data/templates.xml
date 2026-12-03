@@ -48,7 +48,7 @@
   <template type="public" title="report_content_uss_acc_shout" version_id="1020070" version_string="1.2.0"><![CDATA[<div class="block-row block-row--separated">
 	{{ bb_code($report.content_info.message, 'uss_acc_shout', $content ?: $report.User) }}
 </div>]]></template>
-  <template type="public" title="uss_acc_chat.less" version_id="1020270" version_string="1.2.2"><![CDATA[// USS Accelerator shared chat look (DESIGN.md C4): the Telegram-style bubbles, grouping, tail, meta line, day
+  <template type="public" title="uss_acc_chat.less" version_id="1020370" version_string="1.2.3"><![CDATA[// USS Accelerator shared chat look (DESIGN.md C4): the Telegram-style bubbles, grouping, tail, meta line, day
 // pill, jump button, typing line and pill composer used by both the shoutbox (uss_acc_shoutbox.less) and the
 // Messenger (uss_acc_messenger.less).  Rules:
 // - every colour, font and size comes from style properties, property accessors and XF's property mixins, so
@@ -202,8 +202,22 @@
 	&.is-target .ussAccChat-bubble,
 	&.is-editing .ussAccChat-bubble
 	{
-		outline: 2px solid @xf-linkColor;
+		outline: 2px solid @xf-borderColorFeature;
 		outline-offset: 2px;
+	}
+
+	// the row is focusable for arrow-key navigation.  A mouse click must not leave the browser's heavy
+	// black focus box around the bubble; keyboard focus still gets a visible, theme-coloured ring.
+	&:focus
+	{
+		outline: none;
+	}
+
+	&:focus-visible
+	{
+		outline: 2px solid @xf-borderColorFeature;
+		outline-offset: 2px;
+		border-radius: @ussAccChat-radius;
 	}
 }
 

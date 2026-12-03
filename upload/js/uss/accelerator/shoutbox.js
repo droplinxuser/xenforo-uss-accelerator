@@ -804,7 +804,7 @@
 				}
 			}
 			const mine = (meta, fn) => meta && meta.channel === this.channel && this.channel && fn()
-			for (const type of ['shout', 'shout_up', 'shout_del', 'shout_trim', 'shout_resync', 'resync'])
+			for (const type of ['shout', 'shout_up', 'shout_del', 'shout_trim', 'shout_prune', 'shout_resync', 'resync'])
 			{
 				on(type, (d, meta) => mine(meta, () => this.onSignal(type, d || {})))
 			}
@@ -1126,6 +1126,22 @@
 				case 'resync':
 					this.requestSync(this.reconnectDelay())
 					break
+
+				case 'shout_prune':
+				{
+					// a moderator cleared the room: drop everything now, and remember the old ids as a
+					// floor so an in-flight sync cannot put them back before the empty window arrives
+					const upTo = toInt(d.upTo)
+					if (upTo > this.floor)
+					{
+						this.floor = upTo
+					}
+					this.removeShouts(() => true, [])
+					this.vers.clear()
+					this.lastId = Math.max(this.lastId, upTo)
+					this.requestSync(0)
+					break
+				}
 			}
 		}
 
@@ -1408,6 +1424,20 @@
 				return Promise.resolve({ ok: false })
 			}
 			return this.send('edit', this.editUrl(id), { message: text }, false).then(r =>
+			{
+				this.afterReply(r)
+				return r
+			})
+		}
+
+		/** Moderator `/prune`: one request, then the normal empty-window reply clears every view. */
+		pruneAll ()
+		{
+			if (!this.cfg || !this.cfg.canPrune || this.writing() || this.mode === 'banned' || this.mode === 'off')
+			{
+				return Promise.resolve({ ok: false })
+			}
+			return this.send('prune', this.cfg.pruneUrl, {}, false).then(r =>
 			{
 				this.afterReply(r)
 				return r
@@ -1802,6 +1832,14 @@
 
 			// an edit whose shout left the window
 			this.eachView(v => v.checkEditing())
+			// a deep link whose target arrived with this window
+			this.eachView(v =>
+			{
+				if (!v.deepLinkDone)
+				{
+					v.deepLink()
+				}
+			})
 			return true
 		}
 
@@ -1869,6 +1907,8 @@
 			this.draft = ''
 			this.editAbort = null
 			this.noticeTimer = 0
+			this.deepLinkDone = false
+			this.deepLinkTries = 0
 			this.failNotice = false // the notice shows a failed send / save: it stays until the next try
 			this.fitFrame = 0
 			this.fitTop = NaN // the root's document top at the last fit
@@ -2093,6 +2133,13 @@
 			this.listen(root, 'contextmenu', e => this.onContextMenu(e))
 			this.listen(root, 'keydown', e => this.onKeydown(e))
 			this.listen(root, 'focusin', e => this.onFocusIn(e))
+			// a #shout-<id> link clicked while the room is already open changes only the hash
+			this.listen(window, 'hashchange', () =>
+			{
+				this.deepLinkDone = false
+				this.deepLinkTries = 0
+				this.deepLink()
+			})
 			// hover shows a shout's actions (CSS): build them as the pointer enters it, before that paints
 			this.listen(this.list, 'pointerover', e =>
 			{
@@ -2479,18 +2526,49 @@
 			const m = /^#shout-(\d+)$/.exec(window.location.hash || '')
 			if (!m)
 			{
+				this.deepLinkDone = true
 				return
 			}
 			const li = this.byId(toInt(m[1]))
 			if (!li)
 			{
-				this.notice(phrase('uss_acc_shout_not_in_view'))
+				// the server window may not contain the target yet (a fresh reply, a boot sync): retry
+				// after the next applied window; only then say it is not in view
+				if (this.deepLinkTries++ >= 3)
+				{
+					this.deepLinkDone = true
+					this.notice(phrase('uss_acc_shout_not_in_view'))
+				}
 				return
 			}
+			this.deepLinkDone = true
+			// a later hash change replaces the highlight, never leaves two
+			for (const old of this.list.querySelectorAll(':scope > li.js-ussShout.is-target'))
+			{
+				old.classList.remove('is-target')
+			}
 			li.classList.add('is-target')
+			const target = li
+			setTimeout(() =>
+			{
+				if (target.isConnected)
+				{
+					target.classList.remove('is-target')
+				}
+			}, 2500)
 			const s = this.scroll
 			const offset = li.getBoundingClientRect().top - s.getBoundingClientRect().top
 			this.setScrollTop(s.scrollTop + offset - (s.clientHeight - li.offsetHeight) / 2)
+			// the browser's own #shout-<id> fragment scroll can move the whole room above the viewport;
+			// put the room back in view, then centre the target inside it
+			try
+			{
+				this.root.scrollIntoView({ block: 'start' })
+			}
+			catch (e)
+			{
+				// no scrollIntoView (very old browser): the inner scroll still works
+			}
 			this.pinned = this.isAtBottom()
 			if (!this.pinned)
 			{
@@ -3578,6 +3656,11 @@
 				this.submitEdit(text)
 				return
 			}
+			if (text.trim().toLowerCase() === '/prune' && this.cfg && this.cfg.canPrune)
+			{
+				this.prune()
+				return
+			}
 
 			let pending = null
 			if (this.pendingTpl && this.pendingTpl.content && this.pendingTpl.content.firstElementChild)
@@ -3606,6 +3689,56 @@
 			if (r && r.ok)
 			{
 				// the visitor's own shout, sent from this view: always shown
+				this.scrollToBottom(false)
+				return
+			}
+			if (!this.input.value)
+			{
+				this.setInput(text)
+			}
+			if (r && r.error)
+			{
+				this.notice(r.error)
+			}
+			else if (r && r.failed)
+			{
+				this.noticeNotSent(phrase('uss_acc_shout_not_sent'))
+			}
+		}
+
+		/** Moderator `/prune`, after the confirmation: keep the draft unless the server clears the room. */
+		async prune ()
+		{
+			if (!this.input || this.form.hidden || Room.writing())
+			{
+				return
+			}
+			let confirmed = false
+			try
+			{
+				confirmed = window.confirm(phrase('uss_acc_shout_prune_confirm'))
+			}
+			catch (e)
+			{
+				confirmed = false
+			}
+			if (!confirmed)
+			{
+				this.input.focus({ preventScroll: true })
+				return
+			}
+
+			const text = this.input.value
+			this.clearFailNotice()
+			const r = await Room.pruneAll()
+			if (this.destroyed)
+			{
+				return
+			}
+			if (r && r.ok)
+			{
+				this.setInput('')
+				this.notice(phrase('uss_acc_shout_pruned'))
 				this.scrollToBottom(false)
 				return
 			}

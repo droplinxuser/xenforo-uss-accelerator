@@ -1,6 +1,6 @@
 # USS Accelerator (XenForo 2.3 add-on)
 
-Add-on ID `USS/Accelerator`, version 1.2.2 (`1020270`). Requires XenForo 2.3.0+ (built and checked
+Add-on ID `USS/Accelerator`, version 1.2.3 (`1020370`). Requires XenForo 2.3.0+ (built and checked
 against the 2.3.14 sources) and PHP 8.5+ (8.6 is the rollback series and must also work).
 
 The add-on is built for the `setup.sh` stack: compiled nginx with the guest `fastcgi_cache`
@@ -255,7 +255,9 @@ actually uses; its shouts, bans, permissions and widgets can be imported (below)
 - **Retention.** The newest `ussAccShoutboxDisplay` shouts (10–100) are shown; there is no history
   beyond them. The cron entry "USS Accelerator: purge old shouts" (every 15 minutes) deletes shouts
   older than `ussAccShoutboxMaxAge` hours and beyond the newest `ussAccShoutboxKeep`, and lifts expired
-  bans. Reports keep their own copy of the reported text.
+  bans. Reports keep their own copy of the reported text. Moderators with the `prune` permission can
+  type `/prune` in the composer to clear the room immediately (with a confirmation first); every open
+  client clears live and posting continues normally.
 - **Guests.** No access by default. Granting the guest group "View the shoutbox" lets guests read by
   polling (no token, no composer; rate-limited per address in PHP).
 - **Style.** Shoutbox and Messenger share `uss_acc_chat.less` (bubbles with tails, own messages at the
@@ -276,6 +278,7 @@ Permissions (ACP → Groups & permissions; group "Shoutbox permissions" and, for
 | Edit any shout (`editAny`) | `forum.editAnyPost` |
 | Delete any shout (`deleteAny`) | `forum.deleteAnyPost` |
 | Ban members from the shoutbox (`ban`) | `general.banUser` |
+| Prune the shoutbox (`prune`) | shoutbox `deleteAny` (one-time upgrade default) |
 
 The defaults are copied (group and per-member entries) only when no shoutbox permission is set yet, so
 an upgrade never overwrites permissions an administrator has changed. "Bypass flood check" and "Report
@@ -401,7 +404,7 @@ XF_DEV_ROOT=/var/www/xf-dev XF_AS=www-data tools/build-xf-addon.sh
 # PAGE_CONTAINER drift check: ok (84 lines, 40d26d2e…)
 # build-xf-addon: xf-addon:upgrade USS/Accelerator ...
 # build-xf-addon: xf-addon:build-release USS/Accelerator
-# -> dist/USS-Accelerator-1.2.2.zip
+# -> dist/USS-Accelerator-1.2.3.zip
 ```
 
 The script:
@@ -440,7 +443,7 @@ To install or upgrade a board, use ACP → Add-ons → Install/upgrade from arch
 From the command line:
 
 ```sh
-unzip USS-Accelerator-1.2.2.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
+unzip USS-Accelerator-1.2.3.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
 php cmd.php xf:addon-upgrade USS/Accelerator    # or xf:addon-install on a new board
 ```
 
@@ -448,7 +451,7 @@ The repository's bench harness (`tests/bench-php-matrix/install-addons.sh`) pick
 `/root/work/pkg/xenforo_addon_*.zip`. Copy the zip there under that name:
 
 ```sh
-scp dist/USS-Accelerator-1.2.2.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.2.2.zip
+scp dist/USS-Accelerator-1.2.3.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.2.3.zip
 ssh root@203.0.113.10 'tests/bench-php-matrix/install-addons.sh USS/Accelerator'
 ```
 

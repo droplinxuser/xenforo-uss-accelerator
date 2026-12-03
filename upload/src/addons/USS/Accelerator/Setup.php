@@ -76,6 +76,16 @@ class Setup extends AbstractSetup
 		$this->seedBanCache();
 	}
 
+	/**
+	 * 1.2.3: the new `prune` moderator permission, granted to the groups and members that may ban
+	 * (the destructive command follows the same staff boundary).  Existing installations already have
+	 * shoutbox permission entries, so applyShoutboxDefaults() will not run again.
+	 */
+	public function upgrade1020370Step1(): void
+	{
+		$this->applyShoutboxPruneDefault();
+	}
+
 	public function uninstallStep1(): void
 	{
 		try
@@ -224,6 +234,9 @@ class Setup extends AbstractSetup
 			$this->applyGlobalPermission('ussAccShoutbox', 'editAny', 'forum', 'editAnyPost');
 			$this->applyGlobalPermission('ussAccShoutbox', 'deleteAny', 'forum', 'deleteAnyPost');
 			$this->applyGlobalPermission('ussAccShoutbox', 'ban', 'general', 'banUser');
+			// Copy the native delete-any entries: core's ban permission is often user-level only, while
+			// deleteAny covers the moderator group as well.
+			$this->applyGlobalPermission('ussAccShoutbox', 'prune', 'ussAccShoutbox', 'deleteAny');
 
 			$db->delete(
 				'xf_permission_entry',
@@ -231,6 +244,36 @@ class Setup extends AbstractSetup
 				['ussAccShoutbox', User::GROUP_GUEST]
 			);
 
+			$this->app->jobManager()->enqueueUnique('permissionRebuild', PermissionRebuild::class);
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+		}
+	}
+
+	/**
+	 * Give the new `prune` permission the same groups and members as `ussAccShoutbox.deleteAny`,
+	 * but only while no shoutbox group-level `prune` entry exists (an administrator's later choices
+	 * are never overwritten).  Core's `general.banUser` is often user-level only, so deleteAny is the
+	 * source that also covers the moderator group.
+	 */
+	protected function applyShoutboxPruneDefault(): void
+	{
+		try
+		{
+			$db = $this->db();
+			if ($db->fetchOne(
+				"SELECT 1 FROM xf_permission_entry
+					WHERE permission_group_id = 'ussAccShoutbox' AND permission_id = 'prune'
+						AND user_group_id = ? AND user_id = 0 LIMIT 1",
+				[4]
+			))
+			{
+				return;
+			}
+
+			$this->applyGlobalPermission('ussAccShoutbox', 'prune', 'ussAccShoutbox', 'deleteAny');
 			$this->app->jobManager()->enqueueUnique('permissionRebuild', PermissionRebuild::class);
 		}
 		catch (\Throwable $e)

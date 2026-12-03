@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.3 (2026-12-03)
+
+Shoutbox:
+- Moderators can type `/prune` in the composer to delete every shout in the room. A confirmation
+  dialog is shown first; the command is refused for everyone else and is not a plain shout for them.
+  The new `prune` moderator permission is copied from the shoutbox `deleteAny` permission on upgrade,
+  so existing moderators can use it immediately.
+- The command clears every open shoutbox live through one coarse `shout_prune` signal; the old ids
+  become a floor, so an in-flight sync cannot bring a pruned window back. Posting works normally
+  afterwards.
+- The deep-link/edit ring around a shout bubble uses the style's feature border colour; the deep-link
+  highlight fades after 2.5 s, and a `#shout-<id>` link first puts the room in view before centring
+  the target, instead of leaving the scroller above the viewport.
+
 ## 1.2.2 (2026-12-03)
 
 From an in-depth UI, UX and performance pass on a production copy: five independent testers (shoutbox, Messenger,

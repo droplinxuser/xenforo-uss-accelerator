@@ -38,7 +38,7 @@ class SiropuImportService extends AbstractService
 	private const string BAN_REASON = 'Imported from Siropu Shoutbox';
 
 	/** Siropu permissions with a native counterpart (renamed in the copy where the name differs). */
-	private const array PERMISSIONS = ['view', 'use', 'editOwn', 'deleteOwn', 'likeShouts', 'editAny', 'deleteAny', 'ban'];
+	private const array PERMISSIONS = ['view', 'use', 'editOwn', 'deleteOwn', 'likeShouts', 'editAny', 'deleteAny', 'ban', 'prune'];
 
 	/**
 	 * @param array{dryRun?: bool, skip?: list<string>, force?: list<string>} $opts

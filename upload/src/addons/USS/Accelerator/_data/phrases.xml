@@ -120,6 +120,7 @@
   <phrase title="permission.ussAccShoutbox_editAny" version_id="1020070" version_string="1.2.0"><![CDATA[Edit any shout]]></phrase>
   <phrase title="permission.ussAccShoutbox_editOwn" version_id="1020070" version_string="1.2.0"><![CDATA[Edit own shouts]]></phrase>
   <phrase title="permission.ussAccShoutbox_post" version_id="1020070" version_string="1.2.0"><![CDATA[Post shouts]]></phrase>
+  <phrase title="permission.ussAccShoutbox_prune" version_id="1020370" version_string="1.2.3"><![CDATA[Prune the shoutbox]]></phrase>
   <phrase title="permission.ussAccShoutbox_react" version_id="1020070" version_string="1.2.0"><![CDATA[React to shouts]]></phrase>
   <phrase title="permission.ussAccShoutbox_view" version_id="1020070" version_string="1.2.0"><![CDATA[View the shoutbox]]></phrase>
   <phrase title="permission_interface.ussAccShoutboxModeratorPermissions" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox moderator permissions]]></phrase>
@@ -212,6 +213,8 @@
   <phrase title="uss_acc_shout_not_in_view" version_id="1020070" version_string="1.2.0"><![CDATA[This shout is no longer in the shoutbox.]]></phrase>
   <phrase title="uss_acc_shout_not_sent" version_id="1020270" version_string="1.2.2"><![CDATA[Your shout was not sent. Check your connection and try again.]]></phrase>
   <phrase title="uss_acc_shout_paused_resume" version_id="1020070" version_string="1.2.0"><![CDATA[Updates paused. Click to resume.]]></phrase>
+  <phrase title="uss_acc_shout_prune_confirm" version_id="1020370" version_string="1.2.3"><![CDATA[Delete every shout in the shoutbox? This cannot be undone.]]></phrase>
+  <phrase title="uss_acc_shout_pruned" version_id="1020370" version_string="1.2.3"><![CDATA[Shoutbox pruned.]]></phrase>
   <phrase title="uss_acc_shout_sending" version_id="1020070" version_string="1.2.0"><![CDATA[Sending…]]></phrase>
   <phrase title="uss_acc_shout_slow_down" version_id="1020070" version_string="1.2.0"><![CDATA[You are doing that too often. Please wait a moment.]]></phrase>
   <phrase title="uss_acc_shout_today" version_id="1020070" version_string="1.2.0"><![CDATA[Today]]></phrase>

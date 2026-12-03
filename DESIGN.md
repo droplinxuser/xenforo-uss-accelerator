@@ -1,6 +1,6 @@
-# USS Accelerator — XenForo 2.3 add-on design (v1.2.2)
+# USS Accelerator — XenForo 2.3 add-on design (v1.2.3)
 
-Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.2` (`version_id` 1020270),
+Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.3` (`version_id` 1020370),
 requires XenForo 2.3.0 (`2030070`) and PHP 8.5+.  Built for the `setup.sh` stack: compiled nginx with
 the guest `fastcgi_cache` (server-configs-nginx `h5bp/php_xf.conf`), source PHP-FPM 8.5 (static pool,
 OPcache JIT, `validate_timestamps=1`), MariaDB, Valkey on `/run/valkey/valkey.sock` used by
@@ -9,7 +9,7 @@ SV RedisCache for the XF cache **and sessions** (maxmemory-policy `allkeys-lru`)
 Guests on cacheable URLs never reach PHP.  This add-on targets everything else: logged-in members,
 guest cache bypasses, cache misses, and the page container work behind them.
 
-This document describes what **is implemented** in 1.2.2 (sections A, B, C, C2, C3 native shoutbox,
+This document describes what **is implemented** in 1.2.3 (sections A, B, C, C2, C3 native shoutbox,
 C4 shared chat style, request lifecycle) and keeps the design history (B2, B3) with a status on every
 item.  1.0.x and 1.1.0 were installed,
 linted with `php -l` and tested end to end on a XenForo 2.3.14 test forum; see "Verification" at
@@ -872,8 +872,9 @@ rules: signals only, HTML per viewer, members-only tokens, zero cost on pages wi
 | D16 | Room revision `rev` (XF cache key `uss_acc_shout_rev`, bumped after commit) lets an unchanged sync reply `{same: true}` with zero queries and no render. | Boot syncs and polls become one cache read. |
 | D17 | Requests that return a window carry a client sequence number; an older reply is discarded entirely. | A slow sync can never undo a newer post or edit (no vanishing own shout). |
 | D18 | Built as four work packages with zero file overlap: server PHP + `_data` (except templates), client JS, templates + LESS, Messenger restyle + docs. | Parallel build; the template and phrase files each have one owner. |
+| D19 | `/prune` is a composer command, not a shout: the client asks for confirmation, then `POST shouts/prune` deletes rows in batches, bumps the room revision and publishes one `shout_prune` with the old maximum id as a floor.  The new `prune` permission defaults to the shoutbox `deleteAny` entries, including group 4 and per-member moderators. | One destructive action, one request and one signal; a per-shout delete would exhaust the 2,000-event cap and an in-flight sync must not resurrect the old window. |
 
-Out of scope (v1): rooms, archive / search, top or active users, `/commands`, AI, rules, popup, sound,
+Out of scope (v1): rooms, archive / search, top or active users, `/commands` other than `/prune`, AI, rules, popup, sound,
 "load older", attachments, news feed, search index, reverse order, cross-tab reply sharing.
 
 ### Schema
@@ -915,11 +916,12 @@ xf_uss_acc_shout_ban
   runs `uninstallContentTypeData(['uss_acc_shout'])` and removes the `uss_acc_shout_ban` /
   `uss_acc_shout_unban` moderator log rows.
 - Permissions (`ussAccShoutbox`, flags): `view`, `post`, `editOwn`, `deleteOwn`, `react` (interface group
-  `ussAccShoutboxPermissions`), `editAny`, `deleteAny`, `ban` (moderator group
+  `ussAccShoutboxPermissions`), `editAny`, `deleteAny`, `ban`, `prune` (moderator group
   `ussAccShoutboxModeratorPermissions`).  Defaults are copied with `applyGlobalPermission()` from
   `general.viewNode`, `forum.postReply`, `forum.editOwnPost`, `forum.deleteOwnPost`, `forum.react`,
-  `forum.editAnyPost`, `forum.deleteAnyPost`, `general.banUser`, only when no `ussAccShoutbox` entry
-  exists yet; then the guest group's entries are deleted (D13) and a permission rebuild is queued.
+  `forum.editAnyPost`, `forum.deleteAnyPost`, `general.banUser` (and the new `prune` from the shoutbox
+  `deleteAny` entries), only when no `ussAccShoutbox` entry exists yet; then the guest group's entries
+  are deleted (D13) and a permission rebuild is queued.
 - Content type `uss_acc_shout`: entity, alert (`mention`, `reaction`, opt-out), reaction (not counted,
   no news feed), report (snapshot `{message, shout_id, shout_date, user}`; moderators act with
   `editAny`, `deleteAny` or `ban`, read directly so it works while the feature is off), moderator log
@@ -976,8 +978,8 @@ All shoutbox data reaches the browser through `POST shouts/sync`, `shouts/post` 
 Every reply of `ShoutController` sends `Cache-control: private, no-store, max-age=0`.  Rate limits
 (`Realtime\RateLimit::retryAfter`, the body of the old `LiveController::ussAccRateLimited`, same keys):
 sync per member `max(120, 2 × ussAccLiveFetchPerMinute)` per minute (0 = no cap when that option is 0),
-per guest IP hash 30; react / edit / delete POSTs 20 per minute unless the visitor has `editAny` or
-`deleteAny`; posting uses the flood check.
+per guest IP hash 30; react / edit / delete POSTs 20 per minute unless the visitor has `editAny`,
+`deleteAny` or `prune`; posting uses the flood check.
 
 ### Events
 
@@ -990,14 +992,16 @@ Publishing happens only when `Config::get()->shoutbox && canPublish()`.
 | `shout_up` | `{t, id, v}` (new `ver`) | `Shout::_postSave` on update when `ver` changed (edit, reaction) |
 | `shout_del` | `{t, id}` | `Shout::_postDelete` |
 | `shout_trim` | `{t, upTo}` | `ShoutRepository::purge()` (cron) |
+| `shout_prune` | `{t, upTo}` | `ShoutRepository::prune()` (`/prune`) |
 | `shout_resync` | `{t}` | `ShoutRepository::deleteByUser()` (spam clean-up), the Siropu import |
 | (server unsubscribe of main + twin) | — | `ShoutBan` save while active (`Publisher::queueUnsubscribe`) |
 | `typing` (twin) | `{t:'typing'}` from the browser; `meta.info = {u, n, …}` from the token | members who may post (rt throttles to 4 s) |
 
-Coalesce keys `shout:<id>`, `shout_up:<id>`, `shout_del:<id>`, `shout_trim`, `shout_resync`.  Client
+Coalesce keys `shout:<id>`, `shout_up:<id>`, `shout_del:<id>`, `shout_trim`, `shout_prune`, `shout_resync`.  Client
 reactions: `shout` → sync after 0–1.2 s unless the id is held, tombstoned or below the floor (never
 ignored because `id <= lastId`: commits can arrive out of order); `shout_up` → sync after 0–3 s when
-the held `ver` differs; `shout_del` / `shout_trim` → removal without a fetch; `shout_resync`, `resync`
+the held `ver` differs; `shout_del` / `shout_trim` → removal without a fetch; `shout_prune` → remove
+every item, raise the floor to `upTo`, clear `vers` and sync immediately; `shout_resync`, `resync`
 → sync after 0–min(10 s, 2 × poll); `revoked` → one sync, then poll mode.
 
 ### Tokens
@@ -1206,6 +1210,13 @@ Navigation API rewrite for 1.0.
   a diff and fails).  Without `XF_TEMPLATES_XML` the upstream check is skipped with a warning.
 
 ## Verification
+
+1.2.3 (2026-12-03, XenForo 2.3.14 test forum): `/prune` passed nine browser checks (moderator and
+limited/member permission tiers, live clearing on a second client, draft preservation, confirmation,
+non-moderator refusal, SPA navigation, posting after prune, deep-link visibility and ring) plus direct
+HTTP checks for CSRF, non-moderator 403, empty-room prune and post-prune recovery.  The existing
+shoutbox probe passed its functional checks; its S33 jump-button check is state-dependent and passed
+again on a fuller room.
 
 1.2.2 (2026-12-03, XenForo 2.3.14 test forum): the native shoutbox end-to-end probe passed 37/37
 checks (1 skip: guest access off by default), including moderator bans, typing, edits and deletes;

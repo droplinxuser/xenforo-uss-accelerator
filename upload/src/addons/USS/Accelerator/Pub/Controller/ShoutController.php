@@ -28,6 +28,7 @@ use function array_combine, array_flip, array_map, array_slice, array_unique, ar
  *   GET  shouts/                  full page (uss_acc_shoutbox_page)
  *   POST shouts/sync              WindowReply: the visitor's window index + HTML of new/changed/needed shouts
  *   POST shouts/post              new shout, then a WindowReply (+ posted)
+ *   POST shouts/prune             moderator `/prune`: hard-delete every shout (empty window reply)
  *   GET  shouts/<id>/edit         {shout_id, message: raw BB code, mentions as @name}
  *   POST shouts/<id>/edit         save, then a WindowReply rendering <id> (+ edited)
  *   GET|POST shouts/<id>/delete   overlay / hard delete
@@ -158,6 +159,26 @@ class ShoutController extends AbstractController
 			'',
 			['posted' => (int) $shout->shout_id]
 		);
+	}
+
+	/**
+	 * Moderator `/prune`: delete every shout in the room.  Returns the normal window reply (empty), so
+	 * every mounted view clears through the same sync contract; other clients get the coarse
+	 * `shout_prune` signal and their own empty sync.
+	 */
+	public function actionPrune(ParameterBag $params)
+	{
+		$this->assertPostOnly();
+
+		$visitor = \XF::visitor();
+		if (!$visitor->user_id || !$visitor->hasPermission('ussAccShoutbox', 'prune'))
+		{
+			return $this->noPermission();
+		}
+
+		$count = $this->getShoutRepo()->prune();
+
+		return $this->syncReply([], [], [], '', ['pruned' => $count]);
 	}
 
 	public function actionEdit(ParameterBag $params)
@@ -518,12 +539,14 @@ class ShoutController extends AbstractController
 	}
 
 	/**
-	 * React, edit and delete POSTs; moderators (editAny / deleteAny) are never capped.
+	 * React, edit and delete POSTs; moderators (editAny / deleteAny / prune) are never capped.
 	 */
 	protected function checkWriteRate(): ?AbstractReply
 	{
 		$visitor = \XF::visitor();
-		if ($visitor->hasPermission('ussAccShoutbox', 'editAny') || $visitor->hasPermission('ussAccShoutbox', 'deleteAny'))
+		if ($visitor->hasPermission('ussAccShoutbox', 'editAny')
+			|| $visitor->hasPermission('ussAccShoutbox', 'deleteAny')
+			|| $visitor->hasPermission('ussAccShoutbox', 'prune'))
 		{
 			return null;
 		}
