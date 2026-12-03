@@ -189,11 +189,13 @@
   <phrase title="uss_acc_shout_by_x" version_id="1020070" version_string="1.2.0"><![CDATA[Shout by {username}]]></phrase>
   <phrase title="uss_acc_shout_cannot_ban_self" version_id="1020070" version_string="1.2.0"><![CDATA[You cannot ban yourself.]]></phrase>
   <phrase title="uss_acc_shout_chars_left" version_id="1020070" version_string="1.2.0"><![CDATA[{count} characters left]]></phrase>
+  <phrase title="uss_acc_shout_chars_over" version_id="1020270" version_string="1.2.2"><![CDATA[{count} characters too many]]></phrase>
   <phrase title="uss_acc_shout_connecting" version_id="1020070" version_string="1.2.0"><![CDATA[Connecting…]]></phrase>
   <phrase title="uss_acc_shout_delete" version_id="1020070" version_string="1.2.0"><![CDATA[Delete shout]]></phrase>
   <phrase title="uss_acc_shout_delete_confirm" version_id="1020070" version_string="1.2.0"><![CDATA[Please confirm that you want to delete this shout:]]></phrase>
   <phrase title="uss_acc_shout_deleted" version_id="1020070" version_string="1.2.0"><![CDATA[Shout deleted.]]></phrase>
   <phrase title="uss_acc_shout_edit_gone" version_id="1020070" version_string="1.2.0"><![CDATA[The shout you were editing was deleted.]]></phrase>
+  <phrase title="uss_acc_shout_edit_not_saved" version_id="1020270" version_string="1.2.2"><![CDATA[Your edit was not saved. Check your connection and try again.]]></phrase>
   <phrase title="uss_acc_shout_edited" version_id="1020070" version_string="1.2.0"><![CDATA[edited]]></phrase>
   <phrase title="uss_acc_shout_editing" version_id="1020070" version_string="1.2.0"><![CDATA[Editing shout]]></phrase>
   <phrase title="uss_acc_shout_ends" version_id="1020070" version_string="1.2.0"><![CDATA[Ends]]></phrase>
@@ -205,6 +207,7 @@
   <phrase title="uss_acc_shout_no_bans" version_id="1020070" version_string="1.2.0"><![CDATA[No members are banned from the shoutbox.]]></phrase>
   <phrase title="uss_acc_shout_no_shouts" version_id="1020070" version_string="1.2.0"><![CDATA[No shouts yet. Say hello!]]></phrase>
   <phrase title="uss_acc_shout_not_in_view" version_id="1020070" version_string="1.2.0"><![CDATA[This shout is no longer in the shoutbox.]]></phrase>
+  <phrase title="uss_acc_shout_not_sent" version_id="1020270" version_string="1.2.2"><![CDATA[Your shout was not sent. Check your connection and try again.]]></phrase>
   <phrase title="uss_acc_shout_paused_resume" version_id="1020070" version_string="1.2.0"><![CDATA[Updates paused. Click to resume.]]></phrase>
   <phrase title="uss_acc_shout_sending" version_id="1020070" version_string="1.2.0"><![CDATA[Sending…]]></phrase>
   <phrase title="uss_acc_shout_slow_down" version_id="1020070" version_string="1.2.0"><![CDATA[You are doing that too often. Please wait a moment.]]></phrase>

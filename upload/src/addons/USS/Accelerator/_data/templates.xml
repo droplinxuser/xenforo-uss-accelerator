@@ -48,7 +48,7 @@
   <template type="public" title="report_content_uss_acc_shout" version_id="1020070" version_string="1.2.0"><![CDATA[<div class="block-row block-row--separated">
 	{{ bb_code($report.content_info.message, 'uss_acc_shout', $content ?: $report.User) }}
 </div>]]></template>
-  <template type="public" title="uss_acc_chat.less" version_id="1020170" version_string="1.2.1"><![CDATA[// USS Accelerator shared chat look (DESIGN.md C4): the Telegram-style bubbles, grouping, tail, meta line, day
+  <template type="public" title="uss_acc_chat.less" version_id="1020270" version_string="1.2.2"><![CDATA[// USS Accelerator shared chat look (DESIGN.md C4): the Telegram-style bubbles, grouping, tail, meta line, day
 // pill, jump button, typing line and pill composer used by both the shoutbox (uss_acc_shoutbox.less) and the
 // Messenger (uss_acc_messenger.less).  Rules:
 // - every colour, font and size comes from style properties, property accessors and XF's property mixins, so
@@ -106,6 +106,13 @@
 	padding: @xf-paddingMedium;
 	padding-block-end: calc(@xf-paddingMedium + 1.4em);
 	scroll-padding-block-end: 8px;
+
+	// a list rendered oldest first stays hidden until the consumer has scrolled it to the newest message (an
+	// inline script right after it, else the consumer's init); never without JS
+	.has-js &.is-unpositioned
+	{
+		visibility: hidden;
+	}
 }
 
 .ussAccChat-msgs
@@ -262,7 +269,9 @@
 	border-radius: @ussAccChat-radius;
 	background: var(--ussAccChat-otherBg);
 	color: var(--ussAccChat-otherFg);
-	box-shadow: 0 1px 0 @xf-borderColorLight;
+	// the bubble's edge: in many styles its background is within a few percent of the chat background, so a
+	// soft shadow in the text colour (dark in light styles, light in dark ones) outlines it, as Telegram does
+	box-shadow: 0 1px 2px fade(@xf-textColor, 20%);
 	overflow-wrap: anywhere;
 
 	.is-own &
@@ -378,9 +387,11 @@
 	color: @xf-textColorDimmed;
 	white-space: nowrap;
 
+	// the own bubble is tinted towards the link colour: a link-tinted muted colour fell below 4.5:1 on it in
+	// dark styles; the bubble's own text colour, faded, keeps the contrast in light and dark
 	.is-own &
 	{
-		color: mix(@xf-linkColor, @xf-textColorMuted, 45%);
+		color: fade(@xf-textColor, 75%);
 	}
 }
 
@@ -628,7 +639,8 @@
 	border-radius: 50%;
 	border: 0;
 	background: transparent;
-	color: @xf-textColorMuted;
+	// dimmed, not muted: muted icons fell below 3:1 on the composer in dark styles
+	color: @xf-textColorDimmed;
 	display: grid;
 	place-items: center;
 	cursor: pointer;
@@ -752,6 +764,17 @@
 	text-align: center;
 	padding: @xf-paddingLarge;
 	color: @xf-textColorMuted;
+}
+
+// an empty room: the text in the middle of the scroller, not under its top edge (min-height against the
+// scroller's content box, so its padding stays and nothing scrolls)
+.ussAccChat-empty:not([hidden])
+{
+	box-sizing: border-box;
+	min-height: 100%;
+	display: flex;
+	align-items: center;
+	justify-content: center;
 }
 
 .ussAccChat-resume
@@ -2443,7 +2466,7 @@ grouping are added by messenger.js across pages.</xf:comment>
 	<xf:css src="uss_acc_live.less" />
 	<xf:js src="uss/accelerator/realtime.js" min="1" />
 </xf:if>]]></template>
-  <template type="public" title="uss_acc_shout_ban" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:title>{{ phrase('uss_acc_shout_ban_x', {'name': $user.username}) }}</xf:title>
+  <template type="public" title="uss_acc_shout_ban" version_id="1020270" version_string="1.2.2"><![CDATA[<xf:title>{{ phrase('uss_acc_shout_ban_x', {'name': $user.username}) }}</xf:title>
 
 <xf:set var="$activeBan" value="{{ ($ban AND $ban.isActive()) ? $ban : null }}" />
 
@@ -2456,13 +2479,15 @@ grouping are added by messenger.js across pages.</xf:comment>
 				</xf:formrow>
 			</xf:if>
 
-			<xf:radiorow name="length" value="{{ ($activeBan AND $activeBan.end_date) ? 'until' : 'permanent' }}"
+			<xf:comment>A temporary ban (until tomorrow) is preselected: a permanent one is always a deliberate choice,
+			never one reflex click on Save.  An active permanent ban keeps its own setting.</xf:comment>
+			<xf:radiorow name="length" value="{{ ($activeBan AND !$activeBan.end_date) ? 'permanent' : 'until' }}"
 				label="{{ phrase('uss_acc_shout_ban_length') }}">
 
-				<xf:option value="permanent" label="{{ phrase('uss_acc_shout_ban_permanent') }}" />
 				<xf:option value="until" label="{{ phrase('uss_acc_shout_ban_until') }}">
-					<xf:dateinput name="end_date" value="{{ ($activeBan AND $activeBan.end_date) ? date($activeBan.end_date, 'picker') : '' }}" />
+					<xf:dateinput name="end_date" value="{{ ($activeBan AND $activeBan.end_date) ? date($activeBan.end_date, 'picker') : date($xf.time + 86400, 'picker') }}" />
 				</xf:option>
+				<xf:option value="permanent" label="{{ phrase('uss_acc_shout_ban_permanent') }}" />
 			</xf:radiorow>
 
 			<xf:textboxrow name="reason" value="{$ban.reason}" maxlength="255"
@@ -2471,10 +2496,11 @@ grouping are added by messenger.js across pages.</xf:comment>
 		<xf:submitrow icon="save" />
 	</div>
 </xf:form>]]></template>
-  <template type="public" title="uss_acc_shout_bans" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator shoutbox bans (DESIGN.md C3): shouts/bans, for members with the shoutbox "ban"
+  <template type="public" title="uss_acc_shout_bans" version_id="1020270" version_string="1.2.2"><![CDATA[<xf:comment>USS Accelerator shoutbox bans (DESIGN.md C3): shouts/bans, for members with the shoutbox "ban"
 permission.  Lifting a ban posts to shouts/lift-ban, which returns here.</xf:comment>
 <xf:title>{{ phrase('uss_acc_shout_bans') }}</xf:title>
-<xf:breadcrumb href="{{ link('shouts') }}">{{ phrase('uss_acc_shoutbox') }}</xf:breadcrumb>
+<xf:comment>No breadcrumb of its own: the shouts route's navigation context (ussAccShoutbox) already adds the
+Shoutbox crumb.</xf:comment>
 <xf:head option="metaNoindex"><meta name="robots" content="noindex" /></xf:head>
 
 <xf:if is="$bans is not empty">
@@ -2534,7 +2560,7 @@ permission.  Lifting a ban posts to shouts/lift-ban, which returns here.</xf:com
 		<xf:submitrow icon="delete" rowtype="simple" />
 	</div>
 </xf:form>]]></template>
-  <template type="public" title="uss_acc_shoutbox" version_id="1020170" version_string="1.2.1"><![CDATA[<xf:comment>USS Accelerator shoutbox (DESIGN.md C3).  Macros only: "shoutbox" is the whole room (used by the
+  <template type="public" title="uss_acc_shoutbox" version_id="1020270" version_string="1.2.2"><![CDATA[<xf:comment>USS Accelerator shoutbox (DESIGN.md C3).  Macros only: "shoutbox" is the whole room (used by the
 uss_acc_shoutbox_widget widget and the uss_acc_shoutbox_page page), "composer" its pill composer, "banned" the notice a
 shoutbox-banned member sees instead.  shoutbox.js reads the room's configuration from data-uss-shout and drives every
 js-ussShout* hook below; the look is the shared uss_acc_chat.less plus uss_acc_shoutbox.less (style properties only).
@@ -2550,7 +2576,7 @@ The scroller is not a live region: new shouts are announced through the polite j
 		data-xf-init="uss-acc-shoutbox"
 		data-uss-shout="{{ $params.cfg|json }}"{{ ($mode == 'widget' AND $height) ? ' style="--ussAccShout-h: ' . $height . 'px"' : '' }}>
 		<div class="ussAccChat-scrollWrap">
-			<div class="ussAccChat-scroll js-ussShoutScroll" role="region" tabindex="0"
+			<div class="ussAccChat-scroll js-ussShoutScroll is-unpositioned" role="region" tabindex="0"
 				aria-label="{{ phrase('uss_acc_shoutbox')|for_attr }}"
 				data-xf-init="lightbox"
 				data-message-selector=".js-ussShout"
@@ -2563,6 +2589,10 @@ The scroller is not a live region: new shouts are announced through the polite j
 				</ol>
 				<div class="ussAccChat-empty js-ussShoutEmpty"{{ $params.rows ? ' hidden' : '' }}>{{ phrase('uss_acc_shout_no_shouts') }}</div>
 			</div>
+			<xf:comment>Server-rendered oldest first: hidden (is-unpositioned) until it shows the newest shouts.  This
+			runs as soon as the list is parsed, long before the deferred shoutbox.js; that also reveals it after an
+			SPA / AJAX insert (which does not run it) and after a #shout-id deep link (left to it here).</xf:comment>
+			<script>(function (s) { s = s && s.previousElementSibling; if (s && !/^#shout-[0-9]+$/.test(window.location.hash)) { s.scrollTop = s.scrollHeight; s.classList.remove('is-unpositioned'); } })(document.currentScript);</script>
 			<div class="ussAccChat-typing js-ussShoutTyping" aria-live="polite"></div>
 			<button type="button" class="ussAccChat-jump js-ussShoutJump" hidden
 				aria-label="{{ phrase('uss_acc_shout_jump_new')|for_attr }}">
@@ -2632,7 +2662,7 @@ The scroller is not a live region: new shouts are announced through the polite j
 		{{ $banEnd ? phrase('uss_acc_shout_you_are_banned_until_x', {'date': date_time($banEnd)}) : phrase('uss_acc_shout_you_are_banned') }}
 	</div>
 </xf:macro>]]></template>
-  <template type="public" title="uss_acc_shoutbox.less" version_id="1020170" version_string="1.2.1"><![CDATA[// USS Accelerator shoutbox (DESIGN.md C3): the shoutbox-only layer over the shared uss_acc_chat.less.  Every
+  <template type="public" title="uss_acc_shoutbox.less" version_id="1020270" version_string="1.2.2"><![CDATA[// USS Accelerator shoutbox (DESIGN.md C3): the shoutbox-only layer over the shared uss_acc_chat.less.  Every
 // override is scoped with two classes (.ussAccShout .ussAccChat-...), so the load order of the two stylesheets
 // never matters.  Heights: the widget's height option sets --ussAccShout-h inline; on the full page shoutbox.js
 // measures it below the theme's header.
@@ -2662,6 +2692,14 @@ The scroller is not a live region: new shouts are announced through the polite j
 	overscroll-behavior: auto;
 }
 
+// a member banned while the room is open: the room shrinks to the ban notice (shoutbox.js is-banned), as the
+// reloaded page shows it, instead of keeping the fitted or widget height around a short notice
+.ussAccShout.is-banned
+{
+	height: auto;
+	min-height: 0;
+}
+
 .ussAccShout .ussAccChat-bubble
 {
 	position: relative;
@@ -2681,11 +2719,28 @@ The scroller is not a live region: new shouts are announced through the polite j
 	margin-block-start: .35em;
 }
 
-// the actions are an overlay pill on the bubble's top edge (they sit inside the bubble in the markup)
+.ussAccShout .ussAccChat-body
+{
+	// contains the time when it floats onto a line of its own (under an image)
+	display: flow-root;
+
+	// an image takes a line of its own (Telegram's media bubble): a float placed after an inline image would
+	// sit at the top of the image's tall line, the time at the image's top corner and the text at its foot
+	.bbImageWrapper
+	{
+		display: block;
+		width: fit-content;
+		max-width: 100%;
+	}
+}
+
+// the actions are an overlay pill on the bubble's top edge (they sit inside the bubble in the markup).  It starts
+// inside the shout's own spacing above the bubble (uss_acc_chat.less: 2px between the bubbles of a group, 10px
+// between groups), so it never covers the bubble above and the time at that bubble's inline end
 .ussAccShout .ussAccChat-actions
 {
 	position: absolute;
-	inset-block-start: -14px;
+	inset-block-start: -2px;
 	inset-inline-end: 4px;
 	z-index: 2;
 	.xf-contentBase();
@@ -2743,6 +2798,12 @@ The scroller is not a live region: new shouts are announced through the polite j
 	}
 }
 
+// a group's first shout has the 10px group gap above it
+.ussAccShout .ussAccChat-msg.is-groupStart .ussAccChat-actions
+{
+	inset-block-start: -8px;
+}
+
 // inside an own (accented) bubble the pill's links keep the pill's colours, not the accented link colour
 // (one class more than the shared .is-own .ussAccChat-bubble link rule)
 .ussAccShout .ussAccChat-bubble .ussAccChat-actions a:not(.button):not(.u-concealed)
@@ -2762,9 +2823,36 @@ The scroller is not a live region: new shouts are announced through the polite j
 	opacity: .55;
 }
 
+// the length counter (shown near the limit) on a line of its own under the composer row: inline it squeezed
+// the input on phones to a dozen characters a line
+.m-ussAccShoutCountBelow()
+{
+	.ussAccChat-composerRow
+	{
+		flex-wrap: wrap;
+	}
+
+	.ussAccChat-count
+	{
+		order: 1;
+		flex-basis: 100%;
+		text-align: end;
+	}
+}
+
+@media (max-width: @xf-responsiveNarrow)
+{
+	.ussAccShout
+	{
+		.m-ussAccShoutCountBelow();
+	}
+}
+
 // narrow containers (sidebar widgets, phones): smaller avatars and tools, wider bubbles
 .ussAccShout.is-narrow
 {
+	.m-ussAccShoutCountBelow();
+
 	.ussAccChat-avatar .avatar
 	{
 		width: 24px;

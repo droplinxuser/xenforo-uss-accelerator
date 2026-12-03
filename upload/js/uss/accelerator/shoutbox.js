@@ -23,8 +23,11 @@
  *   - deleted ids are tombstoned and ids at or below a purge floor never come back, also when an
  *     in-flight reply still lists them.
  *
- * Server cost rules: signal syncs wait a random 0-1.2 s (edits / reactions 0-3 s), at most one sync per
- * MIN_GAP, only from visible tabs; hidden tabs sync once when shown.  Without a socket (guests, realtime
+ * Server cost rules: signal syncs wait a random 0-1.2 s (0-2.5 s when only widgets nobody is using show the
+ * room; edits / reactions 0-3 s), at most one sync per MIN_GAP, only from visible tabs; hidden tabs sync once
+ * when shown.  A shout / shout_up signal while no view is near the viewport (a widget scrolled away, a phone's
+ * sidebar below the content) is held: the view syncs once when it comes near, so N signals cost one request
+ * and most passive readers never fetch at all.  Without a socket (guests, realtime
  * off, socket down for 20 s, channel revoked) the Room polls at the configured interval (guests at
  * twice it), pausing after 10 minutes without activity.
  *
@@ -52,7 +55,9 @@
 	XF.UssAcc = XF.UssAcc || {}
 
 	const JITTER_NEW_MS = 1200 // 'shout' signal -> sync after a random 0..1200 ms
+	const JITTER_WIDGET_MS = 2500 // the same when only widgets nobody is using show it (spreads the burst wider)
 	const JITTER_UP_MS = 3000 // 'shout_up' signal -> random 0..3000 ms
+	const ONSCREEN_MARGIN = '200px 0px' // a view this close to the viewport counts as on screen
 	const RECONNECT_MAX_MS = 10000 // after reconnect / resync: random 0..min(10000, 2 * poll)
 	const DOWN_TO_POLL_MS = 20000 // socket down this long -> poll mode
 	const SAFETY_MS = 120000 // live, visible, no sync for 2 min -> one sync (±20 %)
@@ -78,10 +83,20 @@
 	const READER_INPUT_MS = 400 // a scroll this soon after reader input is the reader's
 	const ACTIONS_SCROLL_CLOSE = 8 // px of scrolling that closes an open action pill
 	const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '])
+	const COMPLETER_GAP = 3 // px between the composer and a mention / emoji suggestion list (core's own gap)
+	const COMPLETER_PAD = 8 // px a suggestion list keeps from the viewport edges
+	// every focusable control inside a shout (avatar, name, links in the text, actions, reaction summary): only
+	// the focused shout's are in the tab order (roving tabindex)
+	const SHOUT_CONTROLS = 'a, button'
+	// the controls Enter / F10 on a focused shout opens and focuses, in this order
+	const SHOUT_ACTIONS = '.ussAccChat-actions a, .ussAccChat-actions button, .js-ussShoutReact a, .js-ussShoutReact button'
 
 	// ------------------------------------------------------------------ helpers
 
 	const toInt = v => parseInt(v, 10) || 0
+
+	// length as the server's preparer counts it (code points, utf8_strlen), not UTF-16 units: an emoji is one
+	const textLength = s => Array.from(s || '').length
 
 	const now = () => Date.now()
 
@@ -394,6 +409,7 @@
 			this.appliedSeq = 0
 			this.inflight = null // {ctrl, seq, kind, own, life}
 			this.pending = { sync: false, need: new Set() }
+			this.deferred = 0 // a signal held while no view was on screen: the first request seq that covers it
 			this.needMisses = new Map() // id -> times asked for without arriving
 			this.syncDue = 0
 			this.syncRev = false // a boot / attach / visibility / poll / safety sync asked for this timer
@@ -921,11 +937,12 @@
 			})
 		}
 
-		setBanned ()
+		/** message: the server's ban text (with the end date when there is one); the plain phrase without it. */
+		setBanned (message)
 		{
 			this.mode = 'banned'
 			this.stopNetwork()
-			this.eachView(v => v.showBanned())
+			this.eachView(v => v.showBanned(message))
 		}
 
 		setOff ()
@@ -1013,6 +1030,28 @@
 			}
 		}
 
+		/** Some view is on or near the screen (the page always is; a widget scrolled away is not). */
+		onScreen ()
+		{
+			return Array.from(this.views).some(v => !v.destroyed && v.onScreen)
+		}
+
+		/** Someone is using the room: the full page, or a view with the focus (composer, a shout). */
+		inUse ()
+		{
+			const active = document.activeElement
+			return Array.from(this.views).some(v => !v.destroyed && (v.mode === 'page' || (active && v.root.contains(active))))
+		}
+
+		/** A view came near the screen: fetch what was held while none was. */
+		viewShown ()
+		{
+			if (this.deferred && this.mode !== 'banned' && this.mode !== 'off')
+			{
+				this.requestSync(rand(0, 500))
+			}
+		}
+
 		// ############################## realtime events ##############################
 
 		onSignal (type, d)
@@ -1038,13 +1077,13 @@
 					}
 					this.typers.delete(toInt(d.u))
 					this.renderTyping()
-					this.requestSync(rand(0, JITTER_NEW_MS))
+					this.requestSync(rand(0, this.inUse() ? JITTER_NEW_MS : JITTER_WIDGET_MS), { deferrable: true })
 					break
 
 				case 'shout_up':
 					if (id && this.vers.has(id) && this.vers.get(id) !== toInt(d.v))
 					{
-						this.requestSync(rand(0, JITTER_UP_MS))
+						this.requestSync(rand(0, JITTER_UP_MS), { deferrable: true })
 					}
 					break
 
@@ -1263,12 +1302,20 @@
 		/**
 		 * Schedules one sync.  opts.rev: a boot / attach / visibility / poll / safety sync, which may send
 		 * the room revision.  Any other request merged into the same timer cancels that (a signal sync
-		 * must never be short-circuited past the shout it announced).
+		 * must never be short-circuited past the shout it announced).  opts.deferrable: a new / changed
+		 * shout signal, held while no view is on screen (viewShown fetches it; any full window reply sent
+		 * after the signal covers it too).
 		 */
 		requestSync (delay, opts)
 		{
 			if (this.mode === 'banned' || this.mode === 'off' || !this.views.size)
 			{
+				return
+			}
+			if (opts && opts.deferrable && !this.onScreen())
+			{
+				// requests already sent may predate the signal: only a later one covers it
+				this.deferred = this.seq + 1
 				return
 			}
 			if (document.visibilityState === 'hidden' || this.inflight)
@@ -1477,7 +1524,8 @@
 
 			if (status === 403 && data && data.banned)
 			{
-				this.setBanned()
+				// the reply's text carries the end date, as the reloaded page shows it
+				this.setBanned(this.firstError(data))
 				return { ok: false, final: true }
 			}
 
@@ -1535,13 +1583,17 @@
 			return ''
 		}
 
-		/** Network failure, timeout, 5xx or an unusable reply: back off, retry later. */
+		/**
+		 * Network failure, timeout, 5xx or an unusable reply: back off, retry later.  "Connecting…" only for
+		 * real connection trouble (OFFLINE_AFTER failures in a row, or offline): a single failed post or edit
+		 * says so in its own notice (the view's submit), with the text kept in the composer.
+		 */
 		failed (rec)
 		{
 			this.backoff = this.backoff ? Math.min(this.backoff * 2, BACKOFF_MAX_MS) : BACKOFF_MIN_MS
 			this.nextAllowedAt = now() + spread(this.backoff)
 			this.fails++
-			if (this.fails >= OFFLINE_AFTER || navigator.onLine === false || rec.kind !== 'sync')
+			if (this.fails >= OFFLINE_AFTER || navigator.onLine === false)
 			{
 				this.eachView(v => v.showStatus(true))
 			}
@@ -1586,6 +1638,11 @@
 					// the HTML could not be parsed: nothing changed, ask again later
 					this.pending.sync = true
 					this.rev = ''
+				}
+				else if (this.deferred && seq >= this.deferred)
+				{
+					// a full window sent after the held signal: it holds that shout
+					this.deferred = 0
 				}
 			}
 
@@ -1802,7 +1859,10 @@
 			this.draft = ''
 			this.editAbort = null
 			this.noticeTimer = 0
+			this.failNotice = false // the notice shows a failed send / save: it stays until the next try
 			this.fitFrame = 0
+			this.fitTop = NaN // the root's document top at the last fit
+			this.onScreen = true // until the IntersectionObserver says otherwise
 			this.actionsTop = 0
 			this.menusReady = { smilies: false, gifs: false }
 			this.gifTimer = 0
@@ -1877,11 +1937,15 @@
 			}
 			this.regroup()
 
-			// before the first paint: the newest shouts in view
+			// the newest shouts in view (the template's inline script already did this while the page was
+			// parsing; an SPA or AJAX insert does not run it)
 			this.setScrollTop(this.scroll.scrollHeight)
 			this.pinned = true
 			this.deepLink()
 			this.rememberLayout()
+			// positioned: the list may show (it stays hidden until here when the inline script did not run or
+			// left a #shout-<id> link to deepLink)
+			this.scroll.classList.remove('is-unpositioned')
 
 			this.setupListeners()
 			this.setupObservers()
@@ -2058,6 +2122,70 @@
 			})
 			narrow.observe(this.root)
 			this.observers.push(narrow)
+
+			if (this.mode === 'page')
+			{
+				this.observeLayoutAbove()
+			}
+
+			if ('IntersectionObserver' in window)
+			{
+				// the Room holds new-shout fetches while no view is on screen (a widget scrolled away)
+				const seen = new IntersectionObserver(entries =>
+				{
+					const entry = entries[entries.length - 1]
+					const on = !!(entry && entry.isIntersecting)
+					if (on !== this.onScreen && !this.destroyed)
+					{
+						this.onScreen = on
+						if (on)
+						{
+							Room.viewShown()
+						}
+					}
+				}, { rootMargin: ONSCREEN_MARGIN })
+				seen.observe(this.root)
+				this.observers.push(seen)
+			}
+		}
+
+		/**
+		 * Page mode is fitted to the viewport from the room's top, which moves when content above it changes
+		 * height after the fit: an ad slot that fills or collapses (an SPA visit measures it at full height,
+		 * a full load before it fills), a notice, late fonts.  Every element above the room is inside a
+		 * previous sibling of the room or of one of its ancestors, so those siblings and the ancestors (for
+		 * content inserted later) are watched; a fit runs only when the room's place in the document moved,
+		 * so the room's own height change (which resizes its ancestors) settles after one pass.
+		 */
+		observeLayoutAbove ()
+		{
+			const above = new ResizeObserver(() =>
+			{
+				if (!this.destroyed && Math.abs(this.docTop() - this.fitTop) >= 1)
+				{
+					this.scheduleFit()
+				}
+			})
+			for (let el = this.root; el && el !== document.documentElement; el = el.parentElement)
+			{
+				if (el !== this.root)
+				{
+					above.observe(el)
+				}
+				for (let sib = el.previousElementSibling; sib; sib = sib.previousElementSibling)
+				{
+					if (sib !== document.head)
+					{
+						above.observe(sib)
+					}
+				}
+			}
+			this.observers.push(above)
+		}
+
+		docTop ()
+		{
+			return this.root.getBoundingClientRect().top + (window.scrollY || 0)
 		}
 
 		// ############################## page height ##############################
@@ -2065,10 +2193,11 @@
 		/** Page mode fills the viewport below the header; measured, never hard-coded. */
 		fitHeight ()
 		{
-			if (this.destroyed || !this.root.isConnected)
+			if (this.destroyed || !this.root.isConnected || this.root.classList.contains('is-banned'))
 			{
-				return
+				return // a banned room is as tall as its notice
 			}
+			this.fitTop = this.docTop()
 			const vv = window.visualViewport
 			// not while pinch-zoomed: the box would shrink and grow with the zoom
 			const useVv = vv && Math.abs(vv.scale - 1) < 0.01
@@ -2630,9 +2759,14 @@
 			}
 		}
 
+		/**
+		 * Every link and button of a shout, not only its actions: the avatar and name links, links in the text
+		 * and the reaction summary would otherwise put dozens of stops between the list and the composer.  A
+		 * member's profile stays reachable: arrow to the shout, then Tab through its controls.
+		 */
 		setControlsTabbable (li, on)
 		{
-			for (const ctl of li.querySelectorAll('.ussAccChat-actions a, .ussAccChat-actions button, .js-ussShoutReact a, .js-ussShoutReact button'))
+			for (const ctl of li.querySelectorAll(SHOUT_CONTROLS))
 			{
 				if (on)
 				{
@@ -2654,6 +2788,7 @@
 				return
 			}
 			clearTimeout(this.noticeTimer)
+			this.failNotice = false
 			this.mutate(() =>
 			{
 				this.noticeEl.textContent = text || ''
@@ -2672,6 +2807,25 @@
 						})
 					}
 				}, NOTICE_MS)
+			}
+		}
+
+		/**
+		 * A post or edit that never reached the server (network, timeout, 5xx): the text is back in the
+		 * composer, and this says so until the member tries again or changes it (an auto-hiding notice
+		 * would leave unsent text with no hint on a phone).
+		 */
+		noticeNotSent (text)
+		{
+			this.notice(text, true)
+			this.failNotice = true
+		}
+
+		clearFailNotice ()
+		{
+			if (this.failNotice)
+			{
+				this.notice('')
 			}
 		}
 
@@ -2743,14 +2897,19 @@
 			})
 		}
 
-		/** Banned (403 banned): the list area becomes the ban notice; nothing else works. */
-		showBanned ()
+		/**
+		 * Banned (403 banned): the list area becomes the ban notice (the server's text, with the end date, as
+		 * the reloaded page shows it) and the room shrinks to it (is-banned: no fitted or widget height).
+		 */
+		showBanned (message)
 		{
 			this.cancelEdit()
 			const wrap = this.$('.ussAccChat-scrollWrap')
 			const msg = document.createElement('div')
 			msg.className = 'blockMessage blockMessage--error ussAccShout-banned'
-			msg.textContent = phrase('uss_acc_shout_you_are_banned')
+			msg.setAttribute('role', 'alert')
+			msg.textContent = message || phrase('uss_acc_shout_you_are_banned')
+			this.root.classList.add('is-banned')
 			if (wrap)
 			{
 				const old = Array.from(wrap.querySelectorAll('*'))
@@ -2989,7 +3148,7 @@
 			}
 			else if (e.key === 'Enter' || e.key === 'F10')
 			{
-				const ctl = t.querySelector('.ussAccChat-actions a, .ussAccChat-actions button, .js-ussShoutReact a, .js-ussShoutReact button')
+				const ctl = t.querySelector(SHOUT_ACTIONS)
 				e.preventDefault()
 				this.toggleActions(t, true)
 				this.setControlsTabbable(t, true)
@@ -3034,12 +3193,14 @@
 			})
 			this.listen(input, 'input', e =>
 			{
+				this.clearFailNotice()
 				this.updateComposer()
 				if (input.value.trim() && !(e && e.isComposing))
 				{
 					Room.typing()
 				}
 			})
+			this.watchCompleters()
 
 			if (this.smiliesBtn && this.smilieContent)
 			{
@@ -3090,9 +3251,9 @@
 			{
 				return
 			}
-			// an open mention / emoji suggestion list owns Enter and the arrows
-			const list = document.querySelector('.autoCompleteList')
-			if (list && list.offsetParent !== null)
+			// an open mention / emoji suggestion list owns Enter and the arrows (each completer has its own list:
+			// the first one in the document may be a hidden one)
+			if (this.openCompleters().length)
 			{
 				return
 			}
@@ -3120,6 +3281,109 @@
 			}
 		}
 
+		/** The mention / emoji suggestion lists (XF.AutoCompleteResults, one per completer, on <body>) shown now. */
+		openCompleters ()
+		{
+			return Array.from(document.querySelectorAll('.autoCompleteList')).filter(l => l.offsetParent !== null)
+		}
+
+		/**
+		 * XF places a textarea's suggestion list under the caret, with no flip and no viewport clamp: under
+		 * this composer, at the bottom of a viewport-filling room or above a phone's bottom bar, it opened off
+		 * screen.  While the input has focus, every list XF shows or moves (its style changes) is corrected.
+		 */
+		watchCompleters ()
+		{
+			if (!('MutationObserver' in window))
+			{
+				return
+			}
+			const watch = new MutationObserver(() =>
+			{
+				if (this.destroyed || document.activeElement !== this.input)
+				{
+					return
+				}
+				for (const list of document.querySelectorAll('body > .autoCompleteList'))
+				{
+					// observing a node again only refreshes its options
+					watch.observe(list, { attributes: true, attributeFilter: ['style'] })
+					this.placeCompleter(list)
+				}
+			})
+			const start = () =>
+			{
+				// a list is created on first use: <body> children arriving, then its style changes
+				watch.observe(document.body, { childList: true })
+				for (const list of document.querySelectorAll('body > .autoCompleteList'))
+				{
+					watch.observe(list, { attributes: true, attributeFilter: ['style'] })
+				}
+			}
+			this.listen(this.input, 'focus', start)
+			this.listen(this.input, 'blur', () => watch.disconnect())
+			this.observers.push(watch)
+			if (document.activeElement === this.input)
+			{
+				start()
+			}
+		}
+
+		/**
+		 * Opens a list that would pass the bottom of the visible area (or a fixed bottom bar) above the input
+		 * when it fits there, and pulls one that passes an inline edge back inside.  Idempotent: the style it
+		 * writes triggers the observer once more and then changes nothing.
+		 */
+		placeCompleter (list)
+		{
+			if (!this.input || list.offsetParent === null)
+			{
+				return
+			}
+			const de = document.documentElement
+			const vv = window.visualViewport
+			const useVv = vv && Math.abs(vv.scale - 1) < 0.01
+			const top = useVv ? vv.offsetTop : 0
+			let floor = de.clientHeight - bottomInset(this.root, de.clientHeight)
+			if (useVv)
+			{
+				// the on-screen keyboard (iOS) shrinks only the visual viewport
+				floor = Math.min(floor, vv.offsetTop + vv.height)
+			}
+			const ir = this.input.getBoundingClientRect()
+			const lr = list.getBoundingClientRect()
+			const st = list.style
+
+			if (lr.bottom > floor - COMPLETER_PAD && ir.top - lr.height - COMPLETER_GAP >= top + COMPLETER_PAD)
+			{
+				st.top = Math.round(ir.top + (window.scrollY || 0) - lr.height - COMPLETER_GAP) + 'px'
+			}
+
+			// the body's width, not the layout viewport's: a list past the edge widens that on phones
+			const width = Math.min(de.clientWidth, document.body.clientWidth || de.clientWidth)
+			let dx = 0
+			if (lr.right > width - COMPLETER_PAD)
+			{
+				dx = width - COMPLETER_PAD - lr.right
+			}
+			if (lr.left + dx < COMPLETER_PAD)
+			{
+				dx = COMPLETER_PAD - lr.left
+			}
+			if (Math.abs(dx) >= 1)
+			{
+				// XF positions with left, or with right in RTL
+				if (st.left && st.left !== 'auto')
+				{
+					st.left = Math.round(parseFloat(st.left) + dx) + 'px'
+				}
+				else if (st.right && st.right !== 'auto')
+				{
+					st.right = Math.round(parseFloat(st.right) - dx) + 'px'
+				}
+			}
+		}
+
 		updateComposer ()
 		{
 			if (!this.input || !this.sendBtn)
@@ -3127,15 +3391,20 @@
 				return
 			}
 			const value = this.input.value
-			this.sendBtn.disabled = !value.trim() || Room.writing()
+			const max = toInt(this.cfg.maxLength)
+			const length = textLength(value)
+			const over = max > 0 && length > max
+			// over the limit the server would refuse it: no send until it fits
+			this.sendBtn.disabled = !value.trim() || over || Room.writing()
 			if (this.countEl)
 			{
-				const max = toInt(this.cfg.maxLength)
-				const show = max > 0 && value.length >= 0.9 * max
-				const left = max - value.length
+				const show = max > 0 && length >= 0.9 * max
+				const left = max - length
 				if (show)
 				{
-					this.countEl.textContent = phrase('uss_acc_shout_chars_left', { '{count}': left })
+					this.countEl.textContent = left < 0
+						? phrase('uss_acc_shout_chars_over', { '{count}': -left })
+						: phrase('uss_acc_shout_chars_left', { '{count}': left })
 				}
 				if (this.countEl.hidden === show)
 				{
@@ -3166,6 +3435,14 @@
 			{
 				return
 			}
+			const max = toInt(this.cfg.maxLength)
+			if (max > 0 && textLength(text) > max)
+			{
+				// Enter past the limit: the red counter already says by how much; no pending bubble, no request
+				this.input.focus({ preventScroll: true })
+				return
+			}
+			this.clearFailNotice()
 			if (this.editing)
 			{
 				this.submitEdit(text)
@@ -3209,6 +3486,10 @@
 			if (r && r.error)
 			{
 				this.notice(r.error)
+			}
+			else if (r && r.failed)
+			{
+				this.noticeNotSent(phrase('uss_acc_shout_not_sent'))
 			}
 		}
 
@@ -3254,7 +3535,7 @@
 			const data = res && res.data && typeof res.data === 'object' ? res.data : null
 			if (res && res.response && res.response.status === 403 && data && data.banned)
 			{
-				Room.setBanned()
+				Room.setBanned(Room.firstError(data))
 				return
 			}
 			if (!data || data.status !== 'ok' || typeof data.message !== 'string')
@@ -3353,6 +3634,10 @@
 			if (r && r.error)
 			{
 				this.notice(r.error)
+			}
+			else if (r && r.failed)
+			{
+				this.noticeNotSent(phrase('uss_acc_shout_edit_not_saved'))
 			}
 		}
 
