@@ -2724,6 +2724,18 @@ Shoutbox crumb.</xf:comment>
 		<xf:submitrow icon="delete" rowtype="simple" />
 	</div>
 </xf:form>]]></template>
+  <template type="public" title="uss_acc_shout_prune" version_id="1020470" version_string="1.2.4"><![CDATA[<xf:title>{{ phrase('uss_acc_shout_prune') }}</xf:title>
+
+<xf:form action="{{ link('shouts/prune') }}" ajax="true" class="block">
+	<div class="block-container">
+		<div class="block-body">
+			<xf:inforow rowtype="confirm">
+				{{ phrase('uss_acc_shout_prune_confirm') }}
+			</xf:inforow>
+		</div>
+		<xf:submitrow icon="delete" rowtype="simple" submit="{{ phrase('uss_acc_shout_prune_button') }}" />
+	</div>
+</xf:form>]]></template>
   <template type="public" title="uss_acc_shoutbox" version_id="1020270" version_string="1.2.2"><![CDATA[<xf:comment>USS Accelerator shoutbox (DESIGN.md C3).  Macros only: "shoutbox" is the whole room (used by the
 uss_acc_shoutbox_widget widget and the uss_acc_shoutbox_page page), "composer" its pill composer, "banned" the notice a
 shoutbox-banned member sees instead.  shoutbox.js reads the room's configuration from data-uss-shout and drives every

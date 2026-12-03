@@ -168,12 +168,15 @@ class ShoutController extends AbstractController
 	 */
 	public function actionPrune(ParameterBag $params)
 	{
-		$this->assertPostOnly();
-
 		$visitor = \XF::visitor();
 		if (!$visitor->user_id || !$visitor->hasPermission('ussAccShoutbox', 'prune'))
 		{
 			return $this->noPermission();
+		}
+
+		if (!$this->isPost())
+		{
+			return $this->view('USS\Accelerator:Shout\Prune', 'uss_acc_shout_prune', []);
 		}
 
 		$count = $this->getShoutRepo()->prune();

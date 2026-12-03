@@ -1909,6 +1909,7 @@
 			this.noticeTimer = 0
 			this.deepLinkDone = false
 			this.deepLinkTries = 0
+			this.pruneOpening = false
 			this.failNotice = false // the notice shows a failed send / save: it stays until the next try
 			this.fitFrame = 0
 			this.fitTop = NaN // the root's document top at the last fit
@@ -3706,31 +3707,93 @@
 			}
 		}
 
-		/** Moderator `/prune`, after the confirmation: keep the draft unless the server clears the room. */
-		async prune ()
+		/** Moderator `/prune`: open XenForo's overlay form; the form's submit performs the clear. */
+		prune ()
 		{
-			if (!this.input || this.form.hidden || Room.writing())
+			if (!this.input || this.form.hidden || Room.writing() || this.pruneOpening)
 			{
 				return
 			}
-			let confirmed = false
+			if (typeof XF.loadOverlay !== 'function')
+			{
+				this.notice(phrase('uss_acc_shout_unavailable'))
+				return
+			}
+
+			this.pruneOpening = true
+			const done = () =>
+			{
+				this.pruneOpening = false
+			}
+			let req = null
 			try
 			{
-				confirmed = window.confirm(phrase('uss_acc_shout_prune_confirm'))
+				req = XF.loadOverlay(this.cfg.pruneUrl, {
+					cache: false,
+					ajaxOptions: { skipDefault: true, skipError: true, global: false },
+					init: overlay =>
+					{
+						done()
+						if (this.destroyed)
+						{
+							overlay.hide()
+							return
+						}
+						const root = overlay.getOverlay()
+						const form = root && root.querySelector('form')
+						if (!form)
+						{
+							return
+						}
+						// the form is only the XF-styled confirmation; the request goes through Room,
+						// so the normal window reply and live signals update every view
+						form.addEventListener('submit', e =>
+						{
+							e.preventDefault()
+							e.stopImmediatePropagation()
+							if (form.getAttribute('data-uss-prune-busy'))
+							{
+								return
+							}
+							form.setAttribute('data-uss-prune-busy', '1')
+							overlay.hide()
+							this.confirmPrune()
+						}, true)
+					},
+				})
 			}
 			catch (e)
 			{
-				confirmed = false
+				done()
+				this.notice(phrase('uss_acc_shout_unavailable'))
+				return
 			}
-			if (!confirmed)
+			if (req && typeof req.catch === 'function')
 			{
-				this.input.focus({ preventScroll: true })
+				req.catch(() =>
+				{
+					done()
+					if (!this.destroyed)
+					{
+						this.notice(phrase('uss_acc_shout_unavailable'))
+					}
+				})
+			}
+		}
+
+		/** The confirmed `/prune`: keep the draft unless the server clears the room. */
+		async confirmPrune ()
+		{
+			if (!this.input || this.form.hidden || Room.writing())
+			{
+				this.pruneOpening = false
 				return
 			}
 
 			const text = this.input.value
 			this.clearFailNotice()
 			const r = await Room.pruneAll()
+			this.pruneOpening = false
 			if (this.destroyed)
 			{
 				return

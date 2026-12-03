@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.4 (2026-12-03)
+
+Shoutbox:
+- The `/prune` confirmation uses XenForo's own overlay form now (block, confirm row, submit row and
+  buttons) instead of the browser's native `confirm()` dialog. Cancel and Escape close it without
+  deleting anything; Enter or Prune confirms. The overlay is keyboard accessible and inherits the
+  active style and its light/dark variation.
+
 ## 1.2.3 (2026-12-03)
 
 Shoutbox:

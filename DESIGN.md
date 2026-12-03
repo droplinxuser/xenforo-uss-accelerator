@@ -1,6 +1,6 @@
-# USS Accelerator — XenForo 2.3 add-on design (v1.2.3)
+# USS Accelerator — XenForo 2.3 add-on design (v1.2.4)
 
-Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.3` (`version_id` 1020370),
+Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.4` (`version_id` 1020470),
 requires XenForo 2.3.0 (`2030070`) and PHP 8.5+.  Built for the `setup.sh` stack: compiled nginx with
 the guest `fastcgi_cache` (server-configs-nginx `h5bp/php_xf.conf`), source PHP-FPM 8.5 (static pool,
 OPcache JIT, `validate_timestamps=1`), MariaDB, Valkey on `/run/valkey/valkey.sock` used by
@@ -9,7 +9,7 @@ SV RedisCache for the XF cache **and sessions** (maxmemory-policy `allkeys-lru`)
 Guests on cacheable URLs never reach PHP.  This add-on targets everything else: logged-in members,
 guest cache bypasses, cache misses, and the page container work behind them.
 
-This document describes what **is implemented** in 1.2.3 (sections A, B, C, C2, C3 native shoutbox,
+This document describes what **is implemented** in 1.2.4 (sections A, B, C, C2, C3 native shoutbox,
 C4 shared chat style, request lifecycle) and keeps the design history (B2, B3) with a status on every
 item.  1.0.x and 1.1.0 were installed,
 linted with `php -l` and tested end to end on a XenForo 2.3.14 test forum; see "Verification" at
@@ -872,7 +872,7 @@ rules: signals only, HTML per viewer, members-only tokens, zero cost on pages wi
 | D16 | Room revision `rev` (XF cache key `uss_acc_shout_rev`, bumped after commit) lets an unchanged sync reply `{same: true}` with zero queries and no render. | Boot syncs and polls become one cache read. |
 | D17 | Requests that return a window carry a client sequence number; an older reply is discarded entirely. | A slow sync can never undo a newer post or edit (no vanishing own shout). |
 | D18 | Built as four work packages with zero file overlap: server PHP + `_data` (except templates), client JS, templates + LESS, Messenger restyle + docs. | Parallel build; the template and phrase files each have one owner. |
-| D19 | `/prune` is a composer command, not a shout: the client asks for confirmation, then `POST shouts/prune` deletes rows in batches, bumps the room revision and publishes one `shout_prune` with the old maximum id as a floor.  The new `prune` permission defaults to the shoutbox `deleteAny` entries, including group 4 and per-member moderators. | One destructive action, one request and one signal; a per-shout delete would exhaust the 2,000-event cap and an in-flight sync must not resurrect the old window. |
+| D19 | `/prune` is a composer command, not a shout: the client opens XenForo's overlay confirmation, then `POST shouts/prune` deletes rows in batches, bumps the room revision and publishes one `shout_prune` with the old maximum id as a floor.  The new `prune` permission defaults to the shoutbox `deleteAny` entries, including group 4 and per-member moderators. | One destructive action, one request and one signal; a per-shout delete would exhaust the 2,000-event cap and an in-flight sync must not resurrect the old window. |
 
 Out of scope (v1): rooms, archive / search, top or active users, `/commands` other than `/prune`, AI, rules, popup, sound,
 "load older", attachments, news feed, search index, reverse order, cross-tab reply sharing.
@@ -1210,6 +1210,10 @@ Navigation API rewrite for 1.0.
   a diff and fails).  Without `XF_TEMPLATES_XML` the upstream check is skipped with a warning.
 
 ## Verification
+
+1.2.4 (2026-12-03, XenForo 2.3.14 test forum): the `/prune` confirmation was verified as a XenForo
+overlay form (title, confirm row, submit row, Cancel/Escape, keyboard submit) in the page, widget and
+SPA states; no native browser dialog is used.
 
 1.2.3 (2026-12-03, XenForo 2.3.14 test forum): `/prune` passed nine browser checks (moderator and
 limited/member permission tiers, live clearing on a second client, draft preservation, confirmation,
