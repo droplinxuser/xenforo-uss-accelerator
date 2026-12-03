@@ -788,7 +788,7 @@
 {
 	margin-block: -2px;
 }]]></template>
-  <template type="public" title="uss_acc_live.less" version_id="1010370" version_string="1.1.3"><![CDATA[// USS Accelerator live UI (DESIGN.md C2): Activity block, "Seen" receipts, alert toasts.
+  <template type="public" title="uss_acc_live.less" version_id="1020270" version_string="1.2.2"><![CDATA[// USS Accelerator live UI (DESIGN.md C2): Activity block, "Seen" receipts, alert toasts, "New replies below".
 // Style auto-adaptation: every colour, font, size, radius, border, shadow and spacing comes from
 // style properties or XF's own mixins; the markup reuses block / block-row / listHeap / avatar /
 // menu-content / menu-row / menu-footer / contentRow / button, so styles and their dark variations
@@ -828,14 +828,16 @@
 		opacity: 0;
 	}
 
-	// while the block shows, both rows keep their single line: a viewer leaving or a member who stops
-	// typing never changes the block's height, so nothing after it moves
-	.ussAcc-activity-row[hidden]
+	// while the block shows, a row that has shown on this page keeps its single line (realtime.js sets
+	// has-viewers / has-typed): a viewer leaving or a member who stops typing never changes the block's
+	// height, so nothing after it moves.  A row that never showed takes no room: no blank typing line
+	// under the avatars, no blank viewers line above a lone typing line.
+	&.has-viewers .ussAcc-activity-row[hidden]
 	{
 		display: flex !important;
 	}
 
-	.ussAcc-activity-typing[hidden]
+	&.has-typed .ussAcc-activity-typing[hidden]
 	{
 		display: block !important;
 	}
@@ -1033,6 +1035,21 @@
 			background: ~"color-mix(in srgb, @{xf-contentBg} 88%, transparent)";
 			backdrop-filter: saturate(1.6) blur(14px);
 		}
+
+		// dark: a light border and a black shadow vanish against dark blocks of the same colour, so the
+		// card gets an opaque surface lifted towards the text colour, an edge mixed from it and a deeper
+		// shadow (light unchanged).  Behind @supports: style properties are CSS variables, so a value the
+		// browser cannot compute would not fall back, it would unset the colour.
+		.m-colorScheme(dark,
+		{
+			box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.04), 0 8px 24px -4px rgba(0, 0, 0, 0.6);
+
+			@supports (background: color-mix(in srgb, red 50%, transparent))
+			{
+				border-color: ~"color-mix(in srgb, @{xf-textColor} 18%, @{xf-contentBg})";
+				background: ~"color-mix(in srgb, @{xf-contentBg} 94%, @{xf-textColor})";
+			}
+		});
 	}
 
 	// compact: one row, the close button in its top corner, no footer bar
@@ -1137,6 +1154,54 @@
 	}
 }
 
+// ------------------------------------------------ "New replies below" (a live reply below the window)
+
+// XF's own primary button (colours, hover, focus, dark variations), as a pill centred at the bottom of the
+// window, clear of a bar fixed there (realtime.js sets the offset)
+.button.ussAcc-newBelow
+{
+	--ussAcc-newBelow-offset: 0px;
+
+	position: fixed;
+	z-index: @zIndex-1; // above the page, under menus (@zIndex-2), the alert toasts and overlays
+	inset-block-end: ~"calc(@{xf-paddingLarge} + var(--ussAcc-newBelow-offset) + env(safe-area-inset-bottom, 0px))";
+	inset-inline: 0;
+	inline-size: fit-content;
+	max-inline-size: ~"calc(100vw - 2 * @{xf-pageEdgeSpacer})";
+	margin-inline: auto;
+	gap: @xf-paddingSmall;
+	padding-inline: @xf-paddingLarge;
+	border-radius: 999px;
+	box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 6px 18px -4px rgba(0, 0, 0, 0.3);
+	animation: ussAcc-fadeIn @ussAcc-fade ease-out;
+
+	.ussAcc-newBelow-text
+	{
+		min-width: 0;
+		.m-overflowEllipsis();
+	}
+
+	// a small down chevron drawn with borders (no icon font client-side)
+	.ussAcc-newBelow-icon
+	{
+		flex: none;
+		inline-size: 0.45em;
+		block-size: 0.45em;
+		margin-block-start: -0.25em;
+		border-inline-end: 2px solid currentColor;
+		border-block-end: 2px solid currentColor;
+		transform: rotate(45deg);
+	}
+}
+
+@media (pointer: coarse)
+{
+	.button.ussAcc-newBelow
+	{
+		min-block-size: 40px;
+	}
+}
+
 @media (max-width: @xf-responsiveNarrow)
 {
 	.ussAcc-toasts
@@ -1182,6 +1247,7 @@
 	.ussAcc-activity .ussAcc-activity-row,
 	.ussAcc-activity .ussAcc-activity-typing,
 	.ussAcc-seen,
+	.ussAcc-newBelow,
 	.ussAcc-toasts .ussAcc-toast
 	{
 		animation: none !important;
@@ -2431,9 +2497,18 @@ grouping are added by messenger.js across pages.</xf:comment>
 	<xf:include template="uss_acc_realtime_js" />
 	<xf:include template="uss_acc_live_activity" />
 </xf:if>]]></template>
-  <template type="public" title="uss_acc_realtime_js" version_id="1010070" version_string="1.1.0"><![CDATA[<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
+  <template type="public" title="uss_acc_realtime_js" version_id="1020270" version_string="1.2.2"><![CDATA[<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
 	<xf:css src="uss_acc_live.less" />
 	<xf:js src="uss/accelerator/realtime.js" min="1" />
+	<xf:comment>Phrases added in 1.2.2 (the earlier live phrases are in helper_js_global); realtime.js keeps its
+	older wording when one is missing.</xf:comment>
+	<xf:js>
+	XF.extendObject(XF.phrases, {
+		uss_acc_live_x_and_y_are_typing: "{{ phrase('uss_acc_live_x_and_y_are_typing')|escape('js') }}",
+		uss_acc_live_x_y_and_z_are_typing: "{{ phrase('uss_acc_live_x_y_and_z_are_typing')|escape('js') }}",
+		uss_acc_live_new_replies_below: "{{ phrase('uss_acc_live_new_replies_below')|escape('js') }}"
+	});
+	</xf:js>
 </xf:if>]]></template>
   <template type="public" title="uss_acc_shout_ban" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:title>{{ phrase('uss_acc_shout_ban_x', {'name': $user.username}) }}</xf:title>
 

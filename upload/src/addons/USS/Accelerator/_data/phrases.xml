@@ -131,6 +131,7 @@
   <phrase title="uss_acc_analytics_history" version_id="1000070" version_string="1.0.0"><![CDATA[History changes (send nothing extra)]]></phrase>
   <phrase title="uss_acc_live_enable_desktop" version_id="1010070" version_string="1.1.0"><![CDATA[Enable desktop notifications]]></phrase>
   <phrase title="uss_acc_live_new_alert" version_id="1010070" version_string="1.1.0"><![CDATA[New alert]]></phrase>
+  <phrase title="uss_acc_live_new_replies_below" version_id="1020270" version_string="1.2.2"><![CDATA[New replies below]]></phrase>
   <phrase title="uss_acc_live_post_gone_editing" version_id="1010370" version_string="1.1.3"><![CDATA[This post has been removed, so your changes cannot be saved. Copy your text before closing the editor.]]></phrase>
   <phrase title="uss_acc_live_rate_limited" version_id="1010070" version_string="1.1.0"><![CDATA[Too many live updates. Please wait a moment.]]></phrase>
   <phrase title="uss_acc_live_seen" version_id="1010070" version_string="1.1.0"><![CDATA[Seen]]></phrase>
@@ -139,9 +140,11 @@
   <phrase title="uss_acc_live_toast_bottom_right" version_id="1010070" version_string="1.1.0"><![CDATA[Bottom right]]></phrase>
   <phrase title="uss_acc_live_toast_top_right" version_id="1010070" version_string="1.1.0"><![CDATA[Top right]]></phrase>
   <phrase title="uss_acc_live_viewing_now" version_id="1010070" version_string="1.1.0"><![CDATA[Viewing now:]]></phrase>
+  <phrase title="uss_acc_live_x_and_y_are_typing" version_id="1020270" version_string="1.2.2"><![CDATA[{name1} and {name2} are typing...]]></phrase>
   <phrase title="uss_acc_live_x_are_typing" version_id="1010370" version_string="1.1.3"><![CDATA[{names} are typing...]]></phrase>
   <phrase title="uss_acc_live_x_is_typing" version_id="1010370" version_string="1.1.3"><![CDATA[{name} is typing...]]></phrase>
   <phrase title="uss_acc_live_x_more" version_id="1010070" version_string="1.1.0"><![CDATA[+{count}]]></phrase>
+  <phrase title="uss_acc_live_x_y_and_z_are_typing" version_id="1020270" version_string="1.2.2"><![CDATA[{name1}, {name2} and {name3} are typing...]]></phrase>
   <phrase title="uss_acc_members_who_reacted_to_shout_by_x" version_id="1020070" version_string="1.2.0"><![CDATA[Members who reacted to the shout by {username}]]></phrase>
   <phrase title="uss_acc_messenger" version_id="1010070" version_string="1.1.0"><![CDATA[Messenger]]></phrase>
   <phrase title="uss_acc_messenger_classic_view" version_id="1010070" version_string="1.1.0"><![CDATA[Open in classic view]]></phrase>

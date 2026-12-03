@@ -127,7 +127,9 @@
 	// own replies go through XF's quick reply, which asks for posts after its last_date (1 s precision):
 	// a reply saved in the same second as a post just inserted live is left out, so check after this
 	const OWN_REPLY_CHECK_MS = 1500
-	const TOAST_MIN_GAP_MS = 10000 // alerts popup fetched at most once per 10 s (shared by every tab)
+	// alerts popup fetched at most once per 5 s (shared by every tab); the alerts of a burst that arrive
+	// meanwhile are shown together by the next fetch
+	const TOAST_MIN_GAP_MS = 5000
 	const ALERT_PENDING_MAX_MS = 10 * 60 * 1000
 	const VIEWERS_MAX = 10
 	// a post this tab just saved through an edit form (quick edit shows the result itself): its
@@ -3102,6 +3104,20 @@
 		{
 			fresh.classList.remove('is-ignored')
 		}
+		// the unread marker this viewer was shown stays until the next page load, as core's does: the live
+		// insert marked the thread read (mark_read), so a re-render (an edit, a state change) comes back
+		// without it while an unedited neighbour keeps it
+		if (el.classList.contains('is-unread') && !fresh.classList.contains('is-unread'))
+		{
+			fresh.classList.add('is-unread')
+			const was = el.querySelector('.message-newIndicator')
+			const list = fresh.querySelector('.message-attribution-opposite')
+			if (was && list && !list.querySelector('.message-newIndicator'))
+			{
+				// core wraps it in an <li> of that list (post_macros); a style may not
+				list.prepend((was.closest('.message-attribution-opposite > li') || was).cloneNode(true))
+			}
+		}
 	}
 
 	// replace a whole message, or only its reactions bar, with the freshly rendered one
@@ -3599,9 +3615,17 @@
 				}
 			}
 			let text = ''
+			// two and three names have their own phrases ("A and B", "A, B and C"): a joined list cannot say
+			// "and" in every language.  Without them (a page rendered before 1.2.2) the joined list stays.
+			const listed = names.length === 2 ? 'uss_acc_live_x_and_y_are_typing'
+				: (names.length === 3 ? 'uss_acc_live_x_y_and_z_are_typing' : '')
 			if (names.length === 1)
 			{
 				text = XF.phrase('uss_acc_live_x_is_typing', { '{name}': names[0] })
+			}
+			else if (listed && XF.phrases && XF.phrases[listed])
+			{
+				text = XF.phrase(listed, { '{name1}': names[0], '{name2}': names[1], '{name3}': names[2] || '' })
 			}
 			else if (names.length > 1 && names.length <= 3)
 			{
@@ -3617,17 +3641,44 @@
 			}
 			typingEl.hidden = !text
 
-			// once the block has shown on this page it keeps its place (only fades out when empty):
-			// content after it, and the page height under a reader at the bottom, stay put
+			// once the block has shown on this page it keeps its place (only fades out when empty), and so
+			// does each row once it has shown (has-viewers / has-typed, uss_acc_live.less): content after it,
+			// and the page height under a reader at the bottom, stay put.  An emptied block collapses once
+			// it is out of view (collapseActivity), where nobody sees what follows it move.
+			if (shown)
+			{
+				block.classList.add('has-viewers')
+			}
+			if (text)
+			{
+				block.classList.add('has-typed')
+			}
 			if (shown || text)
 			{
 				p.activityShown = true
 				block.hidden = false
 				block.classList.remove('is-empty')
+				if (p.activityIo)
+				{
+					p.activityIo.disconnect()
+					p.activityIo = null
+				}
 			}
 			else if (p.activityShown)
 			{
 				block.classList.add('is-empty')
+				if (!p.activityIo && typeof IntersectionObserver === 'function')
+				{
+					// the first callback reports the current state: a block already out of view goes at once
+					p.activityIo = new IntersectionObserver(entries =>
+					{
+						if (!entries[entries.length - 1].isIntersecting)
+						{
+							collapseActivity(p)
+						}
+					})
+					p.activityIo.observe(block)
+				}
 			}
 			else
 			{
@@ -3651,6 +3702,58 @@
 						renderActivity(p)
 					}
 				}, Math.max(100, soonest - Date.now() + 50))
+			}
+		}
+
+		// an emptied Activity block out of view gives its room back.  Below the window nothing on screen
+		// moves; above it, the content under it stays where it is on screen (pinned by keepReadingPosition:
+		// no message is in view there to anchor on, and the browser's own anchoring is off meanwhile).
+		const collapseActivity = p =>
+		{
+			const block = p.activity
+			if (page !== p || !block || !block.isConnected || !block.classList.contains('is-empty'))
+			{
+				return
+			}
+			const r = block.getBoundingClientRect()
+			if (r.bottom > 0 && r.top < window.innerHeight)
+			{
+				return
+			}
+			if (p.activityIo)
+			{
+				p.activityIo.disconnect()
+				p.activityIo = null
+			}
+			p.activityShown = false
+			const collapse = () =>
+			{
+				block.hidden = true
+				block.classList.remove('is-empty', 'has-viewers', 'has-typed')
+			}
+			let pin = null
+			if (r.bottom <= 0)
+			{
+				// the first rendered box after the block, at any depth of its ancestors' later siblings
+				for (let n = block; n && !pin && n !== document.body; n = n.parentElement)
+				{
+					for (let s = n.nextElementSibling; s; s = s.nextElementSibling)
+					{
+						if (s.getClientRects().length)
+						{
+							pin = s
+							break
+						}
+					}
+				}
+			}
+			if (pin)
+			{
+				keepReadingPosition(collapse, null, pin)
+			}
+			else
+			{
+				collapse()
 			}
 		}
 
@@ -3744,6 +3847,17 @@
 				return
 			}
 			p.typers.set(info.u, { n: info.n, until: Date.now() + TYPING_SHOW_MS })
+			// a member typing who is not in "Viewing now" yet joined since the last presence round (up to
+			// PRESENCE_POLL_MS ago): one early round makes both agree.  Once per member per page and at most
+			// one every 5 s, never for a crowd (count only, no list), so a busy thread adds no rounds.
+			if (p.pollPresence && Array.isArray(p.viewers) && !p.viewers.some(v => v.u === info.u)
+				&& !p.earlyPolled.has(info.u) && Date.now() - p.earlyPollAt > 5000)
+			{
+				p.earlyPolled.add(info.u)
+				p.earlyPollAt = Date.now()
+				p.presenceAt = 0 // past pollPresence's interval guard, once
+				p.pollPresence()
+			}
 			renderActivity(p)
 		}
 
@@ -3807,6 +3921,122 @@
 				form.removeEventListener('ajax-submit:response', onSubmit)
 				form.removeEventListener('focusout', onBlur)
 			})
+		}
+
+		// ------------------------------------------------ "New replies below"
+
+		// A live reply that lands below the window while the member reads further up changes nothing on
+		// screen (the page keeps their place), so a small button at the bottom of the window says so and
+		// scrolls to the first one.  It goes once that reply comes into view, on a click, and with the page.
+		// Not for the member's own messages, nor for one already in view.
+		const isOwnMessage = el =>
+		{
+			const a = el.querySelector('.message-cell--user [data-user-id], .message-user [data-user-id]')
+			return !!a && toInt(a.getAttribute('data-user-id')) === myUid
+		}
+
+		const hideNewBelow = p =>
+		{
+			const nb = p ? p.newBelow : null
+			if (!nb)
+			{
+				return
+			}
+			p.newBelow = null
+			nb.io.disconnect()
+			window.removeEventListener('resize', nb.place)
+			nb.button.remove()
+		}
+
+		const showNewBelow = (p, added) =>
+		{
+			const label = XF.phrases && XF.phrases.uss_acc_live_new_replies_below
+			if (page !== p || p.newBelow || !label || typeof IntersectionObserver !== 'function')
+			{
+				return
+			}
+			const vh = window.innerHeight
+			const first = added.find(n => n.isConnected && n.matches('.message') && !n.matches('.js-newMessagesIndicator')
+				&& !isOwnMessage(n) && n.getBoundingClientRect().top >= vh)
+			if (!first)
+			{
+				return
+			}
+
+			const button = createEl('button', 'button button--primary ussAcc-newBelow')
+			button.type = 'button'
+			button.appendChild(createEl('span', 'button-text ussAcc-newBelow-text', label))
+			const icon = createEl('span', 'ussAcc-newBelow-icon')
+			icon.setAttribute('aria-hidden', 'true')
+			button.appendChild(icon)
+
+			// clear of a bar fixed to the bottom of the window (the cookie notice, a style's phone navigation)
+			const place = () =>
+			{
+				const h = window.innerHeight
+				let offset = 0
+				if (typeof document.elementsFromPoint === 'function')
+				{
+					for (const el of document.elementsFromPoint(window.innerWidth / 2, h - 2))
+					{
+						if (button.contains(el) || el === document.body || el === document.documentElement || el.closest('.ussAcc-toasts'))
+						{
+							continue
+						}
+						const pos = window.getComputedStyle(el).position
+						const r = el.getBoundingClientRect()
+						if ((pos === 'fixed' || pos === 'sticky') && r.top > h / 2)
+						{
+							offset = Math.max(offset, Math.round(h - r.top))
+						}
+					}
+				}
+				button.style.setProperty('--ussAcc-newBelow-offset', offset + 'px')
+			}
+
+			const io = new IntersectionObserver(entries =>
+			{
+				if (entries[entries.length - 1].isIntersecting)
+				{
+					hideNewBelow(p)
+				}
+			})
+			p.newBelow = { button, io, place }
+
+			button.addEventListener('click', () =>
+			{
+				let keyboard = false
+				try
+				{
+					keyboard = button.matches(':focus-visible')
+				}
+				catch (e)
+				{
+					// no :focus-visible: treated as a pointer click
+				}
+				hideNewBelow(p)
+				if (!first.isConnected)
+				{
+					return
+				}
+				// its top just under a stuck header
+				const top = window.scrollY + first.getBoundingClientRect().top - stuckTop() - 8
+				window.scrollTo({ top: Math.max(0, top), behavior: reducedMotion() ? 'auto' : 'smooth' })
+				// the button is gone: a keyboard user continues from the reply, not from the top of the page
+				if (keyboard)
+				{
+					if (!first.hasAttribute('tabindex'))
+					{
+						first.setAttribute('tabindex', '-1')
+					}
+					first.focus({ preventScroll: true })
+				}
+			})
+
+			document.body.appendChild(button)
+			place()
+			window.addEventListener('resize', place, { passive: true })
+			io.observe(first)
 		}
 
 		// ------------------------------------------------ threads
@@ -3877,7 +4107,11 @@
 			}
 			data.html.content = tpl.innerHTML
 			setLastDate(p.marker, data.lastDate)
-			insertLiveMessages(data.html, container, () => startFollow(p))
+			insertLiveMessages(data.html, container, added =>
+			{
+				startFollow(p)
+				showNewBelow(p, added)
+			})
 		}
 
 		// Catch-up by id (requestCatchUp): the ids of the thread's posts from `from` [date, id] on, from
@@ -4033,7 +4267,14 @@
 				{
 					p.postInflight.add(id)
 				}
-				const data = await liveAjax('POST', L.postUrl, { post_ids: chunk.join(','), thread_id: toInt(p.marker.getAttribute('data-uss-rt-thread')), mark_read: 1 })
+				const params = { post_ids: chunk.join(','), thread_id: toInt(p.marker.getAttribute('data-uss-rt-thread')), mark_read: 1 }
+				// the newest post shown: posts on a later page than it (XF's paging) come back as `beyond`
+				const shown = Array.from(container.querySelectorAll(':scope > .message--post')).map(postIdOf).filter(Boolean)
+				if (shown.length)
+				{
+					params.page_last = Math.max(...shown)
+				}
+				const data = await liveAjax('POST', L.postUrl, params)
 				if (page !== p)
 				{
 					return
@@ -4051,25 +4292,54 @@
 					showNewPostsIndicator(p.marker, null, true)
 					return
 				}
+				// posts on the thread's next page: the last date stays before them, so XF's notice links the
+				// first of them
+				const beyond = new Set(Array.isArray(data.beyond) ? data.beyond.map(toInt) : [])
 				let date = 0
 				for (const id of chunk)
 				{
-					date = Math.max(date, p.newPosts.get(id) || 0)
+					if (!beyond.has(id))
+					{
+						date = Math.max(date, p.newPosts.get(id) || 0)
+					}
 					p.newPosts.delete(id)
 				}
 				setLastDate(p.marker, date)
 				const replay = (id, what) => queuePost(p, id, what) // a post that is gone stays off the page
+				// this page has reached its size: it stops growing, as a reload would show it, and from now on
+				// behaves as an earlier page (XF's notice linking the new posts, no catch-up)
+				const pageFull = () =>
+				{
+					if (beyond.size && page === p)
+					{
+						p.latest = false
+						p.newPosts.clear()
+						// not shown here after all: an alert about one of them may toast
+						for (const id of beyond)
+						{
+							liveInserted.delete(id)
+						}
+						showNewPostsIndicator(p.marker, null, true)
+					}
+				}
 				if (data.html && data.html.content)
 				{
-					insertLiveMessages(data.html, container, () =>
+					insertLiveMessages(data.html, container, added =>
 					{
 						startFollow(p)
+						showNewBelow(p, added)
 						settleLate(p.postInflight, p.postLate, chunk, replay)
+						pageFull()
 					})
 				}
 				else
 				{
 					settleLate(p.postInflight, p.postLate, chunk, replay)
+					pageFull()
+				}
+				if (beyond.size)
+				{
+					return // the later chunks are newer still
 				}
 			}
 		}
@@ -4617,10 +4887,11 @@
 					continue
 				}
 				setLastDate(p.marker, toInt(data.message_date) || date)
-				insertLiveMessages(data.html, container, () =>
+				insertLiveMessages(data.html, container, added =>
 				{
 					renderSeen(p)
 					startFollow(p)
+					showNewBelow(p, added)
 					settleLate(p.dmInflight, p.dmLate, [id], replay)
 				})
 			}
@@ -4982,6 +5253,12 @@
 			page = null
 			clearInterval(p.presenceTimer)
 			clearTimeout(p.typingTimer)
+			if (p.activityIo)
+			{
+				p.activityIo.disconnect()
+				p.activityIo = null
+			}
+			hideNewBelow(p)
 			for (const fn of p.detach)
 			{
 				try
@@ -5042,6 +5319,10 @@
 			typingTimer: null,
 			pollPresence: null,
 			presenceAt: 0,
+			earlyPolled: new Set(), // members whose typing brought an early presence round (onTyping)
+			earlyPollAt: 0,
+			activityIo: null, // IntersectionObserver collapsing an emptied Activity block out of view
+			newBelow: null, // the "New replies below" button and its observer (showNewBelow)
 		})
 
 		const scan = () =>
@@ -5273,6 +5554,9 @@
 		let U = {}
 		let lastUnviewed = -1
 		let fetchTimer = null
+		// alert ids this tab claimed and has not fetched yet: a burst inside one throttle window is shown
+		// together by the next fetch, not only its newest alert
+		const claimedIds = []
 		let audioCtx = null
 
 		const enabled = () => !!(U.toast || U.desktop)
@@ -5352,6 +5636,11 @@
 				return false
 			}
 			lsSet(LS_CLAIM, id)
+			claimedIds.push(id)
+			if (claimedIds.length > 20)
+			{
+				claimedIds.shift()
+			}
 			return true
 		}
 
@@ -5403,9 +5692,10 @@
 			}
 		}
 
-		// once per burst, at most once per 10 s across tabs; it spends from the live budget the thread
-		// and dm fetches use (the server counts them together), and waits instead of dropping the toast
-		// when that budget is used up or the server answers 429
+		// once per burst, at most once per TOAST_MIN_GAP_MS across tabs; it spends from the live budget the
+		// thread and dm fetches use (the server counts them together), and waits instead of dropping the
+		// toast when that budget is used up or the server answers 429.  Every alert claimed until the fetch
+		// goes out is shown by it (the reply holds the newest 5 unviewed).
 		const scheduleFetch = (delay = 0) =>
 		{
 			if (fetchTimer)
@@ -5428,17 +5718,21 @@
 					return
 				}
 				lsSet(LS_AT, Date.now())
+				// taken now: an alert claimed while this request is out may be missing from its reply, and
+				// goes to the next fetch instead
+				const ids = claimedIds.splice(0)
 				// uss-acc/live/alert: the newest unviewed alerts, marking nothing viewed or read (the
 				// alerts badge keeps its count until the member opens the alerts menu)
 				const data = await liveAjax('POST', url)
 				if (data && data.rateLimited)
 				{
+					claimedIds.unshift(...ids)
 					Live.backOff(data.retryAfter)
 					scheduleFetch(data.retryAfter * 1000)
 				}
 				else if (data && data.html)
 				{
-					present(data.html)
+					present(data.html, ids)
 				}
 			}, wait)
 		}
@@ -5461,13 +5755,18 @@
 			return scope.querySelector('.js-alert.is-unread') || scope.querySelector('.js-alert')
 		}
 
-		// the post an alert row links to (core alert_post_* templates: link('posts', $content), friendly
-		// "/posts/N/" or "?posts/N/")
+		// the post an alert row links to: core alert_post_* templates use link('posts', $content), friendly
+		// "/posts/N/" or "?posts/N/"; boards whose alerts link the thread permalink instead (a watched-thread
+		// reply or a reaction as "/threads/.../page-N#post-N" or "/threads/.../post-N") name it in the
+		// fragment or the last path part.  Post ids are global, so either form names the same post.
 		const alertPostId = row =>
 		{
 			for (const a of row.querySelectorAll('a[href]'))
 			{
-				const m = /[/?]posts\/(\d+)(?:[/?#]|$)/.exec(a.getAttribute('href') || '')
+				const href = a.getAttribute('href') || ''
+				const m = /[/?]posts\/(\d+)(?:[/?#]|$)/.exec(href)
+					|| /#post-(\d+)$/.exec(href)
+					|| /\/threads\/[^?#]*\/post-(\d+)(?:[/?#]|$)/.exec(href)
 				if (m)
 				{
 					return toInt(m[1])
@@ -5482,41 +5781,56 @@
 			return !!id && isLiveInserted(id)
 		}
 
-		const present = html =>
+		// ids: the alerts this tab claimed for this fetch (a burst inside one throttle window)
+		const present = (html, ids) =>
 		{
-			const claimId = toInt(lsGet(LS_CLAIM))
+			if (!ids.length)
+			{
+				ids = [toInt(lsGet(LS_CLAIM))]
+			}
 			XF.setupHtmlInsert(html, (node, data, onComplete) =>
 			{
-				const item = pickAlert(node, claimId)
-				const row = item ? item.querySelector('.contentRow') : null
 				onComplete(true)
-				if (!row)
+				// oldest first, so the newest lands nearest the stack's corner; only the newest 3 (the stack's
+				// size) are shown
+				const rows = []
+				for (const id of ids.slice().sort((a, b) => a - b))
+				{
+					const item = pickAlert(node, id)
+					const row = item ? item.querySelector('.contentRow') : null
+					// about a post this visible page is inserting live (a reply in the thread the member is
+					// reading, often while composing at its bottom): the post is the notice, a toast would
+					// only cover the page; the alerts badge still counts it
+					if (!row || (!document.hidden && alertTargetIsLive(row)))
+					{
+						continue
+					}
+					// the read toggle needs the alerts-list handler of the menu: not in a toast
+					for (const el of row.querySelectorAll('.js-alertToggle'))
+					{
+						const wrap = el.closest('.u-pullRight')
+						;(wrap || el).remove()
+					}
+					rows.push(row)
+				}
+				if (!rows.length)
 				{
 					return false
-				}
-				// about a post this visible page is inserting live (a reply in the thread the member is
-				// reading, often while composing at its bottom): the post is the notice, a toast would
-				// only cover the page; the alerts badge still counts it
-				if (!document.hidden && alertTargetIsLive(row))
-				{
-					return false
-				}
-				// the read toggle needs the alerts-list handler of the menu: not in a toast
-				for (const el of row.querySelectorAll('.js-alertToggle'))
-				{
-					const wrap = el.closest('.u-pullRight')
-					;(wrap || el).remove()
 				}
 				if (document.hidden)
 				{
+					// one notification (they share a tag, so a second would only replace the first)
 					if (desktopReady())
 					{
-						desktop(row)
+						desktop(rows[rows.length - 1])
 					}
 				}
 				else if (U.toast)
 				{
-					toast(row)
+					for (const row of rows.slice(-3))
+					{
+						toast(row)
+					}
 					beep()
 				}
 				return false
