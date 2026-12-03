@@ -20,7 +20,9 @@ use function array_keys, array_map, array_reverse, array_values, count, max, min
  * realtime signals and retention.
  *
  * Window: the newest getWindowSize() shouts the viewer can see (members they ignore left out), read
- * with ONE query (author and the visitor's own reaction joined).  Clients mirror it as {id -> ver}.
+ * with ONE query (author and the visitor's own reaction joined) for the initial render.  A sync reads
+ * only its [id, ver] index (getWindowIndex) and fetches entities just for what it renders.  Clients
+ * mirror it as {id -> ver}.
  *
  * Room revision (REV_KEY in the XF cache): a random string replaced after every change has committed
  * (bumpRev() runs from Defer, i.e. after the response or at the end of the job), so a sync that
@@ -85,6 +87,9 @@ class ShoutRepository extends Repository
 		'uss_acc_shout_not_in_view' => [],
 		'uss_acc_shout_edit_gone' => [],
 		'uss_acc_shout_chars_left' => ['count' => '{count}'],
+		'uss_acc_shout_chars_over' => ['count' => '{count}'],
+		'uss_acc_shout_not_sent' => [],
+		'uss_acc_shout_edit_not_saved' => [],
 		'uss_acc_shout_new_from_x' => ['name' => '{name}', 'message' => '{message}'],
 		'uss_acc_shout_sending' => [],
 		'uss_acc_shout_slow_down' => [],
@@ -165,6 +170,62 @@ class ShoutRepository extends Repository
 	public function getWindow(User $viewer): array
 	{
 		return array_values(array_reverse($this->findWindow($viewer)->fetch()->toArray()));
+	}
+
+	/**
+	 * The viewer's window as [id, ver] pairs, oldest first: the same rows as getWindow() (same conditions,
+	 * order and size) from two columns of the shout table, no join and no entities.  A sync needs entities
+	 * only for the few shouts it renders (getShoutsForRender), so the common sync after a `shout` signal,
+	 * which every open shoutbox sends, costs a narrow primary-key scan plus one row instead of hydrating
+	 * the whole window with its authors and reactions.
+	 *
+	 * @return list<array{0: int, 1: int}>
+	 */
+	public function getWindowIndex(User $viewer): array
+	{
+		/** @var ShoutFinder $finder */
+		$finder = $this->em->getFinder(ShoutFinder::class, false);
+		$rows = $finder->notIgnored($viewer)
+			->newestFirst()
+			->limit($this->getWindowSize())
+			->fetchColumns('shout_id', 'ver');
+
+		$index = [];
+		foreach (array_reverse($rows) AS $row)
+		{
+			$index[] = [(int) $row['shout_id'], (int) $row['ver']];
+		}
+
+		return $index;
+	}
+
+	/**
+	 * Shouts to render for the viewer (author and the visitor's own reaction joined), in the order of $ids.
+	 * An id that is gone by now is left out: the client asks for it again or drops it with the next index.
+	 *
+	 * @param list<int> $ids
+	 *
+	 * @return list<Shout>
+	 */
+	public function getShoutsForRender(array $ids): array
+	{
+		if (!$ids)
+		{
+			return [];
+		}
+
+		$shouts = $this->em->findByIds(Shout::class, $ids, 'full');
+
+		$ordered = [];
+		foreach ($ids AS $id)
+		{
+			if (isset($shouts[$id]))
+			{
+				$ordered[] = $shouts[$id];
+			}
+		}
+
+		return $ordered;
 	}
 
 	/**

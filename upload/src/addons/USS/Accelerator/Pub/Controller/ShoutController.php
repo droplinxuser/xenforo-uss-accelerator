@@ -14,11 +14,12 @@ use USS\Accelerator\Service\Shout\DeleterService;
 use USS\Accelerator\Service\Shout\EditorService;
 use XF\ControllerPlugin\ReactionPlugin;
 use XF\ControllerPlugin\ReportPlugin;
+use XF\Entity\User;
 use XF\Mvc\ParameterBag;
 use XF\Mvc\Reply\AbstractReply;
 use XF\Pub\Controller\AbstractController;
 
-use function array_combine, array_flip, array_slice, array_unique, array_values, count, crc32, hash_equals, max, min, strlen, strtolower;
+use function array_combine, array_flip, array_map, array_slice, array_unique, array_values, count, crc32, hash_equals, ltrim, max, mb_strtolower, min, preg_match_all, preg_replace_callback, stripos, strlen, strtolower;
 
 /**
  * Native shoutbox (1.2.0, DESIGN.md C3).  Route prefix `shouts` (format ":int<shout_id>/", context
@@ -27,7 +28,7 @@ use function array_combine, array_flip, array_slice, array_unique, array_values,
  *   GET  shouts/                  full page (uss_acc_shoutbox_page)
  *   POST shouts/sync              WindowReply: the visitor's window index + HTML of new/changed/needed shouts
  *   POST shouts/post              new shout, then a WindowReply (+ posted)
- *   GET  shouts/<id>/edit         {shout_id, message: raw BB code}
+ *   GET  shouts/<id>/edit         {shout_id, message: raw BB code, mentions as @name}
  *   POST shouts/<id>/edit         save, then a WindowReply rendering <id> (+ edited)
  *   GET|POST shouts/<id>/delete   overlay / hard delete
  *   GET|POST shouts/<id>/react    core ReactionPlugin;  GET shouts/<id>/reactions: core list overlay
@@ -41,7 +42,7 @@ use function array_combine, array_flip, array_slice, array_unique, array_values,
  *
  * Load: sync is the one endpoint for live updates, polling, guests and catch-up.  A sync that sends the
  * room revision it last saw and finds it unchanged answers from one cache read (no query, no render);
- * otherwise one window query.  Per-minute caps (Realtime\RateLimit, XF cache): member syncs, guest syncs
+ * otherwise a two-column window index query plus entities for the shouts it renders.  Per-minute caps (Realtime\RateLimit, XF cache): member syncs, guest syncs
  * per IP hash, member react/edit/delete writes; posting uses the flood check (ussAccShoutboxFlood).
  */
 class ShoutController extends AbstractController
@@ -169,8 +170,9 @@ class ShoutController extends AbstractController
 
 		if (!$this->isPost())
 		{
-			// the stored BB code (not the censored getter), so saving it back changes nothing
-			$reply = $this->message((string) $shout->getValue('message'));
+			// the stored BB code (not the censored getter), with mentions as the member typed them (below),
+			// so saving it back changes nothing
+			$reply = $this->message($this->mentionsAsTyped((string) $shout->getValue('message')));
 			$reply->setJsonParam('shout_id', (int) $shout->shout_id);
 
 			return $reply;
@@ -418,7 +420,10 @@ class ShoutController extends AbstractController
 			return $this->addJsonParams($reply, $extra);
 		}
 
-		$window = $repo->getWindow($visitor);
+		// the index from two columns; entities only for what this viewer is missing (usually the one new
+		// shout of a signal sync).  A row changed between the two reads renders at its newer ver: the
+		// client sees the mismatch against the index and asks for it again (need), so it still converges.
+		$index = $repo->getWindowIndex($visitor);
 
 		$ids = array_values($ids);
 		$vers = array_values($vers);
@@ -426,19 +431,15 @@ class ShoutController extends AbstractController
 		$known = $n ? array_combine(array_slice($ids, 0, $n), array_slice($vers, 0, $n)) : [];
 		$needSet = array_flip(array_slice(array_values(array_unique($need)), 0, ShoutRepository::SYNC_MAX_NEED));
 
-		$render = [];
-		$index = [];
-		foreach ($window AS $shout)
+		$renderIds = [];
+		foreach ($index AS [$id, $ver])
 		{
-			$id = (int) $shout->shout_id;
-			$ver = (int) $shout->ver;
-			$index[] = [$id, $ver];
-
 			if (!isset($known[$id]) || (int) $known[$id] !== $ver || isset($needSet[$id]))
 			{
-				$render[] = $shout;
+				$renderIds[] = $id;
 			}
 		}
+		$render = $repo->getShoutsForRender($renderIds);
 
 		$reply = $this->view('USS\Accelerator:Shout\Sync', 'uss_acc_shoutbox_items', ['shouts' => $render]);
 		$reply->setJsonParam('ussShout', ['same' => false] + $state + [
@@ -447,6 +448,35 @@ class ShoutController extends AbstractController
 		]);
 
 		return $this->addJsonParams($reply, $extra);
+	}
+
+	/**
+	 * The edit composer is a plain textarea, and a mention is stored as [USER=id]name[/USER] (the preparer's
+	 * mentions processor), which the member never typed: it goes back to "@name", and saving turns it into
+	 * the same tag again (edits send no mention alerts).  A tag whose member was renamed or deleted since
+	 * stays as stored, because "@old name" would no longer resolve and the link would be lost.
+	 */
+	protected function mentionsAsTyped(string $message): string
+	{
+		$pattern = '#\[user=(\d+)\](.*?)\[/user\]#is';
+		if (stripos($message, '[user=') === false || !preg_match_all($pattern, $message, $matches))
+		{
+			return $message;
+		}
+
+		$users = $this->em()->findByIds(User::class, array_map('intval', $matches[1]));
+
+		return (string) preg_replace_callback($pattern, function (array $m) use ($users): string
+		{
+			$name = ltrim($m[2], '@');
+			$user = $users[(int) $m[1]] ?? null;
+			if (!$user || $name === '' || mb_strtolower((string) $user->username) !== mb_strtolower($name))
+			{
+				return $m[0];
+			}
+
+			return '@' . $name;
+		}, $message);
 	}
 
 	/**
