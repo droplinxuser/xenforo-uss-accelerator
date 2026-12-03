@@ -1260,7 +1260,7 @@
 			args="{$templateOverrides.post_macro_args}" />
 	</xf:if>
 </xf:foreach>]]></template>
-  <template type="public" title="uss_acc_messenger" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator Messenger (DESIGN.md C2).  mode "page": the full two-pane page (MessengerController::
+  <template type="public" title="uss_acc_messenger" version_id="1020270" version_string="1.2.2"><![CDATA[<xf:comment>USS Accelerator Messenger (DESIGN.md C2).  mode "page": the full two-pane page (MessengerController::
 actionIndex, messenger/ and messenger/<id>/); mode "chat": only the chat pane (actionChat, JSON).  Built on
 XF's own block / avatar / button / menu / message / bbWrapper / badge / blockStatus classes so styles restyle
 it; every design value lives in uss_acc_messenger.less (style properties only).</xf:comment>
@@ -1427,7 +1427,12 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 		</header>
 
 		<div class="ussAccMsgr-scrollWrap ussAccChat-scrollWrap">
-			<div class="ussAccMsgr-scroll ussAccChat-scroll js-ussMsgrScroll lbContainer" tabindex="-1"
+			<xf:comment>is-unpositioned: hidden while the history arrives (it would paint oldest-first, then jump);
+			the script right after it reveals it at the bottom as soon as it is parsed, without waiting for
+			messenger.js, unless a message from someone else is unread (messenger.js then holds the unread
+			marker in view and reveals it).  Inserted by script (openChat, SPA), the script runs without a
+			currentScript and does nothing: mountChat() reveals the box.</xf:comment>
+			<div class="ussAccMsgr-scroll ussAccChat-scroll js-ussMsgrScroll lbContainer is-unpositioned" tabindex="-1"
 				role="log" aria-label="{{ $conversation.title|for_attr }}"
 				data-xf-init="lightbox"
 				data-message-selector=".js-message"
@@ -1446,6 +1451,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 					</xf:foreach>
 				</div>
 			</div>
+			<script>(function(s){if(!s||!s.classList.contains('js-ussMsgrScroll'))return;var c=s.closest('.js-ussMsgrChatInner'),r=c?+c.getAttribute('data-last-read'):0,m=s.querySelectorAll('.js-ussMsgrMsg.is-other'),i;for(i=0;m.length>i;i++)if(r&&+m[i].getAttribute('data-date')>r)return;s.scrollTop=s.scrollHeight;s.classList.remove('is-unpositioned')})(document.currentScript&&document.currentScript.previousElementSibling)</script>
 			<xf:button class="ussAccMsgr-jump ussAccChat-jump js-ussMsgrJump" hidden="hidden"
 				title="{{ phrase('uss_acc_messenger_jump_to_new')|for_attr }}">
 				<xf:fa icon="fa-arrow-down" /><span class="u-srOnly">{{ phrase('uss_acc_messenger_jump_to_new') }}</span>
@@ -1461,10 +1467,13 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 				class="ussAccMsgr-composer ussAccChat-composer js-ussMsgrComposer"
 				data-xf-init="{{ $chat.attachmentData ? 'attachment-manager' : '' }}">
 
+				<xf:comment>data-max-height (px; XF's floor is 150): the editor scrolls inside itself, so a long draft
+				never pushes the toolbar or the Send row out of the pane (XF's default is 70% of the viewport)</xf:comment>
 				<xf:editor name="message"
 					value="{$conversation.draft_reply.message}"
 					attachments="{{ $chat.attachmentData ? $chat.attachmentData.attachments : [] }}"
 					data-min-height="40"
+					data-max-height="150"
 					placeholder="{{ phrase('uss_acc_messenger_write_message') }}"
 					data-deferred="off"
 					data-preview-url="{{ link('direct-messages/reply-preview', $conversation) }}" />
@@ -1498,7 +1507,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 		</xf:if>
 	</div>
 </xf:macro>]]></template>
-  <template type="public" title="uss_acc_messenger.less" version_id="1020070" version_string="1.2.0"><![CDATA[// USS Accelerator Messenger (DESIGN.md C2), two panes on XF's own direct messages.
+  <template type="public" title="uss_acc_messenger.less" version_id="1020270" version_string="1.2.2"><![CDATA[// USS Accelerator Messenger (DESIGN.md C2), two panes on XF's own direct messages.
 // Style auto-adaptation: every colour, font, size, radius, border and spacing comes from style
 // properties (@xf-*) and XF's property mixins (.xf-contentBase() ...), so any style and its dark
 // variation restyle it.  The bubbles, grouping, tail, meta line, day pill and jump button are the
@@ -1834,7 +1843,8 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 	.xf-contentBase();
 }
 
-.ussAccMsgr-back
+// two classes: core's a.button (display: inline-flex) out-ranks a single class
+.ussAccMsgr .ussAccMsgr-back
 {
 	display: none;
 	flex: none;
@@ -1986,6 +1996,19 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 	{
 		outline: none;
 	}
+
+	// hidden until positioned at the bottom (or the unread marker): see the chat macro's inline script and
+	// mountChat().  The animation is only a fail-safe: shown anyway if messenger.js never runs
+	&.is-unpositioned
+	{
+		visibility: hidden;
+		animation: ussAccMsgr-reveal 0s 3s forwards;
+	}
+}
+
+@keyframes ussAccMsgr-reveal
+{
+	to { visibility: visible; }
 }
 
 .ussAccMsgr-older
@@ -2120,9 +2143,10 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 		display: none;
 	}
 
+	// dimmed, not muted: a style's dark muted text can fall below 4.5:1 on the chat background
 	a
 	{
-		color: @xf-textColorMuted;
+		color: @xf-textColorDimmed;
 	}
 }
 
@@ -2170,6 +2194,9 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 
 // ------------------------------------------------ composer
 
+// the editor scrolls inside itself (data-max-height in the chat macro), so the composer normally never
+// reaches this cap; it is only a fallback for very short panes (a phone in landscape), where the bar below
+// stays pinned while the rest scrolls
 .ussAccMsgr-composer
 {
 	flex: none;
@@ -2178,6 +2205,27 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 	padding: @xf-paddingMedium @xf-paddingLarge;
 	border-top: @xf-borderSize solid @xf-borderColorLight;
 	.xf-contentBase();
+
+	// z-index 2: above Froala's .fr-wrapper (1) scrolling under it, below its toolbar dropdowns and popups
+	.ussAccMsgr-composerBar
+	{
+		position: sticky;
+		inset-block-end: 0;
+		z-index: 2;
+		background: inherit;
+	}
+}
+
+// Froala hides the textarea and inserts its .fr-box a frame or two later, and the server textarea only
+// reserves data-min-height + 37px: until the box exists, hold the built composer's height (measured by
+// messenger.js on an earlier pane, else toolbar + editor + bar), the bar at the bottom, so the messages
+// pinned above do not jump.  Once .fr-box exists the composer grows freely again
+.ussAccMsgr-composer:not(:has(.fr-box))
+{
+	display: flex;
+	flex-direction: column;
+	justify-content: flex-end;
+	min-height: ~"var(--ussAccMsgr-composerH, calc(2 * @{xf-paddingMedium} + @{xf-paddingSmall} + 145px))";
 }
 
 .ussAccMsgr-composerBar
@@ -2201,7 +2249,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 .ussAccMsgr-enterSend
 {
 	font-size: @xf-fontSizeSmaller;
-	color: @xf-textColorMuted;
+	color: @xf-textColorDimmed; // as the message actions: readable in dark variations too
 }
 
 .ussAccMsgr-closed
@@ -2240,7 +2288,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 		}
 	}
 
-	.ussAccMsgr-back
+	.ussAccMsgr .ussAccMsgr-back
 	{
 		display: inline-flex;
 	}
@@ -2249,6 +2297,22 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 	.ussAccMsgr .ussAccChat-msg
 	{
 		max-width: 92%;
+	}
+
+	// an open chat gets the screen: its header already has the back button and the conversation title, so
+	// the breadcrumb goes and the page title is kept for screen readers only.  :has() follows the class as
+	// messenger.js toggles it (and refits the pane); without :has() the page keeps its chrome
+	.p-body:has(.ussAccMsgr.is-chatOpen)
+	{
+		.p-breadcrumbs
+		{
+			display: none;
+		}
+
+		.p-body-header
+		{
+			.m-visuallyHidden();
+		}
 	}
 }
 
@@ -2301,11 +2365,22 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 		{
 			content: '';
 			position: absolute;
-			// grown only into the surrounding gaps (actions padding, flex gap, reactions bar margin): a
-			// fixed 40px box would overlap the bubble's time link and the reactions list and take their taps
-			inset-block: -(@xf-paddingSmall);
-			inset-inline: -(@xf-paddingSmall);
+			// grown only into the surrounding gaps (actions padding, half the flex gap, reactions bar margin):
+			// a fixed 40px box would overlap the bubble's time link and the reactions list and take their
+			// taps.  calc(), not -(@var): LESS leaves that as "-(3px)", which browsers drop
+			inset-block: ~"calc(-1 * @{xf-paddingSmall})";
+			inset-inline: ~"calc(-0.5 * @{xf-paddingMedium})";
 		}
+	}
+
+	// the label is a 40px-tall target, the height of the bar (send button) it sits in; a pseudo-element,
+	// because core's iconic box places its checkbox icon from the label's top edge (padding would move it)
+	.ussAccMsgr-enterSend::after
+	{
+		content: '';
+		position: absolute;
+		inset-block: ~"calc(50% - 20px)";
+		inset-inline: ~"calc(-1 * @{xf-paddingSmall})";
 	}
 }
 

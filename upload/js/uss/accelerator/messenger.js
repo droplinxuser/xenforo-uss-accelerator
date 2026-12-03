@@ -299,8 +299,15 @@
 	}
 
 	/**
+	 * In this page.  Not isConnected alone: XF.createElementFromString() returns a single top-level
+	 * element still inside its DOMParser document, where isConnected is true although it was never
+	 * placed (several elements come in a detached wrapper instead).
+	 */
+	const inPage = n => !!n && n.ownerDocument === document && n.isConnected
+
+	/**
 	 * Inserts server HTML through XF's loader (CSS / JS / inline scripts / jsState) and returns the
-	 * top-level elements, already activated.
+	 * top-level elements; those placed in the page are activated.
 	 */
 	const insertHtml = (html, place) => new Promise(resolve =>
 	{
@@ -329,7 +336,7 @@
 			onComplete(true)
 			nodes.forEach(n =>
 			{
-				if (n.isConnected)
+				if (inPage(n))
 				{
 					XF.activate(n)
 				}
@@ -545,6 +552,15 @@
 			this.listen(document, 'visibilitychange', () => this.onVisibility())
 			this.listen(document, 'uss-acc:cleanup', e => this.onSpaCleanup(e))
 			this.listen(document, 'uss-acc:navigated', e => this.onSpaNavigated(e))
+			// MessengerController sends no-store, so a Back to this page normally reloads it; a browser that
+			// still keeps it in the back / forward cache restores it as it was
+			this.listen(window, 'pageshow', e =>
+			{
+				if (e.persisted && this.root.isConnected)
+				{
+					this.catchUp()
+				}
+			})
 
 			if (this.listEl)
 			{
@@ -571,6 +587,7 @@
 			this.setupMoreObserver()
 			this.fitHeight()
 			setTimeout(() => this.fitHeight(), 0)
+			this.setupFitObserver()
 
 			const rt = rtApi()
 			if (rt)
@@ -671,6 +688,11 @@
 			{
 				this.moreObserver.disconnect()
 			}
+			if (this.fitObserver)
+			{
+				this.fitObserver.disconnect()
+				this.fitObserver = null
+			}
 			if (current === this)
 			{
 				current = null
@@ -737,12 +759,25 @@
 			// a page restored from the SPA fragment cache can be minutes old
 			if (e.detail && e.detail.fromCache && this.root.isConnected)
 			{
-				this.refreshTopRows()
-				if (this.chat)
-				{
-					this.fetchNew(false)
-				}
+				this.catchUp()
 			}
+		}
+
+		/**
+		 * A restored page (SPA fragment cache, back / forward cache) shows what it held when it was left:
+		 * newer messages, and the edits and reactions made meanwhile to the newest bubbles shown.  Bounded
+		 * to one ids request (20, MessengerController::MAX_IDS); older bubbles refresh on their own events.
+		 */
+		catchUp ()
+		{
+			this.refreshTopRows()
+			const chat = this.chat
+			if (!chat || !chat.inner)
+			{
+				return
+			}
+			this.fetchNew(false)
+			this.bubbles().slice(-20).forEach(b => this.scheduleIds(b.getAttribute('data-message-id')))
 		}
 
 		/**
@@ -769,6 +804,34 @@
 			// short screens (a phone in landscape) get a lower floor, so the composer stays on screen
 			const min = viewport < 600 ? 200 : 320
 			this.root.style.setProperty('--ussAccMsgr-h', Math.max(min, h) + 'px')
+		}
+
+		/**
+		 * The pane is sized from its top, so it refits whenever the page above it changes height after
+		 * that measurement: an ad slot that fills or collapses a moment after the page (or an SPA swap)
+		 * was measured, a dismissed notice, the page title hidden while a chat is open on a phone.  The
+		 * region holding them is observed as well as each of them: its own height also follows the
+		 * pane's, which only costs one extra (unchanged) fit, since the result depends on the top alone.
+		 */
+		setupFitObserver ()
+		{
+			if (!('ResizeObserver' in window))
+			{
+				return
+			}
+			const ro = new ResizeObserver(() => this.scheduleFit())
+			const region = this.root.closest('.p-body-inner') || this.root.parentElement
+			const watched = new Set(region ? [region] : [])
+			document.querySelectorAll('[data-uss-ad], .notices, .p-breadcrumbs, .p-body-header')
+				.forEach(el => watched.add(el))
+			watched.forEach(el =>
+			{
+				if (!el.contains(this.root) || el === region)
+				{
+					ro.observe(el)
+				}
+			})
+			this.fitObserver = ro
 		}
 
 		scheduleFit ()
@@ -1407,7 +1470,7 @@
 			const local = new Set(Array.from(this.listEl.querySelectorAll('.js-ussMsgrRow:not([hidden])'))
 				.map(r => toInt(r.getAttribute('data-conversation-id'))))
 			clearNode(this.searchRows)
-			const nodes = await insertHtml(json.html, nodes =>
+			await insertHtml(json.html, nodes =>
 			{
 				// rows already shown by the local filter stay where they are
 				nodes.forEach(n =>
@@ -1418,12 +1481,14 @@
 					}
 				})
 			})
-			this.showSearchResults(nodes.some(n => n.isConnected))
+			// decided by what was appended: "More results" only heads rows the local filter did not show
+			const added = this.searchRows.children.length > 0
+			this.showSearchResults(added)
 			this.markActiveRow()
 			const none = this.root.querySelector('.js-ussMsgrNoRows')
 			if (none)
 			{
-				none.hidden = local.size > 0 || nodes.some(n => n.isConnected)
+				none.hidden = local.size > 0 || added
 			}
 		}
 
@@ -1464,6 +1529,8 @@
 			}
 
 			this.root.classList.add('is-chatOpen')
+			// phones hide the page title and breadcrumb while a chat is open: the pane's top moves
+			this.scheduleFit()
 
 			if (this.chat && this.chat.id === id)
 			{
@@ -1554,6 +1621,7 @@
 			this.unmountChat()
 			this.chat = null
 			this.root.classList.remove('is-chatOpen')
+			this.scheduleFit() // the page title and breadcrumb come back on phones
 			this.chatEl.classList.remove('is-loading')
 			this.chatEl.removeAttribute('aria-busy')
 			const tpl = this.root.querySelector('.js-ussMsgrEmptyTpl')
@@ -1695,6 +1763,10 @@
 					this.scrollToBottom()
 				}
 				this.rememberLayout(chat)
+				// the chat macro keeps the box hidden until it is positioned: its inline script reveals it at
+				// the bottom on a full page load, but leaves a chat with an unread marker (and any pane
+				// inserted by script, whose inline script has no currentScript) to this point
+				chat.scrollEl.classList.remove('is-unpositioned')
 
 				// the composer (Froala) and late images resize the scroll box after this first
 				// positioning, without a reader scroll: keep the bottom (or the marker) in place
@@ -1919,9 +1991,10 @@
 			chat.atBottom = this.isAtBottom()
 			chat.pinned = chat.atBottom
 			chat.anchorEl = null
-			if (chat.atBottom && !was && chat.newCount)
+			if (chat.atBottom && !was && (chat.newCount || chat.pendingNew))
 			{
 				chat.newCount = 0
+				chat.pendingNew = false
 				this.updateJump()
 				this.fetchNew(false)
 			}
@@ -1951,8 +2024,9 @@
 			{
 				return
 			}
-			const had = chat.newCount
+			const had = chat.newCount || chat.pendingNew
 			chat.newCount = 0
+			chat.pendingNew = false
 			this.scrollToBottom()
 			this.updateJump()
 			if (had)
@@ -2534,6 +2608,31 @@
 			// not in chat.offs: a reply still in flight when this pane is replaced must be answered here
 			// too, or XF follows its redirect to the classic conversation page
 			form.addEventListener('ajax-submit:response', e => this.onSendResponse(e, chat))
+
+			// the built composer's height, which uss_acc_messenger.less reserves while the next pane's
+			// editor is being built (so the pinned messages do not jump): measured once Froala has its
+			// box, and only while empty (a draft or attachments make it taller than a fresh composer)
+			const measure = () => requestAnimationFrame(() =>
+			{
+				if (this.chat !== chat || !form.querySelector('.fr-box') || this.composerText(form)
+					|| form.querySelector('.js-attachmentFiles > li'))
+				{
+					return
+				}
+				const h = Math.round(form.getBoundingClientRect().height)
+				if (h > 0)
+				{
+					this.root.style.setProperty('--ussAccMsgr-composerH', h + 'px')
+				}
+			})
+			if (form.querySelector('.fr-box'))
+			{
+				measure()
+			}
+			else
+			{
+				on('editor:init', measure)
+			}
 		}
 
 		/**
@@ -2619,6 +2718,25 @@
 			return text.trim()
 		}
 
+		/** Smilies, images or embeds in the rich editor: content composerText()'s innerText cannot see. */
+		composerHasMedia (form)
+		{
+			const editor = XF.getEditorInContainer(form)
+			if (!editor)
+			{
+				return true // no editor found: cannot tell, the server decides as before
+			}
+			try
+			{
+				return !!(editor.ed && !(editor.isBbCodeView && editor.isBbCodeView())
+					&& /<(img|iframe|video|audio)\b/i.test(editor.ed.html.get()))
+			}
+			catch (e)
+			{
+				return true // cannot tell: let the server decide, as before
+			}
+		}
+
 		onSendBefore (e)
 		{
 			const chat = this.chat
@@ -2627,15 +2745,34 @@
 				return
 			}
 			const text = this.composerText(chat.form)
+			const hasFiles = !!chat.form.querySelector('.js-attachmentFiles > li')
+			if (!text && !hasFiles && !this.composerHasMedia(chat.form))
+			{
+				// nothing to send (Enter or Send on an empty editor): no request, so no error overlay;
+				// preventSubmit, not preventDefault, which would let the browser post the form itself
+				e.preventSubmit = true
+				try
+				{
+					const editor = XF.getEditorInContainer(chat.form)
+					if (editor && editor.ed)
+					{
+						editor.ed.events.focus()
+					}
+				}
+				catch (err)
+				{
+					// ignore
+				}
+				return
+			}
 			const tpl = this.root.querySelector('.js-ussMsgrPendingTpl')
 			if (!tpl || !tpl.content || !chat.msgsEl)
 			{
 				return
 			}
-			const hasFiles = !!chat.form.querySelector('.js-attachmentFiles > li')
 			if (!text && !hasFiles)
 			{
-				return
+				return // smilies / images only: sent without a pending bubble (it would have no text to show)
 			}
 			const pending = tpl.content.firstElementChild.cloneNode(true)
 			pending.setAttribute('data-pending', String(++this.pendingSeq))
@@ -2827,6 +2964,12 @@
 				{
 					chat.newCount++
 					this.updateJump()
+				}
+				else
+				{
+					// own message from another device or tab: nothing to count, but it is still missing
+					// here, so the way back to the bottom fetches it (jumpToBottom, onChatScroll)
+					chat.pendingNew = true
 				}
 				this.queueRowRefresh(id)
 				return

@@ -48,7 +48,8 @@ use function array_filter, array_keys, array_map, array_slice, array_unique, arr
  * The JSON actions are GET so the post/message render cache applies (RenderCache only works on GET);
  * XF.ajax sends _xfToken with every request and XF checks it for every js* response type
  * (Mvc/Controller.php:149-166), so cross-site reads are refused.  Reads that mark the conversation read
- * do what the core conversation view does on a GET (markUserConversationRead).
+ * do what the core conversation view does on a GET (markUserConversationRead).  Every reply is
+ * `Cache-control: private, no-store` (a live page: Back must not rebuild it from the HTTP cache).
  *
  * Performance: one request opens a chat (latest PER_CHAT messages, bodies through the render cache with
  * one batched fetch); live updates fetch only what changed (after / ids), driven by realtime events with
@@ -87,6 +88,12 @@ class MessengerController extends AbstractController
 	#[\Override]
 	protected function preDispatchController($action, ParameterBag $params)
 	{
+		// a live page: core's "private, no-cache" lets a browser rebuild it from its HTTP cache on Back,
+		// with old bubbles (edits, reactions) and an old XF.config.time.now (relative times in the
+		// future).  Set before any check, so error replies carry it too (App::preRender only adds a
+		// default), as ShoutController does
+		$this->app->response()->header('Cache-control', 'private, no-store, max-age=0');
+
 		$this->assertRegistrationRequired();
 
 		if (!self::isEnabledByOptions())
