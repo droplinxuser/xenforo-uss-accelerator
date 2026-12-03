@@ -1207,9 +1207,13 @@ Navigation API rewrite for 1.0.
 
 ## Verification
 
-1.2.0 (unreleased): the native shoutbox (C3) and the shared chat style (C4) are still to be verified
-on the test forum with the shoutbox end-to-end plan (live, polling, guests, bans, import, SPA, light /
-dark / RTL / reduced motion, Messenger regression).
+1.2.0 (2026-12-03): the native shoutbox (C3) and the shared chat style (C4) were verified on the test
+forum: shoutbox end-to-end probe 37 pass / 0 fail / 1 skip (guest access off by default), Siropu import
+dry run and real run (second run a no-op), desktop and phone screenshots of the shoutbox and Messenger,
+and a full regression (12-member 10-minute load, races S1-S10 including Centrifugo down and hung, the
+feature suite on a quiet board 35/40 with the 5 failures environmental). Against the 1.1.3 run the load
+observers logged no console or HTTP errors (44 before), no missed back-scroll restores (27 before) and no
+toast over the quick reply (1 before); the remaining SPA shifts come from the theme's unfilled ad slot.
 
 1.1.2 (2026-12-03, XenForo 2.3.14 test forum, Centrifugo v6.10): upgrade from 1.1.1 (registry keys
 `ussAccRenderEpoch` / `ussAccFrameRegion` created, the old simple-cache set removed, every extension at

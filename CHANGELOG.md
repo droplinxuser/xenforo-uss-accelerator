@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 (unreleased)
+## 1.2.0 (2026-12-03)
 
 Native shoutbox (new; DESIGN.md C3):
 - One public chat room, shown by the new "Shoutbox" widget (any widget position, or a page node with
