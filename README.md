@@ -519,45 +519,37 @@ set them again in the location: duplicate Host headers break the handshake.
 ### Token route rate limit
 
 `POST uss-acc/realtime-token/` is members-only and CSRF-checked, but each call is a PHP request. A
-normal browser calls it about once every 13.5 minutes while it holds thread or direct-message
-channels (subscription tokens last 15 minutes; one batched request renews the connection and up to
-20 threads and 50 conversations), plus once per wake from idle, back/forward restore or reconnect
-(up to four requests in a row after a permission change), and backs off on any failure. The limit
-below leaves room for all of that. Limit it **per member session, not per IP**: behind a reverse proxy
-without `real_ip`, or on mobile carrier NAT, one address covers thousands of members, and a per-IP
-bucket would starve all of them at once. With friendly URLs (the route is then a real path nginx
-can match):
+browser calls it about every 13.5 minutes while it holds thread or DM channels, plus once per wake,
+back/forward restore or reconnect (up to four in a row after a permission change), and backs off on
+any failure (15 s doubling to 10 min). Limit it twice, each **20 a minute after a burst of 10**: per
+member session, so members behind one proxy or carrier NAT address do not share a bucket, and per
+address, so a client inventing a new session cookie per request cannot get a fresh bucket each
+time. Friendly URLs only (the route is then a real path):
 
 ```nginx
-# http {} context.  Key: the XenForo session cookie (<cookie prefix>session, xf_session with the
-# default prefix xf_; use the board's own prefix from config.php).  Requests without the cookie
-# fall back to the client address.
+# http {} context.  Session key: <cookie prefix>session (xf_session with the default xf_ prefix;
+# check config.php).  Requests without the cookie fall back to the client address.
 map $cookie_xf_session $uss_acc_rt_key {
   default $cookie_xf_session;
   ""      $binary_remote_addr;
 }
-limit_req_zone $uss_acc_rt_key zone=uss_acc_rt_token:10m rate=6r/m;
+limit_req_zone $uss_acc_rt_key      zone=uss_acc_rt_token:10m rate=20r/m;
+limit_req_zone $binary_remote_addr  zone=uss_acc_rt_addr:10m  rate=20r/m;
 
-# server {} block, next to the WebSocket location
+# server {} block; try_files as in the site's main XenForo location
 location = /uss-acc/realtime-token/ {
   limit_req zone=uss_acc_rt_token burst=10 nodelay;
-  # same front-controller fallback as the site's main XenForo location
+  limit_req zone=uss_acc_rt_addr  burst=10 nodelay;
+  limit_req_status 429;
   try_files $uri /index.php?$uri&$args;
 }
 ```
 
-`limit_req` runs before `try_files`, so the limit applies before PHP. Copy the `try_files` line
-from the site's main XenForo location. The client treats a 429 or 503 like any other temporary
-failure and backs off (15 s doubling to 10 min).
-
-The cookie key stops a normal browser from exhausting anyone else's budget; a client that invents
-a new cookie per request gets a fresh bucket each time, but such a request has no member session
-and XenForo rejects it (403 or the CSRF 400) without building any token. If you also want a
-per-address backstop, add a second, much higher limit (for example a `$binary_remote_addr` zone at
-`600r/m` with `limit_req zone=... burst=200 nodelay;` in the same location), and only after
-`set_real_ip_from` / `real_ip_header` are configured for every proxy in front of the origin
-(Cloudflare: `real_ip_header CF-Connecting-IP;` plus its published ranges). Without that,
-`$binary_remote_addr` is the proxy's address and any per-IP limit applies to the whole board.
+`limit_req` runs before `try_files`, so both limits apply before PHP; the client backs off on 429.
+Configure `set_real_ip_from` / `real_ip_header` for every proxy in front of the origin first
+(Cloudflare: `real_ip_header CF-Connecting-IP;` plus its ranges), or `$binary_remote_addr` is the
+proxy and the address limit covers the whole board. Members behind one large office or CGNAT
+address share its 20 a minute.
 
 ### Shoutbox sync rate limit (optional)
 
