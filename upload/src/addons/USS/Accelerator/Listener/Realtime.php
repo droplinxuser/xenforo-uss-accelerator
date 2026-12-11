@@ -6,6 +6,7 @@ use USS\Accelerator\Realtime\Config;
 use USS\Accelerator\Realtime\Publisher;
 use USS\Accelerator\Realtime\Tokens;
 use XF\Container;
+use XF\Entity\Forum;
 use XF\Entity\Thread;
 use XF\Entity\UserAlert;
 use XF\Mvc\Entity\Entity;
@@ -15,7 +16,7 @@ use XF\Template\Templater;
  * Feature C listeners.
  *
  * templater_setup (App.php:2237, args (\XF\Container $container, \XF\Template\Templater &$templater))
- * registers three template functions.  Templater::func() calls them as fn($templater, &$escape, ...$args)
+ * registers four template functions.  Templater::func() calls them as fn($templater, &$escape, ...$args)
  * (Templater.php:1213-1243).  All are only reached from template code that is already wrapped in
  * <xf:if is="$xf.visitor.user_id ..."> so guest output never contains a token.
  */
@@ -25,6 +26,7 @@ class Realtime
 	{
 		$templater->addFunction('uss_acc_rt_config', [self::class, 'fnConfig']);
 		$templater->addFunction('uss_acc_rt_thread_token', [self::class, 'fnThreadToken']);
+		$templater->addFunction('uss_acc_rt_forum_token', [self::class, 'fnForumToken']);
 		$templater->addFunction('uss_acc_rt_dm_token', [self::class, 'fnDmToken']);
 	}
 
@@ -146,6 +148,42 @@ class Realtime
 				'token' => $sub['token'],
 				'exp' => $sub['exp'],
 				'typing' => $sub['typing'] ?? null,
+			];
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+
+			return [];
+		}
+	}
+
+	/**
+	 * <xf:set var="$x" value="{{ uss_acc_rt_forum_token($forum) }}" /> in forum_view (1.2.5, live forum
+	 * activity).  Returns ['channel' => ..., 'token' => ..., 'exp' => ...] or [] (no permission / feature
+	 * off / guest).  See Tokens::forum().
+	 */
+	public static function fnForumToken($templater, &$escape, $forum = null)
+	{
+		$escape = false;
+
+		try
+		{
+			if (!($forum instanceof Forum))
+			{
+				return [];
+			}
+
+			$sub = Tokens::forum($forum);
+			if (!$sub)
+			{
+				return [];
+			}
+
+			return [
+				'channel' => $sub['channel'],
+				'token' => $sub['token'],
+				'exp' => $sub['exp'],
 			];
 		}
 		catch (\Throwable $e)

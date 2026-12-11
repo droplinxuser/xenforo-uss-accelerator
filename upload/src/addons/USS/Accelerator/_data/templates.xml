@@ -833,13 +833,15 @@
 {
 	margin-block: -2px;
 }]]></template>
-  <template type="public" title="uss_acc_live.less" version_id="1020270" version_string="1.2.2"><![CDATA[// USS Accelerator live UI (DESIGN.md C2): Activity block, "Seen" receipts, alert toasts, "New replies below".
+  <template type="public" title="uss_acc_live.less" version_id="1020570" version_string="1.2.5"><![CDATA[// USS Accelerator live UI (DESIGN.md C2): Activity block, "Seen" receipts, alert toasts, "New replies below",
+// the live forum activity bar.
 // Style auto-adaptation: every colour, font, size, radius, border, shadow and spacing comes from
 // style properties or XF's own mixins; the markup reuses block / block-row / listHeap / avatar /
 // menu-content / menu-row / menu-footer / contentRow / button, so styles and their dark variations
 // restyle it.  Logical properties keep RTL right.
 // Motion: opacity / transform only, short fixed durations (the style's animation speed may be slower),
-// nothing that moves page content, and none at all with prefers-reduced-motion.
+// nothing that moves page content (except the forum bar's growth, which replaces a jump), and none at all
+// with prefers-reduced-motion.
 
 @ussAcc-fade: 200ms;
 @ussAcc-slide: 250ms;
@@ -1247,6 +1249,53 @@
 	}
 }
 
+// ------------------------------------------------ live forum activity bar (1.2.5, top of a forum's thread list)
+
+// The row is XF's own highlighted block row (contentHighlightBase, so styles and dark variations colour it)
+// with a link-style button.  It grows from zero height (grid rows 0fr -> 1fr) rather than appearing at full
+// height, so the thread list below slides down instead of jumping under the reader's eyes.
+.ussAcc-forumBar
+{
+	display: grid;
+	grid-template-rows: 0fr;
+	// inside .block-container: its rounded top corners clip the highlighted row
+	border-start-start-radius: inherit;
+	border-start-end-radius: inherit;
+	overflow: hidden;
+	transition: grid-template-rows @ussAcc-slide ease-out;
+
+	&.is-open
+	{
+		grid-template-rows: 1fr;
+	}
+
+	.ussAcc-forumBar-clip
+	{
+		min-block-size: 0;
+		overflow: hidden;
+	}
+
+	.ussAcc-forumBar-row
+	{
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: @xf-paddingSmall @xf-paddingMedium;
+		border-block-end: @xf-borderSize solid @xf-borderColorLight;
+	}
+
+	.ussAcc-forumBar-text
+	{
+		flex: 1 1 auto;
+		min-width: 0;
+	}
+
+	.ussAcc-forumBar-show
+	{
+		flex: none;
+	}
+}
+
 @media (max-width: @xf-responsiveNarrow)
 {
 	.ussAcc-toasts
@@ -1293,6 +1342,7 @@
 	.ussAcc-activity .ussAcc-activity-typing,
 	.ussAcc-seen,
 	.ussAcc-newBelow,
+	.ussAcc-forumBar,
 	.ussAcc-toasts .ussAcc-toast
 	{
 		animation: none !important;
@@ -2617,13 +2667,19 @@ grouping are added by messenger.js across pages.</xf:comment>
 	<xf:include template="uss_acc_realtime_js" />
 	<xf:include template="uss_acc_live_activity" />
 </xf:if>]]></template>
-  <template type="public" title="uss_acc_realtime_js" version_id="1020270" version_string="1.2.2"><![CDATA[<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
+  <template type="public" title="uss_acc_realtime_js" version_id="1020570" version_string="1.2.5"><![CDATA[<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime">
 	<xf:css src="uss_acc_live.less" />
 	<xf:js src="uss/accelerator/realtime.js" min="1" />
-	<xf:comment>Phrases added in 1.2.2 (the earlier live phrases are in helper_js_global); realtime.js keeps its
-	older wording when one is missing.</xf:comment>
+	<xf:comment>Phrases added in 1.2.2 and later (the earlier live phrases are in helper_js_global); realtime.js
+	keeps its older wording when one is missing.  The live forum activity phrases (1.2.5) are only sent while
+	that option is on.</xf:comment>
 	<xf:js>
 	XF.extendObject(XF.phrases, {
+		<xf:if is="$xf.options.ussAccLiveForums">
+		uss_acc_live_one_new_post_in_forum: "{{ phrase('uss_acc_live_one_new_post_in_forum')|escape('js') }}",
+		uss_acc_live_x_new_posts_in_forum: "{{ phrase('uss_acc_live_x_new_posts_in_forum')|escape('js') }}",
+		uss_acc_live_show: "{{ phrase('show')|escape('js') }}",
+		</xf:if>
 		uss_acc_live_x_and_y_are_typing: "{{ phrase('uss_acc_live_x_and_y_are_typing')|escape('js') }}",
 		uss_acc_live_x_y_and_z_are_typing: "{{ phrase('uss_acc_live_x_y_and_z_are_typing')|escape('js') }}",
 		uss_acc_live_new_replies_below: "{{ phrase('uss_acc_live_new_replies_below')|escape('js') }}"

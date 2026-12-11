@@ -52,6 +52,8 @@
 	const LAYOUT_SETTLE_MS = 1000 // a scroll without reader input this soon after a resize is the layout's
 	const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' ', 'Tab'])
 	const MAX_SUBSCRIPTIONS = 50 // matches RealtimeController::MAX_DMS (token refresh batch)
+	const GET_TIMEOUT = 20000 // a background GET still pending after this is aborted
+	const INSERT_TIMEOUT = 20000 // inserted HTML whose CSS / JS has not loaded by then is dropped
 	const SEARCH_LOCAL_MS = 120
 
 	/**
@@ -320,8 +322,24 @@
 			return
 		}
 
+		// XF.Loader calls back only once every CSS / JS file has loaded: a request that never settles
+		// would leave the caller (and every later refresh queued behind it) waiting for good
+		let settled = false
+		const watchdog = setTimeout(() =>
+		{
+			settled = true
+			resolve([])
+		}, INSERT_TIMEOUT)
+
 		XF.setupHtmlInsert(html, (element, container, onComplete) =>
 		{
+			if (settled)
+			{
+				return false
+			}
+			settled = true
+			clearTimeout(watchdog)
+
 			let nodes = []
 			if (element)
 			{
@@ -353,12 +371,32 @@
 	{
 		try
 		{
-			const options = { skipDefault: true, skipError: true, global: false }
+			// a hung request would hold the caller's queue for good: abort it after GET_TIMEOUT
+			if (signal && signal.aborted)
+			{
+				return null
+			}
+			const controller = new AbortController()
+			const forward = () => controller.abort()
+			const timer = setTimeout(forward, GET_TIMEOUT)
 			if (signal)
 			{
-				options.signal = signal
+				signal.addEventListener('abort', forward, { once: true })
 			}
-			const res = await XF.ajax('get', url, data || {}, null, options)
+			const options = { skipDefault: true, skipError: true, global: false, signal: controller.signal }
+			let res
+			try
+			{
+				res = await XF.ajax('get', url, data || {}, null, options)
+			}
+			finally
+			{
+				clearTimeout(timer)
+				if (signal)
+				{
+					signal.removeEventListener('abort', forward)
+				}
+			}
 			const json = res && res.data
 			return (json && typeof json === 'object' && json.status === 'ok') ? json : null
 		}
@@ -1355,6 +1393,10 @@
 			{
 				return this.subscribed.get(ch).ready
 			}
+			if (this.subscribed.size >= MAX_SUBSCRIPTIONS)
+			{
+				this.pruneSubscriptions()
+			}
 			if (this.subscribed.size >= MAX_SUBSCRIPTIONS && !(this.chat && this.chat.id === id))
 			{
 				return Promise.resolve(false)
@@ -1381,6 +1423,41 @@
 			}
 			this.subscribed.set(ch, { id, ready })
 			return ready
+		}
+
+		/**
+		 * Drops the channels of conversations no longer on screen (a row gone from the list or the
+		 * search results, a chat opened from search and since closed), so opening chats one after
+		 * another never fills the cap with channels nothing shows.
+		 */
+		pruneSubscriptions ()
+		{
+			const rt = rtApi()
+			const shown = new Set()
+			this.root.querySelectorAll('.js-ussMsgrRow[data-conversation-id]').forEach(row =>
+			{
+				shown.add(toInt(row.getAttribute('data-conversation-id')))
+			})
+			if (this.chat)
+			{
+				shown.add(this.chat.id)
+			}
+			for (const [ch, entry] of this.subscribed)
+			{
+				if (shown.has(entry.id))
+				{
+					continue
+				}
+				this.subscribed.delete(ch)
+				try
+				{
+					rt && rt.unsubscribe(ch)
+				}
+				catch (e)
+				{
+					// ignore
+				}
+			}
 		}
 
 		/** Event sanity: the channel must be this conversation's dm channel. */

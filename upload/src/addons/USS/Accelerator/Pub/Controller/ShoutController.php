@@ -19,7 +19,7 @@ use XF\Mvc\ParameterBag;
 use XF\Mvc\Reply\AbstractReply;
 use XF\Pub\Controller\AbstractController;
 
-use function array_combine, array_flip, array_map, array_slice, array_unique, array_values, count, crc32, hash_equals, ltrim, max, mb_strtolower, min, preg_match_all, preg_replace_callback, stripos, strlen, strtolower;
+use function array_combine, array_flip, array_map, array_slice, array_unique, array_values, count, crc32, hash_equals, ltrim, max, mb_strtolower, min, preg_match, preg_match_all, preg_replace_callback, stripos, strlen, strtolower, substr;
 
 /**
  * Native shoutbox (1.2.0, DESIGN.md C3).  Route prefix `shouts` (format ":int<shout_id>/", context
@@ -52,6 +52,8 @@ class ShoutController extends AbstractController
 
 	/** Longest room revision accepted from a client. */
 	private const int MAX_REV_LENGTH = 40;
+	/** seconds a send nonce maps to its shout: longer than any client retry */
+	private const int NONCE_TTL = 600;
 
 	#[\Override]
 	protected function preDispatchController($action, ParameterBag $params)
@@ -132,6 +134,24 @@ class ShoutController extends AbstractController
 			return $this->noPermission();
 		}
 
+		// a send that timed out may have been saved: the client sends the same nonce again with the same
+		// text, and gets the first shout back instead of a second one
+		$nonceItem = $this->shoutNonceItem((int) $visitor->user_id, $this->filter('nonce', 'str'));
+		if ($nonceItem && $nonceItem->isHit())
+		{
+			$sentId = (int) $nonceItem->get();
+			if ($sentId && $this->em()->find(Shout::class, $sentId))
+			{
+				return $this->syncReply(
+					$this->filter('ids', 'array-uint'),
+					$this->filter('vers', 'array-uint'),
+					[],
+					'',
+					['posted' => $sentId]
+				);
+			}
+		}
+
 		/** @var CreatorService $creator */
 		$creator = $this->service(CreatorService::class, $visitor);
 		$creator->setMessage($this->filter('message', 'str'));
@@ -151,6 +171,20 @@ class ShoutController extends AbstractController
 		/** @var Shout $shout */
 		$shout = $creator->save();
 		$creator->sendNotifications();
+
+		if ($nonceItem)
+		{
+			try
+			{
+				$nonceItem->set((int) $shout->shout_id);
+				$nonceItem->expiresAfter(self::NONCE_TTL);
+				$this->app()->cache('', true, false)->save($nonceItem);
+			}
+			catch (\Throwable $e)
+			{
+				\XF::logException($e, false, 'USS Accelerator: ');
+			}
+		}
 
 		return $this->syncReply(
 			$this->filter('ids', 'array-uint'),
@@ -180,6 +214,12 @@ class ShoutController extends AbstractController
 		}
 
 		$count = $this->getShoutRepo()->prune();
+		if ($count)
+		{
+			// a single delete is logged against the shout; a prune leaves no shout, so it is logged against
+			// the member who ran it (XF logs only actions by moderators)
+			$this->app()->logger()->logModeratorAction('user', $visitor, 'uss_acc_shout_prune', ['count' => $count]);
+		}
 
 		return $this->syncReply([], [], [], '', ['pruned' => $count]);
 	}
@@ -518,7 +558,7 @@ class ShoutController extends AbstractController
 
 	/**
 	 * Members: twice the live fetch cap per minute, at least 120 (0 = the live cap is off: no cap).
-	 * Guests: GUEST_PER_MIN per IP (crc32, the address is never stored in a key).
+	 * Guests: GUEST_PER_MIN per IPv4 address or IPv6 /64 (crc32, the address is never stored in a key).
 	 */
 	protected function checkSyncRate(): ?AbstractReply
 	{
@@ -533,12 +573,52 @@ class ShoutController extends AbstractController
 		{
 			$retry = RateLimit::retryAfter(
 				ShoutRepository::RATE_GUEST,
-				crc32((string) $this->request->getIp()),
+				crc32(self::guestRateId((string) $this->request->getIp())),
 				ShoutRepository::GUEST_PER_MIN
 			);
 		}
 
 		return $retry ? $this->rateLimitedReply($retry) : null;
+	}
+
+	/**
+	 * The cache item that remembers which shout a client nonce produced, or null (no nonce, a malformed
+	 * one, no cache: every send is then a new shout, as before).
+	 */
+	protected function shoutNonceItem(int $userId, string $nonce): ?\Psr\Cache\CacheItemInterface
+	{
+		if (!$userId || !preg_match('/^[A-Za-z0-9_-]{12,40}$/', $nonce))
+		{
+			return null;
+		}
+
+		try
+		{
+			$cache = $this->app()->cache('', true, false);
+
+			return $cache ? $cache->getItem('ussAccShoutNonce_' . $userId . '_' . $nonce) : null;
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+
+			return null;
+		}
+	}
+
+	/**
+	 * An IPv6 client usually holds a whole /64 and can rotate through it, so its guest counter is the
+	 * network's, not the address's.
+	 */
+	protected static function guestRateId(string $ip): string
+	{
+		$packed = @inet_pton($ip);
+		if ($packed !== false && strlen($packed) === 16 && substr($packed, 0, 12) !== "\0\0\0\0\0\0\0\0\0\0\xff\xff")
+		{
+			return substr($packed, 0, 8);
+		}
+
+		return $ip;
 	}
 
 	/**

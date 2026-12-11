@@ -204,13 +204,15 @@ rm -rf "$UPLOAD/$ADDON_REL/_data"
 cp -R "$DEV_ADDON/_data" "$UPLOAD/$ADDON_REL/_data"
 mkdir -p "$DIST"
 cp "$DEV_ADDON/_releases/$ZIP_NAME" "$DIST/$ZIP_NAME"
+# same sources, same bytes: sorted entries, one mtime (SOURCE_DATE_EPOCH or from version_id), fixed modes
+php "$ROOT/tools/normalize-zip.php" "$DIST/$ZIP_NAME" "$VERSION_ID"
 if [[ -n ${SUDO_UID:-} ]]; then
   chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$UPLOAD/$ADDON_REL/_data" "$DIST"
 fi
 
 if command -v unzip >/dev/null 2>&1; then
   LISTING=$(unzip -l "$DIST/$ZIP_NAME")
-  for f in "$ADDON_REL/addon.json" "$ADDON_REL/hashes.json" "$JS_REL/spa.min.js" "$JS_REL/realtime.min.js" "$JS_REL/messenger.min.js"; do
+  for f in "$ADDON_REL/addon.json" "$ADDON_REL/hashes.json" "$JS_REL/spa.min.js" "$JS_REL/realtime.min.js" "$JS_REL/messenger.min.js" "$JS_REL/shoutbox.min.js"; do
     [[ $LISTING == *"upload/$f"* ]] || die "zip has no upload/$f"
   done
 fi

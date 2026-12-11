@@ -4,6 +4,7 @@
   <phrase title="alert_opt_out.uss_acc_shout_reaction" version_id="1020070" version_string="1.2.0"><![CDATA[Someone reacts to your shout]]></phrase>
   <phrase title="cron_entry.ussAccShoutboxPurge" version_id="1020070" version_string="1.2.0"><![CDATA[USS Accelerator: purge old shouts]]></phrase>
   <phrase title="mod_log.user_uss_acc_shout_ban" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox ban]]></phrase>
+  <phrase title="mod_log.user_uss_acc_shout_prune" version_id="1020570" version_string="1.2.5"><![CDATA[Shoutbox pruned ({count} shouts)]]></phrase>
   <phrase title="mod_log.user_uss_acc_shout_unban" version_id="1020070" version_string="1.2.0"><![CDATA[Shoutbox ban lifted]]></phrase>
   <phrase title="mod_log.uss_acc_shout_delete_hard" version_id="1020070" version_string="1.2.0"><![CDATA[Delete]]></phrase>
   <phrase title="mod_log.uss_acc_shout_edit" version_id="1020070" version_string="1.2.0"><![CDATA[Edit]]></phrase>
@@ -17,6 +18,7 @@
   <phrase title="option.ussAccLiveDm" version_id="1010070" version_string="1.1.0"><![CDATA[Live direct messages]]></phrase>
   <phrase title="option.ussAccLiveDmSeen" version_id="1010070" version_string="1.1.0"><![CDATA["Seen" receipts in direct messages]]></phrase>
   <phrase title="option.ussAccLiveFetchPerMinute" version_id="1010070" version_string="1.1.0"><![CDATA[Live updates per member per minute]]></phrase>
+  <phrase title="option.ussAccLiveForums" version_id="1020570" version_string="1.2.5"><![CDATA[Live forum activity]]></phrase>
   <phrase title="option.ussAccLivePresence" version_id="1010070" version_string="1.1.0"><![CDATA[Show who is viewing a thread]]></phrase>
   <phrase title="option.ussAccLiveSound" version_id="1010070" version_string="1.1.0"><![CDATA[Play a sound with alert notifications]]></phrase>
   <phrase title="option.ussAccLiveThreads" version_id="1010070" version_string="1.1.0"><![CDATA[Live threads]]></phrase>
@@ -69,6 +71,7 @@
   <phrase title="option_explain.ussAccLiveDm" version_id="1010070" version_string="1.1.0"><![CDATA[New, edited and reacted-to direct messages appear in an open direct message without a reload, and the direct message list learns about new direct messages. Only current participants get the direct message's channel token, and each participant loads the message from the forum with their own permissions; no message text is sent through Centrifugo.]]></phrase>
   <phrase title="option_explain.ussAccLiveDmSeen" version_id="1010070" version_string="1.1.0"><![CDATA[Show "Seen" under your last message once the other participants have read it. Read times are shared with the direct message's participants only. Requires live direct messages.]]></phrase>
   <phrase title="option_explain.ussAccLiveFetchPerMinute" version_id="1010370" version_string="1.1.3"><![CDATA[Most calls one member may make per minute, all tabs together, to the add-on's live routes: <code>uss-acc/live/post</code> (live posts), <code>uss-acc/live/dm-message</code> (live direct messages on the core direct message view) and <code>uss-acc/live/alert</code> (alert toasts). Counted in the XenForo cache (no database writes). Not counted: the core new-posts fallback after a reconnect, the refresh of the core direct messages list and every Messenger request; the Messenger's replies go through the core reply action and its flood check. Browsers combine the events of 50 ms into one load, spread loads over up to 1.5 seconds only when more than 25 members watch the same thread, slow down past half of this cap and only load for visible tabs; this cap protects the server on very busy threads. The count is not atomic: parallel requests can pass it together, so it bounds normal browser loads, not a hostile client (use an nginx limit_req on /uss-acc/live/ for that). 0 = no limit.]]></phrase>
+  <phrase title="option_explain.ussAccLiveForums" version_id="1020570" version_string="1.2.5"><![CDATA[On page 1 of a forum's thread list, show members a small bar when new posts or threads become visible in that forum after the page was loaded, with a button that reloads the list. Nothing is loaded until the member clicks it: each new post adds one signal to the Centrifugo publish call the post already makes. Only members who can view the forum and the threads in it get the forum's channel token.]]></phrase>
   <phrase title="option_explain.ussAccLivePresence" version_id="1010070" version_string="1.1.0"><![CDATA[Show who is viewing a thread now, next to the quick reply, from Centrifugo presence (namespace option <code>presence</code> and <code>allow_presence_for_subscriber</code>). Names and avatars come from the signed connection token. Costs no PHP requests.]]></phrase>
   <phrase title="option_explain.ussAccLiveSound" version_id="1010070" version_string="1.1.0"><![CDATA[Play a short tone, generated in the browser, when an alert notification appears. Browsers allow sound only after the member has clicked or typed on the page.]]></phrase>
   <phrase title="option_explain.ussAccLiveThreads" version_id="1010070" version_string="1.1.0"><![CDATA[New replies, edits, reactions, deletions and approvals appear on open thread pages without a reload. Centrifugo only carries ids; each member's browser loads the changed post from the forum with their own permissions, after a short random delay, and only on the latest page for new replies. Posts that a member may no longer see are removed from their page.]]></phrase>
@@ -133,6 +136,7 @@
   <phrase title="uss_acc_live_enable_desktop" version_id="1010070" version_string="1.1.0"><![CDATA[Enable desktop notifications]]></phrase>
   <phrase title="uss_acc_live_new_alert" version_id="1010070" version_string="1.1.0"><![CDATA[New alert]]></phrase>
   <phrase title="uss_acc_live_new_replies_below" version_id="1020270" version_string="1.2.2"><![CDATA[New replies below]]></phrase>
+  <phrase title="uss_acc_live_one_new_post_in_forum" version_id="1020570" version_string="1.2.5"><![CDATA[1 new post in this forum since you loaded this page.]]></phrase>
   <phrase title="uss_acc_live_post_gone_editing" version_id="1010370" version_string="1.1.3"><![CDATA[This post has been removed, so your changes cannot be saved. Copy your text before closing the editor.]]></phrase>
   <phrase title="uss_acc_live_rate_limited" version_id="1010070" version_string="1.1.0"><![CDATA[Too many live updates. Please wait a moment.]]></phrase>
   <phrase title="uss_acc_live_seen" version_id="1010070" version_string="1.1.0"><![CDATA[Seen]]></phrase>
@@ -145,6 +149,7 @@
   <phrase title="uss_acc_live_x_are_typing" version_id="1010370" version_string="1.1.3"><![CDATA[{names} are typing...]]></phrase>
   <phrase title="uss_acc_live_x_is_typing" version_id="1010370" version_string="1.1.3"><![CDATA[{name} is typing...]]></phrase>
   <phrase title="uss_acc_live_x_more" version_id="1010070" version_string="1.1.0"><![CDATA[+{count}]]></phrase>
+  <phrase title="uss_acc_live_x_new_posts_in_forum" version_id="1020570" version_string="1.2.5"><![CDATA[{count} new posts in this forum since you loaded this page.]]></phrase>
   <phrase title="uss_acc_live_x_y_and_z_are_typing" version_id="1020270" version_string="1.2.2"><![CDATA[{name1}, {name2} and {name3} are typing...]]></phrase>
   <phrase title="uss_acc_members_who_reacted_to_shout_by_x" version_id="1020070" version_string="1.2.0"><![CDATA[Members who reacted to the shout by {username}]]></phrase>
   <phrase title="uss_acc_messenger" version_id="1010070" version_string="1.1.0"><![CDATA[Messenger]]></phrase>

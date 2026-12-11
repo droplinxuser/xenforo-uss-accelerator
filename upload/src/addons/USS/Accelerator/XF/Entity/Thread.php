@@ -13,6 +13,9 @@ use USS\Accelerator\Realtime\Publisher;
  * thread_id) and re-render for viewers with viewDeleted / viewModerated.
  *
  * Threads that were never visible (moderated, then deleted) send nothing, as for posts.
+ *
+ * A thread that enters 'visible' (approved or undeleted) sends `forum` on its forum's channel (1.2.5,
+ * live forum activity; Publisher::queueForum).
  */
 class Thread extends XFCP_Thread
 {
@@ -21,9 +24,21 @@ class Thread extends XFCP_Thread
 	{
 		parent::_postSave();
 
-		if ($this->isUpdate() && $this->isStateChanged('discussion_state', 'visible') === 'leave')
+		if (!$this->isUpdate())
+		{
+			return;
+		}
+
+		$visibility = $this->isStateChanged('discussion_state', 'visible');
+		if ($visibility === 'leave')
 		{
 			Publisher::queueThreadState((int) $this->thread_id);
+		}
+		else if ($visibility === 'enter')
+		{
+			// live forum activity (1.2.5): an approved or undeleted thread appears in the forum's list (its
+			// first post stayed 'visible' meanwhile, so Post sends nothing for it); queueForum checks the option
+			Publisher::queueForum((int) $this->node_id, (int) $this->user_id);
 		}
 	}
 

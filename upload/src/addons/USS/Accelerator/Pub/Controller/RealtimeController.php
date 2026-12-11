@@ -6,6 +6,7 @@ use USS\Accelerator\Realtime\Config;
 use USS\Accelerator\Realtime\Tokens;
 use USS\Accelerator\Repository\ShoutRepository;
 use XF\Entity\ConversationMaster;
+use XF\Entity\Forum;
 use XF\Entity\Thread;
 use XF\Mvc\ParameterBag;
 use XF\Mvc\Reply\AbstractReply;
@@ -20,12 +21,15 @@ use function array_slice, count, in_array;
  * non-GET request (Controller.php:137-166); the client sends _xfToken through XF.ajax.
  *
  * Input:  thread_ids[] (optional, max 20) - threads whose subscription token should be renewed;
+ *         forum_ids[] (optional, max 5, 1.2.5) - forums (node ids) whose live forum activity token should be
+ *         renewed (Tokens::forum: view, viewOthers and viewContent);
  *         dm_ids[] (optional, max 50) - conversations whose dm channel token should be renewed or issued
  *         (only for current recipients, Tokens::dm);
  *         shout_ids[] (optional, 1.2.0) - only ShoutRepository::ROOM_ID is honoured: the shoutbox room token
  *         (Tokens::shout: feature on, view permission, not shout-banned).
- * Output: {status:'ok', ussRt:{tok, exp, now, threads:{<id>:{channel, token, exp, typing}}, dms:{<id>:{…}},
- *         shouts:{'1':{channel, token, exp, typing}}}}; threads, dms and shouts are always JSON objects
+ * Output: {status:'ok', ussRt:{tok, exp, now, threads:{<id>:{channel, token, exp, typing}},
+ *         forums:{<node id>:{channel, token, exp}}, dms:{<id>:{…}}, shouts:{'1':{channel, token, exp, typing}}}};
+ *         threads, forums, dms and shouts are always JSON objects
  *         (empty when nothing was issued, so a banned member simply gets no `shouts` entry)
  *         (+ XF's visitor counts,
  * Mvc\Renderer\Json::addDefaultJsonParams; the client applies them as a catch-up after a reconnect).
@@ -39,6 +43,9 @@ use function array_slice, count, in_array;
 class RealtimeController extends AbstractController
 {
 	private const int MAX_THREADS = 20;
+
+	/** A page shows one forum's thread list; a few more cover tabs left open on other forums. */
+	private const int MAX_FORUMS = 5;
 
 	/** The Messenger list subscribes to the dm channels of its loaded rows. */
 	private const int MAX_DMS = 50;
@@ -96,6 +103,38 @@ class RealtimeController extends AbstractController
 							'token' => $sub['token'],
 							'exp' => $sub['exp'],
 							'typing' => $sub['typing'] ?? null,
+						];
+					}
+				}
+			}
+		}
+
+		$forums = [];
+		if ($config->forums)
+		{
+			$forumIds = $this->filter('forum_ids', 'array-uint');
+			$forumIds = array_slice(array_values(array_unique(array_filter($forumIds))), 0, self::MAX_FORUMS);
+
+			if (count($forumIds))
+			{
+				// One query: the forums with their nodes and the visitor's node permissions, which
+				// Tokens::forum() reads (canView, viewOthers, viewContent)
+				$with = [
+					'Node',
+					'Node.Permissions|' . $visitor->permission_combination_id,
+				];
+
+				/** @var \XF\Mvc\Entity\AbstractCollection<Forum> $found */
+				$found = $this->em()->findByIds(Forum::class, $forumIds, $with);
+				foreach ($found AS $forum)
+				{
+					$sub = Tokens::forum($forum, $config);
+					if ($sub)
+					{
+						$forums[(string) $forum->node_id] = [
+							'channel' => $sub['channel'],
+							'token' => $sub['token'],
+							'exp' => $sub['exp'],
 						];
 					}
 				}
@@ -161,6 +200,7 @@ class RealtimeController extends AbstractController
 			'now' => \XF::$time,
 			// a JSON object even when empty, so the client can always index it
 			'threads' => $threads ?: new \stdClass(),
+			'forums' => $forums ?: new \stdClass(),
 			'dms' => $dms ?: new \stdClass(),
 			'shouts' => $shouts ?: new \stdClass(),
 		]);

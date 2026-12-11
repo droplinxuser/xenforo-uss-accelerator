@@ -1,6 +1,6 @@
-# USS Accelerator — XenForo 2.3 add-on design (v1.2.4)
+# USS Accelerator — XenForo 2.3 add-on design (v1.2.5)
 
-Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.4` (`version_id` 1020470),
+Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.5` (`version_id` 1020570),
 requires XenForo 2.3.0 (`2030070`) and PHP 8.5+.  Built for the `setup.sh` stack: compiled nginx with
 the guest `fastcgi_cache` (server-configs-nginx `h5bp/php_xf.conf`), source PHP-FPM 8.5 (static pool,
 OPcache JIT, `validate_timestamps=1`), MariaDB, Valkey on `/run/valkey/valkey.sock` used by
@@ -9,7 +9,7 @@ SV RedisCache for the XF cache **and sessions** (maxmemory-policy `allkeys-lru`)
 Guests on cacheable URLs never reach PHP.  This add-on targets everything else: logged-in members,
 guest cache bypasses, cache misses, and the page container work behind them.
 
-This document describes what **is implemented** in 1.2.4 (sections A, B, C, C2, C3 native shoutbox,
+This document describes what **is implemented** in 1.2.5 (sections A, B, C, C2, C3 native shoutbox,
 C4 shared chat style, request lifecycle) and keeps the design history (B2, B3) with a status on every
 item.  1.0.x and 1.1.0 were installed,
 linted with `php -l` and tested end to end on a XenForo 2.3.14 test forum; see "Verification" at
@@ -69,7 +69,7 @@ options `ussAcc*`, option group `ussAccelerator`, phrases `uss_acc_*` (and XF's 
 templates and template modifications `uss_acc_*`, route prefixes `uss-acc`, `messenger` and `shouts`
 (C3), JS namespace `XF.UssAcc`,
 CSS class prefix `ussAcc-`, data attributes `data-uss-*`, DOM events `uss-acc:*`.  Option display
-order bands: performance 100–199, SPA 200–299, realtime 300–399, Messenger 400–419, shoutbox
+order bands: performance 100–199, SPA 200–299, realtime 300–349, live 350–399, Messenger 400–419, shoutbox
 420–499.  Phrases carry the `version_id` of the release that added or changed them (1.2.0: 1020070).
 
 ## Hard rules for all code
@@ -129,7 +129,7 @@ order bands: performance 100–199, SPA 200–299, realtime 300–399, Messenger
 |---|---|---|
 | `ussAccEnabled` | onoff / 1 (100) | master switch for every feature below and B, C |
 | `ussAccEarlyFlush` | onoff / 1 (110) | `fastcgi_finish_request()` after the response, then run deferred work |
-| `ussAccDeferThreadWrites` | onoff / 1 (120) | member GET: defer `logThreadView` + `markThreadReadByVisitor` to after the flush |
+| `ussAccDeferThreadWrites` | onoff / 1 (120) | member GET: defer `logThreadView` to after the flush (the read mark stays synchronous) |
 | `ussAccActivityInterval` | spinbox 0–900 s / 60 (130) | members: write `xf_session_activity` at most once per N s (0 = core behaviour), N capped at `onlineStatusTimeout`×60/10 |
 | `ussAccSessionElision` | onoff / 1 (140) | skip the session SET when the data is unchanged and was written < lifetime/4 ago |
 | `ussAccEmojiFastPath` | onoff / 1 (150) | return ASCII-only text from `EmojiFormatter` without running the emoji regex |
@@ -167,10 +167,10 @@ final class Defer
   final drain runs immediately.
 
 ### A2. Deferred thread writes (implemented)
-`XF\Repository\ThreadRepository` extension: `logThreadView()` and `markThreadReadByVisitor()` push a
-closure that calls a private method which calls `parent::` when `ussAccEnabled`,
-`ussAccDeferThreadWrites`, `Defer::willFlush()` and the request is a GET (memoised per request);
-`markThreadReadByVisitor` then returns `true` (callers in `ThreadController` ignore the value).
+`XF\Repository\ThreadRepository` extension: `logThreadView()` pushes a closure that calls
+`parent::` when `ussAccEnabled`, `ussAccDeferThreadWrites`, `Defer::willFlush()` and the request is a GET
+(memoised per request).  `markThreadReadByVisitor()` stays synchronous, as in core: deferred, the next
+request of a fast reader (an SPA click tens of milliseconds later) could still render the thread as unread.
 POST / API / job paths stay synchronous.  SV RedisViewCounter, if installed, extends
 `logThreadView` too.  Up to 1.1.1 both used `execute_order` 10 and XF breaks ties by class name, so
 SV was inner and its counter ran inside the deferred closure.  Since 1.1.2 USS is innermost
@@ -515,11 +515,30 @@ which moderation action hid a post only with viewDeleted / viewModerated (1.1.3)
 | `dm_edit` (dm) | conversation_id, message_id | ConversationMessage edit |
 | `dm_read` (dm) | conversation_id, user_id, last_read_date | ConversationUser read-state change (optional "seen") |
 | `counts` (personal) | existing, plus `alert_id` of the newest unviewed alert and `at` (server read time in ms; the client drops a publication older than one it applied, 1.1.3) | UserAlertRepository (exists) |
+| `forum` (forum_<node_id>, 1.2.5) | node_id, user_id (the author; no thread or post id) | Post postInsertedVisible / postMadeVisible in a visible thread, the first post of a new thread included; Thread _postSave on discussion_state entering visible. Only with `ussAccLiveForums`; coalesced per forum per request |
 
 Channels:
 - **Thread:** `<prefix>:thread_<id>` (exists), subscription token issued only when the visitor can view the thread.
+- **Forum (1.2.5):** `<prefix>:forum_<node_id>`, subscription token (no typing twin) issued only when the visitor
+  can view the forum and has its `viewOthers` and `viewContent` node permissions.
 - **Direct messages:** `<prefix>:dm_<conversation_id>`, subscription token issued on the conversation view only to a current recipient.
 - **Personal:** `<prefix>:user_<id>` (exists, server-side subscription).
+
+**Live forum activity (1.2.5, `ussAccLiveForums`, off by default).** Page 1 of a forum's thread list
+(`forum_view`, template modification `uss_acc_rt_forum_marker` after the `forum_view_above_thread_list`
+ad position) carries a hidden `.ussAcc-rtForum` marker with the forum channel token
+(`uss_acc_rt_forum_token($forum)` -> `Tokens::forum`). realtime.js subscribes to it through the same
+markers / desired channels / token renewal as a thread channel (`forum_ids[]`, at most 5, on
+`uss-acc/realtime-token`), counts `forum` signals whose `user_id` is not the member's own, and shows
+"N new posts in this forum since you loaded this page" ("20+" past 20) in a highlighted block row at the
+top of the thread list, grown from zero height (grid rows 0fr -> 1fr, no transition with
+prefers-reduced-motion). Show reloads the page (`XF.UssAcc.Spa.go(url, {bypassCache: true})`, else
+`location.reload()`). Nothing is fetched before that click: the only cost per post is one more
+publication in the batch the post already sends. The token needs `viewOthers` and `viewContent` because
+the signal says that someone posted in a thread of this forum, which a member limited to their own
+threads or to the thread list could not learn from the forum itself; `user_id` reveals no more than the
+list shows after the reload. Signals missed while the channel was not held are not caught up (the bar is
+a hint).
 
 **Rendering stays per viewer.** On a `post`, `post_edit` or `react` event the client fetches HTML from
 XenForo with its own session:
@@ -691,7 +710,7 @@ client publications (`Publication.info.conn_info`) and presence entries (`Client
   The target thread of a merge or of a large move gets no signal: its viewers see those posts on their
   next load.
 - **Messenger-like DMs on the core conversation system.** No new tables and no data import.
-  - **Live list:** the conversation list (`conversations/`) updates live. On a `dm` event for a
+  - **Live list:** the conversation list (`direct-messages/`) updates live. On a `dm` event for a
     conversation in the list, that row is re-fetched with the viewer's session, moved to the top and
     marked unread. A new conversation the user was added to, or a new last message in one of theirs
     (personal-channel event `dm_new`, published when the member's `xf_conversation_user` row is inserted
@@ -705,7 +724,7 @@ on). It sits on XF's own conversations with no data changes.
 
 - **Route.** `messenger/` (public route, members only; guests and members without
   `conversation.start`/view permission get XF's normal no-permission reply). `messenger/<conversation_id>`
-  deep-links. The core `conversations/` pages keep working, and a "Messenger" link is added to the
+  deep-links. The core `direct-messages/` pages keep working, and a "Messenger" link is added to the
   conversations menu and the visitor menu.
 - **Left pane, conversation list:**
   - each row shows avatar(s), title or participant names, a last-message snippet, time and an unread
@@ -729,13 +748,13 @@ on). It sits on XF's own conversations with no data changes.
     the personal channels it can see (or last activity).
 - **Composer:**
   - pinned at the bottom: XF's editor in its quick-reply form posting to the core
-    `conversations/<id>/add-reply` (core permission checks, flood check, attachments and drafts all
-    apply);
+    `direct-messages/<id>/add-reply` (core permission checks, flood check, attachments and drafts
+    all apply; `conversations/` before XF 2.3);
   - Enter to send, Shift+Enter for a newline (configurable), with an optimistic pending bubble replaced
     by the server-rendered one; a reply the server rejects (flood check, permission, validation) after
     the member has switched to another chat is saved as that conversation's draft, since its composer
     is gone;
-  - starting a new conversation uses the core `conversations/add` overlay.
+  - starting a new conversation uses the core `direct-messages/add` overlay.
 - **Mobile (< 900 px):** one pane at a time. The list slides to the chat with a back button, and it uses
   the SPA history so the back gesture returns to the list.
 - **Rendering stays server-side and per viewer:**
@@ -1210,6 +1229,20 @@ Navigation API rewrite for 1.0.
   a diff and fails).  Without `XF_TEMPLATES_XML` the upstream check is skipped with a warning.
 
 ## Verification
+
+1.2.5 (2026-12-12, XenForo 2.3.14 test board on a public test name with a real certificate, Centrifugo v6
+behind nginx, headless Chrome on the test host): the feature suite (guest cache, member, SPA, live
+threads incl. the alert badge, DMs and Messenger, security, rate limit) 40/0; the live forum bar 21/0
+on desktop and phone (other members' replies and new threads count, the member's own do not, one bar,
+grows over several frames, Show refreshes through the SPA and counting restarts, no marker for guests
+or on later pages); probes for the hidden `page_last` anchor, API URL pinning, the atomic token rate
+limit (40 parallel calls against a cap of 10 let exactly 10 through), IPv6 /64 guest keys, shout nonce
+de-duplication and the prune moderator log 10/0; frame-by-frame toast checks (a stack of five, and
+toasts beside the quick reply while the page scrolls and the member types) with no jump on desktop or
+phone.  Load: a 12-member, 10-minute run with browser observers, then a big-forum run (117 members,
+455 threads): 76 HTTP members plus 24 browser tabs for 10 minutes, about 9,700 requests at p99 61 ms,
+no XF error, every live thread viewer in step with the database (no gap, no duplicate) and no layout
+shift in any tab.  The release zip built twice from the same tree has the same SHA-256.
 
 1.2.4 (2026-12-03, XenForo 2.3.14 test forum): the `/prune` confirmation was verified as a XenForo
 overlay form (title, confirm row, submit row, Cancel/Escape, keyboard submit) in the page, widget and

@@ -107,6 +107,13 @@
 
 	// length as the server's preparer counts it (code points, utf8_strlen), not UTF-16 units: an emoji is one
 	const textLength = s => Array.from(s || '').length
+	// 22 url-safe characters, 128 random bits: names one send of a shout (see submit())
+	const newNonce = () =>
+	{
+		const bytes = new Uint8Array(16)
+		crypto.getRandomValues(bytes)
+		return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+	}
 
 	const now = () => Date.now()
 
@@ -1397,13 +1404,13 @@
 			}
 		}
 
-		post (text)
+		post (text, nonce)
 		{
 			if (!this.cfg || this.writing() || this.mode === 'banned' || this.mode === 'off')
 			{
 				return Promise.resolve({ ok: false })
 			}
-			return this.send('post', this.cfg.postUrl, { message: text }, false).then(r =>
+			return this.send('post', this.cfg.postUrl, { message: text, nonce }, false).then(r =>
 			{
 				this.afterReply(r)
 				return r
@@ -3678,7 +3685,11 @@
 			this.setInput('')
 			this.input.focus({ preventScroll: true }) // the keyboard stays up on phones
 
-			const r = await Room.post(text)
+			// a send that failed (timeout, network) may still have been saved: the same text is sent again
+			// with the same nonce, so the server returns that shout instead of posting it twice
+			const nonce = (this.unsent && this.unsent.text === text) ? this.unsent.nonce : newNonce()
+			this.unsent = null
+			const r = await Room.post(text, nonce)
 			if (this.destroyed)
 			{
 				return
@@ -3703,6 +3714,7 @@
 			}
 			else if (r && r.failed)
 			{
+				this.unsent = { text, nonce }
 				this.noticeNotSent(phrase('uss_acc_shout_not_sent'))
 			}
 		}
@@ -4185,6 +4197,12 @@
 			{
 				return
 			}
+			// called again after each page and search: one pair of observers at a time, over what is shown now
+			for (const o of this.gifObservers)
+			{
+				o.disconnect()
+			}
+			this.gifObservers = []
 			const swap = (img, on) =>
 			{
 				if (!!img.dataset.loaded === on)
@@ -4208,9 +4226,8 @@
 					swap(entry.target, entry.isIntersecting)
 				}
 			}, { root: scroller, rootMargin: '0px 0px 100px 0px' })
-			for (const img of this.gifContent.querySelectorAll('.js-gif img:not(.js-observed)'))
+			for (const img of this.gifContent.querySelectorAll('.js-gif img'))
 			{
-				img.classList.add('js-observed')
 				gifIo.observe(img)
 			}
 			const moreIo = new IntersectionObserver(entries =>

@@ -41,6 +41,10 @@ units={{ phrase('units_seconds') }}</edit_format_params>
 max=600</edit_format_params>
     <relation group_id="ussAccelerator" display_order="370"/>
   </option>
+  <option option_id="ussAccLiveForums" edit_format="onoff" data_type="boolean" advanced="0">
+    <default_value>0</default_value>
+    <relation group_id="ussAccelerator" display_order="352"/>
+  </option>
   <option option_id="ussAccLivePresence" edit_format="onoff" data_type="boolean" advanced="0">
     <default_value>1</default_value>
     <relation group_id="ussAccelerator" display_order="365"/>

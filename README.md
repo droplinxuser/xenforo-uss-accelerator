@@ -1,6 +1,6 @@
 # USS Accelerator (XenForo 2.3 add-on)
 
-Add-on ID `USS/Accelerator`, version 1.2.4 (`1020470`). Requires XenForo 2.3.0+ (built and checked
+Add-on ID `USS/Accelerator`, version 1.2.5 (`1020570`). Requires XenForo 2.3.0+ (built and checked
 against the 2.3.14 sources) and PHP 8.5+ (8.6 is the rollback series and must also work).
 
 The add-on is built for the `setup.sh` stack: compiled nginx with the guest `fastcgi_cache`
@@ -20,7 +20,8 @@ describes the implementation in detail.
 > ([BENCHMARKS.md](BENCHMARKS.md)) and passed a 12-member, 10-minute live load test on one thread
 > with browser observers. The repository's no-regression gate applies: a feature becomes a default
 > only after the [benchmark plan](#benchmark-plan) shows no tier losing req/s or p99 beyond noise on
-> both the Intel and the AMD test host; the AMD run is still to do.
+> the Intel test host (the AMD test host no longer exists). 1.2.5 also passed a live run on a public test
+> board with a real certificate: 12 members plus browser observers, and a big-forum run with 100+ members.
 
 ## Features
 
@@ -34,7 +35,7 @@ settings come only from the preloaded options and from `config.php`.
 | Part | What it does | Why (estimate, unmeasured) |
 |---|---|---|
 | A1 Early flush (`Defer`) | After the response is built and the session saved, calls `fastcgi_finish_request()` and only then runs the deferred work. With nothing deferred the request ends exactly as in core. Only for requests that went through XenForo's dispatcher in the public app under PHP-FPM; skipped in debug mode and for file and stream responses. | XenForo never calls `fastcgi_finish_request()`. Shutdown work (read marks, view counts, session activity, cache writes, push) currently delays the bytes the visitor is waiting for. |
-| A2 Deferred thread writes | On a member's thread view (GET only), `logThreadView` and `markThreadReadByVisitor` run after the flush. POST, API and job paths stay synchronous. | Takes 2 to 4 write queries off the critical path of the most common member page. |
+| A2 Deferred thread writes | On a member's thread view (GET only), `logThreadView` runs after the flush; the read mark stays synchronous so the next page never shows the thread as unread. POST, API and job paths stay synchronous. | Takes the view-count write off the critical path of the most common member page. |
 | A3 Activity throttle | Writes a member's `xf_session_activity` row at most once per interval (default 60 s, capped at a tenth of XenForo's "Online status timeout", 90 s with the default 15 minutes), after the flush. Guests always take the core path. | Removes one `INSERT … ON DUPLICATE KEY UPDATE` from most member page views. The "current location" in the online list can lag by up to the interval; online status is kept, because the cap gives at least ten writes per timeout window. |
 | A4 Session write elision | Skips the session SET when the session data has not changed and was written within the last quarter of the session lifetime. Never skips when the session id changed. | Saves one serialize and one Valkey SET per member page. Trade-off: an idle session can expire up to lifetime/4 earlier (1 h with the 4 h default). |
 | A5 Emoji fast path | `EmojiFormatter::formatEmojiToImage()` returns text that has no byte ≥ 0x80 unchanged without running the emoji regex, and builds the rule set once per request. It was checked against the source that the regex cannot change pure-ASCII input. | The unicode emoji regex runs on every formatted string. |
@@ -176,6 +177,10 @@ without live UI run no extra queries.
   one; a change to a post you have open in the editor, or with a menu open, is applied once you save,
   cancel or close the menu.
   Once live posts extend a page, the address follows the post being read.
+- **Live forum activity** (`ussAccLiveForums`, 1.2.5, off by default). On page 1 of a forum's thread
+  list, a bar at the top of the list says how many posts became visible in that forum since the page
+  loaded ("20+" past 20, the member's own posts not counted); Show reloads the list. Nothing is fetched
+  until that click: each new post adds one `forum` signal to the Centrifugo batch it already sends.
 - **Typing and Activity** (`ussAccLiveTyping`, `ussAccLivePresence`). "Name is typing…" and a
   "Viewing now" block after the quick reply. Browsers publish `{t:'typing'}` straight to Centrifugo
   (at most once per 4 s) and read presence from it: no PHP. Names and avatars come only from the
@@ -344,6 +349,7 @@ Group **USS Accelerator** (ACP → Setup → Options). Display order: performanc
 | `ussAccRealtimeChannelPrefix` | text, `xf` (advanced) | C: Centrifugo namespace (2–64 of `A-Z a-z 0-9 - _`, the v6 namespace rule); invalid values fall back to `xf`. |
 | `ussAccRealtimeThreads` | on/off, on | C: XF's "messages have been posted" notice on thread pages (all pages when live threads are off; earlier pages when they are on). |
 | `ussAccLiveThreads` | on/off, on | C2: new replies, edits, reactions and state changes appear live on thread pages. |
+| `ussAccLiveForums` | on/off, **off** | C2 (1.2.5): on page 1 of a forum's thread list, a bar counts new visible posts and threads in that forum since the page loaded ("20+" past 20); Show reloads the list. Nothing is fetched before the click; each post adds one publication to the batch it already sends. Forum channel tokens only for members with the forum's view, `viewOthers` and `viewContent` permissions. |
 | `ussAccLiveDm` | on/off, on | C2: live direct messages on the core conversation view and the list; dm channel tokens. |
 | `ussAccLiveDmSeen` | on/off, on | C2: "Seen" receipts (needs `ussAccLiveDm`). |
 | `ussAccLiveTyping` | on/off, on | C2: typing indicators (threads, direct messages, Messenger). |
@@ -404,7 +410,7 @@ XF_DEV_ROOT=/var/www/xf-dev XF_AS=www-data tools/build-xf-addon.sh
 # PAGE_CONTAINER drift check: ok (84 lines, 40d26d2e…)
 # build-xf-addon: xf-addon:upgrade USS/Accelerator ...
 # build-xf-addon: xf-addon:build-release USS/Accelerator
-# -> dist/USS-Accelerator-1.2.4.zip
+# -> dist/USS-Accelerator-1.2.5.zip
 ```
 
 The script:
@@ -443,7 +449,7 @@ To install or upgrade a board, use ACP → Add-ons → Install/upgrade from arch
 From the command line:
 
 ```sh
-unzip USS-Accelerator-1.2.4.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
+unzip USS-Accelerator-1.2.5.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
 php cmd.php xf:addon-upgrade USS/Accelerator    # or xf:addon-install on a new board
 ```
 
@@ -451,7 +457,7 @@ The repository's bench harness (`tests/bench-php-matrix/install-addons.sh`) pick
 `/root/work/pkg/xenforo_addon_*.zip`. Copy the zip there under that name:
 
 ```sh
-scp dist/USS-Accelerator-1.2.4.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.2.4.zip
+scp dist/USS-Accelerator-1.2.5.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.2.5.zip
 ssh root@203.0.113.10 'tests/bench-php-matrix/install-addons.sh USS/Accelerator'
 ```
 
@@ -460,11 +466,13 @@ release new mtimes and PHP's opcache (`validate_timestamps=1`) picks up the new 
 `revalidate_freq`. If you copy files of a rebuilt archive with the *same* `version_id` over a live
 install, `touch` them (or reload PHP-FPM): an unchanged mtime keeps the old compiled code running.
 
-After install, check ACP → Appearance → Template modifications. All thirteen `uss_acc_*`
-modifications must apply: `uss_acc_page_js`, `uss_acc_view_transitions`, `uss_acc_spa_frame_start`,
-`uss_acc_spa_frame_end`, `uss_acc_js_config`, `uss_acc_rt_js_config`, `uss_acc_live_js_config`,
-`uss_acc_live_js_phrases`, `uss_acc_rt_thread_marker`, `uss_acc_rt_dm_marker`,
-`uss_acc_messenger_conv_menu` and `uss_acc_messenger_visitor_menu` once each, and
+After install, check ACP → Appearance → Template modifications. Every `uss_acc_*`
+modification must apply: `uss_acc_page_js`, `uss_acc_view_transitions`, `uss_acc_spa_frame_start`,
+`uss_acc_spa_frame_end`, `uss_acc_js_config`, `uss_acc_js_phrases`, `uss_acc_rt_js_config`,
+`uss_acc_live_js_config`, `uss_acc_live_js_phrases`, `uss_acc_rt_thread_marker`, `uss_acc_rt_dm_marker`,
+`uss_acc_rt_forum_marker`, `uss_acc_compat_view_transition_guard`, `uss_acc_messenger_conv_menu` and
+`uss_acc_messenger_visitor_menu` once each (`uss_acc_compat_hidebbcode_action_js` only finds its target
+with that add-on installed), and
 `uss_acc_spa_ad_slots` ten times (one per container ad position). A style that has customised
 PAGE_CONTAINER, `helper_js_global`, `thread_view`, `conversation_view` or `account_visitor_menu` may
 need the same edits by hand.
@@ -499,21 +507,24 @@ is proxied; `/api` is never reachable from outside.
 
 ```nginx
 upstream xf_centrifugo {
+  zone xf_centrifugo_zone 64k;
   server 127.0.0.1:8000;
-  keepalive 16;
 }
 
 server {
   server_name site-a.example;
   # ...
   location = /connection/websocket {
+    limit_except GET { deny all; }
+    access_log off;
     proxy_pass http://xf_centrifugo;
-    include h5bp/proxy_ws.conf;
+    include h5bp/proxy_ws_lean.conf;
   }
 }
 ```
 
-`h5bp/proxy_ws.conf` already sets the upgrade headers, Host and the X-Forwarded headers. Do not
+This is what `setup.sh --centrifugo` installs as `h5bp/location/xf_centrifugo.conf`. A WebSocket connection is
+long-lived, so the upstream needs no `keepalive` pool. `h5bp/proxy_ws_lean.conf` already sets the upgrade headers, Host and the X-Forwarded headers. Do not
 set them again in the location: duplicate Host headers break the handshake.
 
 ### Token route rate limit

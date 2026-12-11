@@ -67,6 +67,20 @@ $0]]></replace>
 </xf:if>
 $0]]></replace>
   </modification>
+  <modification type="public" template="forum_view" modification_key="uss_acc_rt_forum_marker" description="USS Accelerator realtime: forum channel marker (subscription token) for the live forum activity bar above the thread list" execution_order="20" enabled="1" action="str_replace">
+    <find><![CDATA[<xf:ad position="forum_view_above_thread_list" arg-forum="{$forum}" />]]></find>
+    <replace><![CDATA[$0
+<xf:if is="$xf.visitor.user_id AND $xf.options.ussAccEnabled AND $xf.options.ussAccRealtime AND $xf.options.ussAccLiveForums AND max(1, $page) == 1">
+	<xf:set var="$ussAccRtForum" value="{{ uss_acc_rt_forum_token($forum) }}" />
+	<xf:if is="$ussAccRtForum">
+		<div class="ussAcc-rtForum" hidden
+			data-uss-rt-forum="{$forum.node_id}"
+			data-uss-rt-channel="{$ussAccRtForum.channel}"
+			data-uss-rt-token="{$ussAccRtForum.token}"
+			data-uss-rt-exp="{$ussAccRtForum.exp}"></div>
+	</xf:if>
+</xf:if>]]></replace>
+  </modification>
   <modification type="public" template="helper_js_global" modification_key="uss_acc_js_config" description="USS Accelerator: XF.config.ussAcc (SPA settings, guest-neutral), public app only" execution_order="10" enabled="1" action="str_replace">
     <find><![CDATA[// <!--[XF:js_global:xf_extend_start]-->]]></find>
     <replace><![CDATA[$0

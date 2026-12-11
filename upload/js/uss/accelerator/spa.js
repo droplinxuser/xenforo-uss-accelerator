@@ -572,7 +572,9 @@
 			/^media\/[^/]+\/full(?:\/|$)/i,
 		]
 		const FILE_EXTENSION = /\.(?:jpe?g|png|gif|webp|avif|bmp|svg|ico|pdf|zip|rar|7z|gz|tgz|bz2|xz|tar|mp3|m4a|ogg|oga|wav|flac|mp4|m4v|webm|mov|avi|mkv|txt|csv|xml|json|rss|css|js|map|woff2?|ttf|otf|eot)$/i
-		const TOKEN_PARAM = /(?:^|[?&])(?:_xfToken|t)=/
+		// _xfToken anywhere; t= only with XF's CSRF token value ("<time>,<hash>"), so search filters such
+		// as t=post / t=thread stay SPA navigations
+		const TOKEN_PARAM = /(?:^|[?&])(?:_xfToken=|t=\d+(?:,|%2C)[0-9a-f])/i
 		const REGEX_META = /[\\^$*+?()[\]{}|]/
 		// DESIGN.md B3 item 12: every head element PAGE_CONTAINER prints from the page's `head`
 		// params and metadata macros (uss.headHtml is rendered from the same params)
@@ -2290,6 +2292,12 @@
 			const doc = new DOMParser().parseFromString(String(json.html.content || ''), 'text/html')
 			try
 			{
+				// DOMParser parses with scripting off, so <noscript> content becomes elements; serialised
+				// and parsed again by the live (scripting on) page, an attribute holding "</noscript>"
+				// would end the element early and turn the rest into live markup.  A page with scripting
+				// on never shows <noscript> content, so dropping it changes nothing visible.
+				doc.querySelectorAll('noscript').forEach(el => el.remove())
+
 				const selectors = regionSelectors()
 				const region = safeQuery(doc, selectors[0])
 				if (!region)
@@ -3729,8 +3737,9 @@
 			// so a cached frame can be rendered again
 			const container = XF.extendObject({}, json.html)
 			container.jsInline = Array.isArray(json.html.jsInline) ? json.html.jsInline.slice() : []
-			// marked here rather than by setupHtmlInsert, so the swap can remove the page left's
-			const pageCss = addPageCss(container.cssInline)
+			// added by the swap rather than by setupHtmlInsert: marked, so the next swap can remove it, and
+			// only in the task that swaps, so the new page's overrides never restyle the page still shown
+			const pageCssText = container.cssInline
 			container.cssInline = []
 
 			const external = extractExternalScripts(container.content)
@@ -3828,7 +3837,7 @@
 
 						const removed = region.nodes.concat(oldExtras.filter(node => !node.isConnected), orphanMenus)
 						const previousCounter = applyPageState(json.uss, removed)
-						removeStalePageCss(pageCss)
+						removeStalePageCss(addPageCss(pageCssText))
 
 						updateHistory(url, mode)
 						currentUrl = stripHash(url)

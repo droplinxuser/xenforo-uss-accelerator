@@ -2,6 +2,7 @@
 
 namespace USS\Accelerator\Pub\Controller;
 
+use USS\Accelerator\Defer;
 use USS\Accelerator\Realtime\Config;
 use USS\Accelerator\Realtime\RateLimit;
 use XF\ControllerPlugin\ThreadPlugin;
@@ -264,15 +265,26 @@ class LiveController extends AbstractController
 				$newest = max($newest, (int) $post->post_date);
 			}
 
-			$this->repository(UserAlertRepository::class)->markUserAlertsReadForContent('post', array_keys($posts));
-
-			// markThreadReadByVisitor() itself skips a date at or below the current read date; checked
-			// here too so the reply only says mark_read when the stored date actually moved
-			$readDate = (int) $thread->getVisitorReadDate();
-			if ($newest >= $readDate)
+			// alerts change the badge this reply carries, so they stay in the request; a member with no
+			// unread alert has none to mark (the common case: no UPDATE per viewer per new post)
+			if (\XF::visitor()->alerts_unread)
 			{
-				$this->repository(ThreadRepository::class)->markThreadReadByVisitor($thread, $newest);
-				$marked = $newest > $readDate;
+				$this->repository(UserAlertRepository::class)->markUserAlertsReadForContent('post', array_keys($posts));
+			}
+
+			// markThreadReadByVisitor() skips a date at or below the current read date, so it is only
+			// called when the date moves; the write (thread read row, possibly the forum's) shows nowhere
+			// in this reply, so it runs after the response is sent (every viewer of a busy thread
+			// fetches each new post)
+			$readDate = (int) $thread->getVisitorReadDate();
+			if ($newest > $readDate)
+			{
+				$marked = true;
+				$threadRepo = $this->repository(ThreadRepository::class);
+				Defer::push(static function () use ($threadRepo, $thread, $newest)
+				{
+					$threadRepo->markThreadReadByVisitor($thread, $newest);
+				});
 			}
 		}
 
@@ -319,9 +331,12 @@ class LiveController extends AbstractController
 			return [];
 		}
 
+		// a post outside the batch counts only if the visitor may see it: otherwise whether "beyond"
+		// comes back would tell a probing client that a hidden post exists, and roughly where
 		/** @var Post|null $anchor */
 		$anchor = $posts[$pageLast] ?? $this->em()->find(Post::class, $pageLast);
-		if (!$anchor || (int) $anchor->thread_id !== (int) $thread->thread_id)
+		if (!$anchor || (int) $anchor->thread_id !== (int) $thread->thread_id
+			|| (!isset($posts[$pageLast]) && !$anchor->canView()))
 		{
 			return [];
 		}
@@ -483,8 +498,14 @@ class LiveController extends AbstractController
 					|| ($userConv->is_unread && $newRead >= $userConv->Master->last_message_date)
 				);
 
-				$this->repository(UserAlertRepository::class)->markUserAlertsReadForContent('conversation_message', [$message->message_id]);
-				$this->repository(ConversationRepository::class)->markUserConversationRead($userConv, $newRead);
+				if (\XF::visitor()->alerts_unread)
+				{
+					$this->repository(UserAlertRepository::class)->markUserAlertsReadForContent('conversation_message', [$message->message_id]);
+				}
+				if ($marked)
+				{
+					$this->repository(ConversationRepository::class)->markUserConversationRead($userConv, $newRead);
+				}
 			}
 		}
 

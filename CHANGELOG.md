@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.2.5 (2026-12-12)
+
+Live forum activity (new option `ussAccLiveForums`, off by default, so nothing changes on upgrade):
+- On page 1 of a forum's thread list, members see a small bar at the top of the list when a post or
+  thread becomes visible in that forum after the page loaded: "{count} new posts in this forum since
+  you loaded this page" ("20+" past 20). Show reloads the page (through the SPA when it is on). The
+  member's own posts are not counted.
+- Nothing is fetched until the click: each new post adds one `forum` signal on the forum's channel to
+  the Centrifugo batch call the post already makes.
+- The forum channel token goes only to members who can view the forum and have its "View threads by
+  others" and "View thread content" permissions; it is renewed through the token route (`forum_ids[]`)
+  like thread tokens.
+- The bar is XF's highlighted block row, grows from zero height instead of pushing the list down at
+  once (no animation with reduced motion), and follows the style's colours, dark variations included.
+
+Security:
+- SPA: `<noscript>` elements are removed from a fetched page before it is used, which closes a
+  mutation-XSS path through the parser.
+- Live threads: a `page_last` anchor the member cannot see is answered like a missing post, so the
+  live route no longer tells a hidden post from a deleted one.
+- The realtime token route's rate limit counts atomically in Valkey/Redis (`INCR`), so a burst of
+  parallel requests can no longer get past the per-minute cap.
+- Shoutbox: the guest rate limit keys IPv6 addresses by their /64, so a guest cannot get a fresh
+  limit by rotating through one network's addresses.
+
+Fixes and performance:
+- Shoutbox: a send retried after a network error carries the same id (`nonce`), so it can no longer
+  post the shout twice. `/prune` writes a moderator log entry. GIFs in shouts added after the first
+  render now pause off-screen like the others.
+- Messenger: list and insert requests time out after 20 s instead of leaving the panel loading. At the
+  subscription cap, conversations no longer on screen are dropped first, so new ones still go live.
+- Realtime: the reconnect back-off resets only after a connection has stayed up for 60 s, so a
+  flapping Centrifugo is not hammered. After a Centrifugo restart, background tabs spread their
+  catch-up over 5 s; the tab in front still catches up at once. On threads with very large audiences
+  the live-fetch spread grows with the audience (up to 8 s), so PHP sees about 150 fetches a second
+  per event; small threads are unchanged.
+- Live threads: marking alerts read is skipped when the member has none unread, and the thread read
+  mark runs only when it moves forward, after the response.
+- SPA: a page's own inline CSS is applied in the same frame as the page swap, so the old page never
+  restyles for a frame. URLs carrying a CSRF token in either form (`_xfToken=` or `t=<time>,<hash>`)
+  are never warmed or cached.
+- Toasts: the glide of the other toasts when one arrives or leaves takes longer for longer distances,
+  so a tall toast no longer makes the stack race.
+- The Centrifugo API URL `http://localhost` is pinned to `127.0.0.1` (no resolver lookup, no
+  surprise `::1`).
+
+Build:
+- The release zip is reproducible: sorted entries, fixed timestamps derived from `version_id` (or
+  `SOURCE_DATE_EPOCH`), normalised modes. Two builds of the same tree have the same SHA-256.
+
 ## 1.2.4 (2026-12-03)
 
 Shoutbox:

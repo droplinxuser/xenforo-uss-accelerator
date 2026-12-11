@@ -5,6 +5,7 @@ namespace USS\Accelerator\Realtime;
 use USS\Accelerator\Repository\ShoutRepository;
 use XF\Entity\ConversationMaster;
 use XF\Entity\ConversationUser;
+use XF\Entity\Forum;
 use XF\Entity\Thread;
 use XF\Entity\User;
 
@@ -199,6 +200,59 @@ final class Tokens
 			// per-token publish control), so only for members who may reply here.  Members who cannot
 			// reply (locked, reply-banned, no postReply) therefore do not see typing either.
 			'typing' => ($config->typing && $thread->canReply()) ? self::typingToken($channel, $claims, $config) : null,
+		];
+	}
+
+	/**
+	 * Subscription token for the forum channel (1.2.5, live forum activity), only when the current
+	 * visitor (a member) can view the forum AND has viewOthers and viewContent there: the `forum` signal
+	 * says that someone posted in a thread of this forum, which a member who may only see their own
+	 * threads, or only the thread list, could not learn from the forum itself.  Forum::canView() and
+	 * hasNodePermission() read the node permission cache, which forum_view and the token route (Node.
+	 * Permissions join) have already loaded, so this costs no query.
+	 *
+	 * No typing twin: nobody types on a forum channel.
+	 *
+	 * @return array{channel: string, token: string, exp: int}|null
+	 */
+	public static function forum(Forum $forum, ?Config $config = null): ?array
+	{
+		$config = $config ?: Config::get();
+		$user = \XF::visitor();
+		$nodeId = (int) $forum->node_id;
+		if (!$config->forums || !$user->user_id || !$nodeId)
+		{
+			return null;
+		}
+
+		if (
+			!$forum->canView()
+			|| !$user->hasNodePermission($nodeId, 'viewOthers')
+			|| !$user->hasNodePermission($nodeId, 'viewContent')
+		)
+		{
+			return null;
+		}
+
+		$channel = $config->forumChannel($nodeId);
+		$now = \XF::$time;
+		$exp = $now + $config->subTokenTtl;
+		$claims = [
+			'sub' => (string) $user->user_id,
+			'channel' => $channel,
+			'iat' => $now,
+			'exp' => $exp,
+		];
+		$claims += self::presenceOverride($user, $config);
+		if ($config->audience !== '')
+		{
+			$claims['aud'] = $config->audience;
+		}
+
+		return [
+			'channel' => $channel,
+			'token' => Jwt::hs256($claims, $config->secret),
+			'exp' => $exp,
 		];
 	}
 

@@ -1,5 +1,55 @@
 # Benchmarks
 
+## 2026-12-12 — 1.2.5 vs 1.2.4, and the live forum bar's own cost
+
+**Host and stack:** Xeon E-2236 test host, `mitigations=off`, clock pinned at 3.6 GHz for the run (restored afterwards), PHP 8.5, MariaDB 11.8, Valkey, XenForo 2.3.14 with XFMG and XFES, Centrifugo v6 on loopback. `ussAccSpa = all`, render cache on, every live feature on.
+
+**Forum:** the live-test board after the big-forum run: 117 members, 455 threads, about 12,700 posts. Two new 20-post bench threads made by `bench-seed.php`: plain text, and BB-code heavy (nested quotes, code, lists, links, inline styles, spoiler, table).
+
+**Method:** loopback HTTPS, `wrk -t4 -c100 -d10s` after a 2 s warm-up, gzip, member session cookie (members bypass the nginx guest cache), canonical URLs (no redirects), 3 rounds with the arm order rotated, medians with the range in brackets. The arms swap only the add-on's PHP files on the same install and database:
+- **1.2.4**: the v1.2.4 tag's files, `ussAccLiveForums = 0`
+- **1.2.5**: this release's files, `ussAccLiveForums = 0`
+- **bar**: this release's files, `ussAccLiveForums = 1` (forum pages carry the forum channel token)
+
+Before each arm a request had to return the logged-in member, the bench thread's 20 posts and the realtime config; the forum page had to carry the forum marker only in the "bar" arm. CPU is the host's busy CPU time over the run divided by the requests; queries are MariaDB's `Questions` delta divided by the requests. 0 non-2xx responses and no socket errors in all 54 runs.
+
+| Tier | 1.2.4 req/s | 1.2.5 req/s | bar req/s | 1.2.5 vs 1.2.4 | bar vs 1.2.5 |
+|---|---|---|---|---|---|
+| home (full page) | 497 (494–500) | 497 (477–501) | 497 (495–498) | −0.1 % | 0.0 % |
+| forum (thread list) | 432 (430–433) | 431 (431–435) | 430 (428–431) | −0.1 % | −0.2 % |
+| plain thread | 288 (287–289) | 288 (287–290) | 287 (287–288) | −0.2 % | −0.2 % |
+| heavy thread | 277 (277–280) | 279 (278–280) | 277 (277–280) | +0.7 % | −0.6 % |
+| SPA home (frame) | 561 (558–563) | 560 (558–563) | 557 (556–557) | −0.1 % | −0.6 % |
+| SPA heavy (frame) | 294 (292–297) | 292 (289–297) | 293 (292–293) | −0.7 % | +0.1 % |
+
+| Tier | p50 ms (1.2.4 / 1.2.5 / bar) | p99 ms (1.2.4 / 1.2.5 / bar) | CPU ms per request | queries per request |
+|---|---|---|---|---|
+| home | 198 / 198 / 198 | 212 / 218 / 229 | 23.1 / 23.2 / 23.2 | 12.3 / 12.2 / 12.3 |
+| forum | 228 / 228 / 228 | 258 / 263 / 268 | 26.5 / 26.5 / 26.6 | 7.2 / 7.2 / 7.2 |
+| plain thread | 338 / 338 / 339 | 478 / 470 / 479 | 39.3 / 39.5 / 39.5 | 8.3 / 8.3 / 8.3 |
+| heavy thread | 351 / 349 / 351 | 487 / 484 / 491 | 40.9 / 40.8 / 41.0 | 8.3 / 8.3 / 8.3 |
+| SPA home | 176 / 176 / 177 | 189 / 189 / 190 | 20.4 / 20.5 / 20.6 | 12.2 / 12.2 / 12.2 |
+| SPA heavy | 333 / 333 / 333 | 445 / 463 / 433 | 38.6 / 38.7 / 38.9 | 8.3 / 8.3 / 8.2 |
+
+**What the numbers say:**
+- 1.2.5 renders pages exactly as fast as 1.2.4: every tier is within ±0.7 %, inside the spread between rounds, with the same CPU and the same queries per request. The fixes in this release are on the live and realtime paths, not on page renders.
+- The live forum bar costs nothing measurable on the forum page: no extra query (the forum token reads the node permissions the page has already loaded) and about 0.1 ms of CPU for signing the token.
+- On this board the render cache brings the BB-code-heavy thread within 4 % of the plain one (277 vs 288 req/s).
+- One round of the 1.2.5 home tier shows 16.3 queries per request and 477 req/s: XF's cron ran during that run. The other two rounds of the same arm show 12.2.
+
+**Live load on the same host (1.2.5):** 100 members for 10 minutes: 76 HTTP members (about 9,700 requests: page views, 770 replies, 2,200 reactions, 70 new threads, 590 shouts) and 24 real browser tabs (12 watching the busy thread live, 6 on forum pages with the bar, 6 navigating through the SPA on desktop and phone). Request latency p50 22 ms, p99 61 ms, max 120 ms; peak load average 2.2; no XF errors. Every live thread viewer showed every new post in order, with no gaps or duplicates, until its page was full, then XF's "more posts" notice. No layout shift in any tab.
+
+**JavaScript (minified, bytes):**
+
+| File | 1.2.4 raw / gzip -9 / brotli 11 | 1.2.5 raw / gzip -9 / brotli 11 |
+|---|---|---|
+| spa.min.js | 41,388 / 14,544 / 13,179 | 41,464 / 14,578 / 13,199 |
+| realtime.min.js | 67,896 / 23,068 / 20,439 | 70,852 / 24,061 / 21,369 |
+| messenger.min.js | 41,127 / 12,275 / 10,977 | 41,801 / 12,437 / 11,125 |
+| shoutbox.min.js | 55,249 / 15,696 / 14,141 | 55,547 / 15,816 / 14,249 |
+
+realtime.min.js grows by 930 bytes brotli: the forum bar module (about two thirds) and the toast placement and reconnect fixes.
+
 ## 2026-12-03 — 1.1.1 (unreleased), add-on off vs on vs on without realtime
 
 **Host and stack:** same Xeon E-2236 test host (clock pinned at 3.6 GHz for the run: 3599–3600 MHz on every CPU under load, restored afterwards), PHP 8.5.13, MariaDB 11.8, Valkey 9.2.1, XenForo 2.3.14 with XFMG and XFES, Centrifugo v6 on loopback. USS Accelerator 1.1.1 working tree, `ussAccSpa = all`, render cache on, every live feature on.

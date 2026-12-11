@@ -11,8 +11,8 @@ use USS\Accelerator\Realtime\Publisher;
  * their own permissions (threads/new-posts or uss-acc/live/post).
  *
  * Post::_postSave (Post.php:550-600):
- *  - postInsertedVisible(): a new visible reply                    -> post
- *  - postMadeVisible():     approved or undeleted                  -> post (+ post_state visible)
+ *  - postInsertedVisible(): a new visible reply                    -> post (+ forum)
+ *  - postMadeVisible():     approved or undeleted                  -> post (+ post_state visible, + forum)
  *  - message_state entered or left 'visible' on update             -> post_state
  *  - message / attach_count / last_edit_date changed while visible -> post_edit
  *  - reaction_score / reactions / reaction_users changed, visible  -> react
@@ -25,7 +25,10 @@ use USS\Accelerator\Realtime\Publisher;
  * Posts that were never visible (moderated -> deleted, a rejected or hard-deleted moderated post) send
  * nothing: every subscriber would otherwise learn of a post id they never saw and fetch it for nothing.
  *
- * `user_id` is the post author on `post` (DESIGN.md B3.17).  post_edit and post_state carry no editor id
+ * `forum` (1.2.5, live forum activity, Config::$forums) goes to the forum channel for a new visible post
+ * in a visible thread, the first post of a new thread included; see Publisher::queueForum().
+ *
+ * `user_id` is the post author on `post` and `forum` (DESIGN.md B3.17).  post_edit and post_state carry no editor id
  * and no state: every thread subscriber gets the frame, while core shows who edited only with the
  * edit-history permission (and nothing for a silent edit), and which moderation action hid a post only
  * with viewDeleted / viewModerated.  Each viewer's outcome comes from uss-acc/live/post; the tab that
@@ -153,7 +156,24 @@ class Post extends XFCP_Post
 		{
 			// options only: nothing else runs when the feature is off
 			$config = Config::get();
-			if (!$config->threads || !$config->canPublish())
+			if (!$config->canPublish())
+			{
+				return;
+			}
+
+			// Live forum activity (1.2.5): a new thread's first post counts too (the thread appears in the
+			// list), but only once the thread itself is visible; a moderated thread's first post is visible
+			// while the thread waits in the queue (its approval signals through Thread::_postSave).
+			if ($config->forums)
+			{
+				$thread = $this->Thread;
+				if ($thread && $thread->discussion_state === 'visible')
+				{
+					Publisher::queueForum((int) $thread->node_id, (int) $this->user_id);
+				}
+			}
+
+			if (!$config->threads)
 			{
 				return;
 			}

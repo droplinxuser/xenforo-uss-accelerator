@@ -2,18 +2,22 @@
 
 namespace USS\Accelerator\Realtime;
 
-use function intdiv, max;
+use function intdiv, is_object, max, method_exists;
 
 /**
  * Fixed one-minute window counters in the XF cache, shared by the live routes (LiveController) and the
- * shoutbox (ShoutController).  No database write, no query: one cache round trip per call.
+ * shoutbox (ShoutController).  No database write, no query.
  *
- * The count is not atomic (read, then write): parallel requests can pass the cap together, so it bounds
- * normal browser load, not a hostile client (nginx limit_req does that, README).  Without a configured
- * XF cache nothing is limited.
+ * With SV RedisCache the count is one atomic INCR (plus an EXPIRE on a window's first call), so
+ * parallel requests cannot pass the cap together.  Other cache providers fall back to read-then-write,
+ * which bounds normal browser load but not a hostile client (nginx limit_req does that, README).
+ * Without a configured XF cache nothing is limited.
  */
 final class RateLimit
 {
+	/** a little longer than the window, so a slow clock edge never resets it early */
+	private const int TTL = 90;
+
 	/**
 	 * Count one call for $prefix . $id in the current minute.  Returns 0 when the call may proceed
 	 * (or $perMinute is 0 = no cap), else the seconds until the window ends (at least 1).
@@ -37,17 +41,23 @@ final class RateLimit
 			$window = intdiv($now, 60);
 			$key = $prefix . $id . '_' . $window;
 
-			$item = $cache->getItem($key);
-			$count = $item->isHit() ? (int) $item->get() : 0;
-			if ($count >= $perMinute)
+			$count = self::increment($cache, $key);
+			if ($count === null)
+			{
+				$item = $cache->getItem($key);
+				$count = ($item->isHit() ? (int) $item->get() : 0) + 1;
+				if ($count <= $perMinute)
+				{
+					$item->set($count);
+					$item->expiresAfter(self::TTL);
+					$cache->save($item);
+				}
+			}
+
+			if ($count > $perMinute)
 			{
 				return max(1, ($window + 1) * 60 - $now);
 			}
-
-			// a little longer than the window, so a slow clock edge never resets it early
-			$item->set($count + 1);
-			$item->expiresAfter(90);
-			$cache->save($item);
 		}
 		catch (\Throwable $e)
 		{
@@ -55,5 +65,33 @@ final class RateLimit
 		}
 
 		return 0;
+	}
+
+	/**
+	 * The new count after an atomic increment, or null when the cache gives no Redis client (the caller
+	 * then reads and writes the item).  The counter is a plain Redis integer under the cache's
+	 * namespace, read by nothing but this class.
+	 */
+	private static function increment(object $cache, string $key): ?int
+	{
+		if (!method_exists($cache, 'getCredis') || !method_exists($cache, 'getNamespacedId'))
+		{
+			return null;
+		}
+
+		$redis = $cache->getCredis(false);
+		if (!is_object($redis))
+		{
+			return null;
+		}
+
+		$id = $cache->getNamespacedId('ussAccRl_' . $key);
+		$count = (int) $redis->incr($id);
+		if ($count === 1)
+		{
+			$redis->expire($id, self::TTL);
+		}
+
+		return $count;
 	}
 }

@@ -45,6 +45,14 @@ final class Config
 	/** @var bool live threads (1.1.0): post_edit, post_state and react events, the live/post route */
 	public $liveThreads = false;
 
+	/**
+	 * Live forum activity (1.2.5, ussAccLiveForums, off by default): forum channel tokens on a forum's
+	 * thread list and the `forum` event queued next to a thread's `post` event.
+	 *
+	 * @var bool
+	 */
+	public $forums = false;
+
 	/** @var bool live direct messages (1.1.0): dm channel tokens, dm / dm_edit / react / dm_new events */
 	public $liveDm = false;
 
@@ -139,6 +147,12 @@ final class Config
 			{
 				$c->apiUrlError = 'Realtime: the Centrifugo API URL must be http:// on 127.0.0.1, ::1 or localhost, or https://; publishing is off';
 			}
+			else
+			{
+				// plain-HTTP "localhost" is sent to 127.0.0.1 itself: the name goes through the resolver
+				// (an /etc/hosts entry, a container's DNS), and the API key must never leave loopback
+				$c->apiUrl = preg_replace('#^(http://)localhost(?=[:/]|$)#i', '${1}127.0.0.1', $c->apiUrl);
+			}
 			$c->apiKey = $pick('apiKey', 'ussAccRealtimeApiKey');
 			$secret = $pick('secret', 'ussAccRealtimeSecret');
 			if ($secret !== '' && strlen($secret) < self::MIN_SECRET_LENGTH)
@@ -175,6 +189,8 @@ final class Config
 			}
 			$c->liveThreads = $c->enabled && !empty($options->ussAccLiveThreads);
 			$c->threads = $c->enabled && (!empty($options->ussAccRealtimeThreads) || $c->liveThreads);
+			// a missing row (upgrade in progress) means off, like the option's default
+			$c->forums = $c->enabled && !empty($options->ussAccLiveForums);
 			$c->liveDm = $c->enabled && !empty($options->ussAccLiveDm);
 			// options added in 1.1.0 default to on when the option row is missing (upgrade in progress)
 			$c->dmSeen = $c->liveDm && (!isset($options->ussAccLiveDmSeen) || !empty($options->ussAccLiveDmSeen));
@@ -194,6 +210,7 @@ final class Config
 			$c->enabled = false;
 			$c->threads = false;
 			$c->liveThreads = false;
+			$c->forums = false;
 			$c->liveDm = false;
 			$c->dmSeen = false;
 			$c->typing = false;
@@ -331,6 +348,15 @@ final class Config
 	{
 		// Needs a subscription token (no allow_subscribe_* option on the namespace).
 		return $this->prefix . ':thread_' . $threadId;
+	}
+
+	/**
+	 * Forum channel (1.2.5, live forum activity).  Needs a subscription token (Tokens::forum), issued
+	 * only to members who can view the forum and the threads in it; carries the `forum` signal only.
+	 */
+	public function forumChannel(int $nodeId): string
+	{
+		return $this->prefix . ':forum_' . $nodeId;
 	}
 
 	/**

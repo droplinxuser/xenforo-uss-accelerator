@@ -6,7 +6,8 @@
  *   (the client never subscribes to it itself), subscribe to thread / dm / shout channels with
  *   subscription tokens, refresh/sub_refresh before expiry, reconnect with exponential backoff and
  *   full jitter.  Channel kinds: '<prefix>:thread_<id>', '<prefix>:dm_<id>', '<prefix>:shout_<id>'
- *   (the shoutbox room, 1.2.0; only through XF.UssAcc.Realtime.subscribe(), never a page marker).
+ *   (the shoutbox room, 1.2.0; only through XF.UssAcc.Realtime.subscribe(), never a page marker),
+ *   '<prefix>:forum_<node id>' (live forum activity, 1.2.5; no typing twin).
  *
  * One socket per browser: the tab that holds the navigator.locks lock is the leader.  Other tabs tell
  * it which channels they need (XF.CrossTab) and receive every publication back the same way, so the
@@ -26,10 +27,10 @@
  *     catches up the badges missed while disconnected.
  *   - identity: every connection token's `sub` must equal XF.config.userId, otherwise the client stops
  *     and shows XF's "active user changed" message.
- *   - pages: at most one thread channel and one dm channel per page (markers); `uss-acc:navigated`
+ *   - pages: at most one thread, one dm and one forum channel per page (markers); `uss-acc:navigated`
  *     (SPA) rescans them, so a channel the next page keeps stays subscribed.  Channels taken through
  *     XF.UssAcc.Realtime.subscribe() (the Messenger) stay until .unsubscribe().
- *   - tokens: a connect renews every stale thread / dm / shout token in the same token request; an
+ *   - tokens: a connect renews every stale thread / dm / shout / forum token in the same token request; an
  *     expired subscription (109 / 2501) is renewed once at once, then with the token backoff.  A
  *     channel the token endpoint no longer returns is revoked in every tab: older page tokens for it
  *     are ignored, and API listeners get a 'revoked' event ({t:'revoked'}, meta.channel = that channel).
@@ -77,6 +78,8 @@
 	const MAX_TOKEN_CHANNELS = 20 // RealtimeController::MAX_THREADS: thread ids per token request
 	const MAX_TOKEN_DMS = 50 // RealtimeController::MAX_DMS: dm ids per token request
 	const MAX_TOKEN_SHOUTS = 1 // RealtimeController: only ShoutRepository::ROOM_ID is honoured in shout_ids
+	const MAX_TOKEN_FORUMS = 5 // RealtimeController::MAX_FORUMS: forum (node) ids per token request
+	const FORUM_COUNT_MAX = 20 // the live forum activity bar shows "20+" past this
 	const SUB_TOKEN_TTL_S = 900 // Config::SUB_TOKEN_TTL_MAX: no subscription token lives longer
 	const MAX_FRAME_CHARS = 8000 // one outgoing frame; Centrifugo websocket.message_size_limit is 16384
 	const DISCONNECT_RECHECK = 4000 // Publisher::DISCONNECT_RECHECK: permissions changed, new tokens first
@@ -86,6 +89,9 @@
 	const OWNER_TTL_MS = 150000
 	const BACKOFF_BASE_MS = 1000
 	const BACKOFF_CAP_MS = 30000
+	const STABLE_MS = 60000 // a connection that lasts this long resets the backoff
+	const CATCHUP_SPREAD_MS = 5000 // catch-ups after a reconnect start within this window
+	const TOAST_SWITCH_MS = 300 // a toast stack changing its free run beside a composer glides this long (@ussAcc-slide + a frame or two)
 	const TOKEN_BACKOFF_BASE_MS = 15000
 	const TOKEN_BACKOFF_CAP_MS = 600000
 	const IDLE_MS = 30 * 60 * 1000 // every tab hidden this long: close the socket
@@ -104,9 +110,11 @@
 	// Live fetch scheduling: a short window merges one write's burst of events (post + counts, an edit and
 	// its reaction); jitter only spreads a crowd, so it scales with the audience seen in presence.
 	const LIVE_COALESCE_MS = 50
-	const LIVE_JITTER_MS = 1500 // ceiling, reached at LIVE_JITTER_FREE + 75 viewers
+	const LIVE_JITTER_MS = 1500 // reached at LIVE_JITTER_FREE + 75 viewers; larger crowds: LIVE_FETCH_RATE
 	const LIVE_JITTER_FREE = 25 // viewers who may fetch at once with no spreading
 	const LIVE_JITTER_UNKNOWN_MS = 300 // audience size unknown (presence off, or no answer yet)
+	const LIVE_FETCH_RATE = 150 // live fetches a second per event the jitter aims at for a big audience
+	const LIVE_JITTER_CAP_MS = 8000 // jitter ceiling at any audience size
 	const LIVE_POSTS_MAX = 20 // posts re-rendered per uss-acc/live/post request (server cap too)
 	const DM_AFTER_MAX = 20 // message ids per DM catch-up reply (LiveController::DM_AFTER_MAX)
 	const POSTS_AFTER_MAX = 50 // post ids per thread catch-up reply (LiveController::POSTS_AFTER_MAX)
@@ -253,9 +261,10 @@
 	// '<prefix>_typing:thread_5' -> '<prefix>:thread_5'
 	const mainOf = ch => isTypingChannel(ch) ? chanPrefix + ch.slice(typingPrefix.length) : ch
 
-	// { kind: 'thread' | 'dm' | 'shout', id, typing } of '<prefix>:thread_<id>' / '<prefix>:dm_<id>' /
-	// '<prefix>:shout_<id>' (or their typing twins) on this board, or null.  scanMarkers only accepts
-	// thread and dm markers, so a shout channel comes from the subscribe() API alone.
+	// { kind: 'thread' | 'dm' | 'shout' | 'forum', id, typing } of '<prefix>:thread_<id>' / '<prefix>:dm_<id>' /
+	// '<prefix>:shout_<id>' / '<prefix>:forum_<node id>' (or their typing twins) on this board, or null.
+	// scanMarkers only accepts thread, dm and forum markers, so a shout channel comes from the subscribe()
+	// API alone.  A forum channel has no typing twin (the server issues no token for one).
 	const parseChannel = ch =>
 	{
 		const typing = isTypingChannel(ch)
@@ -263,7 +272,7 @@
 		{
 			return null
 		}
-		const m = /:(thread|dm|shout)_(\d+)$/.exec(ch)
+		const m = /:(thread|dm|shout|forum)_(\d+)$/.exec(ch)
 		if (!m)
 		{
 			return null
@@ -274,21 +283,25 @@
 
 	// ------------------------------------------------------------------ page side: channel markers
 
-	// at most one thread and one dm channel per page: the first valid marker of each kind
+	// the marker kinds and the attribute that holds each one's id
+	const MARKER_KINDS = [['thread', 'data-uss-rt-thread'], ['dm', 'data-uss-rt-dm'], ['forum', 'data-uss-rt-forum']]
+
+	// at most one thread, one dm and one forum channel per page: the first valid marker of each kind
 	const scanMarkers = () =>
 	{
 		const wants = new Map()
 		const kinds = new Set()
 		for (const el of document.querySelectorAll(MARKER))
 		{
-			const kind = el.hasAttribute('data-uss-rt-thread') ? 'thread' : (el.hasAttribute('data-uss-rt-dm') ? 'dm' : '')
+			const found = MARKER_KINDS.find(k => el.hasAttribute(k[1]))
+			const kind = found ? found[0] : ''
 			if (!kind || kinds.has(kind))
 			{
 				continue
 			}
 			const ch = el.getAttribute('data-uss-rt-channel')
 			const tok = el.getAttribute('data-uss-rt-token')
-			const id = toInt(el.getAttribute(kind === 'thread' ? 'data-uss-rt-thread' : 'data-uss-rt-dm'))
+			const id = toInt(el.getAttribute(found[1]))
 			const exp = toInt(el.getAttribute('data-uss-rt-exp'))
 			const parsed = parseChannel(ch)
 			if (tok && id > 0 && parsed && !parsed.typing && parsed.kind === kind && parsed.id === id && !isRevoked(ch, exp))
@@ -660,22 +673,31 @@
 		{
 			log('live handler failed', e)
 		}
+
+		try
+		{
+			ForumBar.onEvent(ch, data)
+		}
+		catch (e)
+		{
+			log('forum bar failed', e)
+		}
 	}
 
 	// ------------------------------------------------------------------ token endpoint
 
 	// the entries of [[channel, info], ...] (in order) that one token request renews: MAX_TOKEN_CHANNELS
-	// thread ids, MAX_TOKEN_DMS dm ids and MAX_TOKEN_SHOUTS shout ids; a typing channel shares its main
-	// channel's id
+	// thread ids, MAX_TOKEN_DMS dm ids, MAX_TOKEN_SHOUTS shout ids and MAX_TOKEN_FORUMS forum ids; a typing
+	// channel shares its main channel's id
 	const tokenBatch = list =>
 	{
-		const sets = { thread: new Set(), dm: new Set(), shout: new Set() }
-		const caps = { thread: MAX_TOKEN_CHANNELS, dm: MAX_TOKEN_DMS, shout: MAX_TOKEN_SHOUTS }
+		const sets = { thread: new Set(), dm: new Set(), shout: new Set(), forum: new Set() }
+		const caps = { thread: MAX_TOKEN_CHANNELS, dm: MAX_TOKEN_DMS, shout: MAX_TOKEN_SHOUTS, forum: MAX_TOKEN_FORUMS }
 		const out = []
 		for (const entry of list)
 		{
 			const info = entry[1]
-			const kind = (info.kind === 'dm' || info.kind === 'shout') ? info.kind : 'thread'
+			const kind = (info.kind === 'dm' || info.kind === 'shout' || info.kind === 'forum') ? info.kind : 'thread'
 			const ids = sets[kind]
 			if (!ids.has(info.id))
 			{
@@ -690,13 +712,14 @@
 		return out
 	}
 
-	// infos: [{ kind, id }]; thread ids, dm ids and shout ids go in one request (a shout id is never
-	// sent as a thread id: the reply's `shouts` map answers it)
+	// infos: [{ kind, id }]; thread ids, dm ids, shout ids and forum ids go in one request (a shout or
+	// forum id is never sent as a thread id: the reply's `shouts` / `forums` map answers it)
 	const fetchTokens = async infos =>
 	{
 		const threadIds = []
 		const dmIds = []
 		const shoutIds = []
+		const forumIds = []
 		for (const info of infos || [])
 		{
 			if (info && info.kind === 'dm')
@@ -706,6 +729,10 @@
 			else if (info && info.kind === 'shout')
 			{
 				shoutIds.push(info.id)
+			}
+			else if (info && info.kind === 'forum')
+			{
+				forumIds.push(info.id)
 			}
 			else if (info && info.id)
 			{
@@ -722,6 +749,10 @@
 		if (shoutIds.length)
 		{
 			params.shout_ids = Array.from(new Set(shoutIds))
+		}
+		if (forumIds.length)
+		{
+			params.forum_ids = Array.from(new Set(forumIds))
 		}
 
 		const res = await XF.ajax('POST', cfg.tokenUrl, params, null, {
@@ -782,6 +813,7 @@
 	let pending = new Map()
 	let connected = false
 	let attempt = 0
+	let stableTimer = 0
 	let reconnectTimer = null
 	let reconnectAt = 0 // Date.now() when reconnectTimer fires
 	let lastWakeRetry = 0
@@ -1254,10 +1286,11 @@
 	}
 
 	// the renewed subscription token for this channel from a token reply, or null when the thread /
-	// conversation / shoutbox is no longer viewable; { token, exp }
+	// conversation / shoutbox / forum is no longer viewable; { token, exp }
 	const channelToken = (fresh, ch, info) =>
 	{
-		const map = fresh ? (info.kind === 'dm' ? fresh.dms : info.kind === 'shout' ? fresh.shouts : fresh.threads) : null
+		const maps = { dm: 'dms', shout: 'shouts', forum: 'forums' }
+		const map = fresh ? fresh[maps[info.kind] || 'threads'] : null
 		const main = map ? map[String(info.id)] : null
 		// a typing channel's token comes with its main channel's (same lifetime)
 		const t = main && info.typing ? main.typing : main
@@ -1719,7 +1752,13 @@
 		}
 
 		const r = reply.connect || {}
-		attempt = 0
+		// the backoff restarts only once the link has held: a server that accepts and then drops every
+		// connection would otherwise see each client back within a second, for good
+		clearTimeout(stableTimer)
+		stableTimer = setTimeout(() =>
+		{
+			attempt = 0
+		}, STABLE_MS)
 		pingSeconds = parseInt(r.ping, 10) || 0
 		wantPong = !!r.pong
 		connExpiresAt = r.expires && r.ttl ? now() + r.ttl : 0
@@ -1912,6 +1951,7 @@
 			subExpiresAt.clear()
 			connExpiresAt = 0
 			clearTimers()
+			clearTimeout(stableTimer)
 			setConnected(false)
 
 			const code = e.code || 0
@@ -2337,6 +2377,7 @@
 		if (cfg && !stopped)
 		{
 			Live.scan()
+			ForumBar.scan()
 		}
 	}
 
@@ -2348,6 +2389,7 @@
 	{
 		resetTitleCount()
 		Live.cleanup()
+		ForumBar.cleanup()
 	}
 
 	// ------------------------------------------------------------------ visibility and bfcache
@@ -3289,7 +3331,15 @@
 			{
 				return LIVE_JITTER_UNKNOWN_MS
 			}
-			return Math.min(LIVE_JITTER_MS, Math.max(0, (page.viewerCount - LIVE_JITTER_FREE) * 20))
+			const n = page.viewerCount
+			const crowd = Math.max(0, (n - LIVE_JITTER_FREE) * 20)
+			if (crowd < LIVE_JITTER_MS)
+			{
+				return crowd
+			}
+			// past LIVE_JITTER_MS the window grows with the crowd so the board sees about LIVE_FETCH_RATE
+			// requests a second per event, up to LIVE_JITTER_CAP_MS (a thread with thousands of viewers)
+			return Math.min(LIVE_JITTER_CAP_MS, Math.max(LIVE_JITTER_MS, Math.floor(n * 1000 / LIVE_FETCH_RATE)))
 		}
 
 		// a further request inside one job (the flush loop counted the first): false when over the cap now
@@ -3437,6 +3487,15 @@
 
 		const onVisible = () =>
 		{
+			if (spreadTimer)
+			{
+				clearTimeout(spreadTimer)
+				spreadTimer = 0
+				if (up && page)
+				{
+					runCatchUpWhenHeld(page)
+				}
+			}
 			if (waitVisible)
 			{
 				waitVisible = false
@@ -5512,8 +5571,11 @@
 		}
 
 		let up = false
+		let everUp = false
+		let spreadTimer = 0
 		const onState = isUp =>
 		{
+			clearTimeout(spreadTimer)
 			if (!isUp)
 			{
 				if (up)
@@ -5524,7 +5586,29 @@
 				return
 			}
 			up = true
-			runCatchUpWhenHeld(page)
+			if (!everUp)
+			{
+				everUp = true
+				runCatchUpWhenHeld(page)
+				return
+			}
+			// back after a drop: when Centrifugo restarts every open page on the board reconnects within
+			// seconds, so the catch-ups of background tabs are spread rather than all sent to PHP at once; a
+			// page in front catches up now (and a background one as soon as it comes to the front: onVisible)
+			if (document.visibilityState === 'visible')
+			{
+				runCatchUpWhenHeld(page)
+				return
+			}
+			const p = page
+			spreadTimer = setTimeout(() =>
+			{
+				spreadTimer = 0
+				if (up && page === p)
+				{
+					runCatchUpWhenHeld(p)
+				}
+			}, Math.floor(Math.random() * CATCHUP_SPREAD_MS))
 		}
 
 		return {
@@ -5539,6 +5623,169 @@
 			budgetWait: rateOk,
 			trySpend: spend,
 			backOff,
+		}
+	})()
+
+	// ------------------------------------------------------------------ live forum activity (1.2.5)
+
+	// Page 1 of a forum's thread list (forum_view marker .ussAcc-rtForum) counts the forum channel's `forum`
+	// signals for posts by other members and shows a bar at the top of the thread list; its Show button
+	// reloads the page (through the SPA when it runs).  Nothing is fetched before that click, so the
+	// signals cost no PHP request.  Signals lost while the channel was not held are not caught up: the
+	// bar is a hint, and the reload it offers shows the real list.
+
+	const ForumBar = (() =>
+	{
+		let state = null // { marker, ch, id, count, bar, text } of the forum page on screen
+
+		const markerFor = () =>
+		{
+			for (const el of document.querySelectorAll('[data-uss-rt-forum][data-uss-rt-channel]'))
+			{
+				if (localWants.has(el.getAttribute('data-uss-rt-channel')))
+				{
+					return el
+				}
+			}
+			return null
+		}
+
+		const cleanup = () =>
+		{
+			if (!state)
+			{
+				return
+			}
+			const s = state
+			state = null
+			if (s.bar)
+			{
+				s.bar.remove()
+			}
+		}
+
+		const scan = () =>
+		{
+			const marker = markerFor()
+			if (state && marker && state.marker === marker && marker.isConnected)
+			{
+				return // the same page (uss-acc:navigated also fires for the first load)
+			}
+			cleanup()
+			if (marker)
+			{
+				state = {
+					marker,
+					ch: marker.getAttribute('data-uss-rt-channel'),
+					id: toInt(marker.getAttribute('data-uss-rt-forum')),
+					count: 0,
+					bar: null,
+					text: null,
+				}
+			}
+		}
+
+		// '' while the phrases are missing (a page rendered before the option was turned on): no bar
+		const label = count =>
+		{
+			const phrases = XF.phrases || {}
+			if (count === 1 && phrases.uss_acc_live_one_new_post_in_forum)
+			{
+				return phrases.uss_acc_live_one_new_post_in_forum
+			}
+			const shown = count > FORUM_COUNT_MAX ? FORUM_COUNT_MAX + '+' : String(count)
+			return String(phrases.uss_acc_live_x_new_posts_in_forum || '').replace('{count}', shown)
+		}
+
+		// the same page again, fresh: an SPA navigation that skips the SPA's page cache, else a reload.
+		// The hash is dropped: the SPA treats a URL that differs from the current one only in its hash as
+		// an in-page jump, not a load.
+		const reload = () =>
+		{
+			const spa = XF.UssAcc.Spa
+			if (spa && typeof spa.go === 'function')
+			{
+				Promise.resolve(spa.go(window.location.href.split('#')[0], { bypassCache: true }))
+					.catch(e => log('forum reload failed', e))
+				return
+			}
+			window.location.reload()
+		}
+
+		// at the top of the thread list block (the marker sits just before it), else right after the marker
+		const place = (s, bar) =>
+		{
+			const block = s.marker.nextElementSibling
+			const container = block && block.matches('.block') ? block.querySelector(':scope > .block-container') : null
+			if (container)
+			{
+				container.prepend(bar)
+			}
+			else
+			{
+				s.marker.after(bar)
+			}
+		}
+
+		const render = s =>
+		{
+			const text = label(s.count)
+			const show = XF.phrases && XF.phrases.uss_acc_live_show
+			if (!text || !show)
+			{
+				return
+			}
+			if (s.bar)
+			{
+				s.text.textContent = text
+				return
+			}
+
+			// grid rows 0fr -> 1fr (uss_acc_live.less): the bar grows from nothing instead of pushing the
+			// list down in one jump
+			const bar = createEl('div', 'ussAcc-forumBar')
+			const clip = createEl('div', 'ussAcc-forumBar-clip')
+			const row = createEl('div', 'block-row block-row--minor block-row--highlighted ussAcc-forumBar-row')
+			const textEl = createEl('span', 'ussAcc-forumBar-text')
+			// a polite live region: the first count and later ones are read out without moving focus
+			textEl.setAttribute('role', 'status')
+			const button = createEl('button', 'button button--link button--small ussAcc-forumBar-show', show)
+			button.type = 'button'
+			button.addEventListener('click', reload)
+			row.appendChild(textEl)
+			row.appendChild(button)
+			clip.appendChild(row)
+			bar.appendChild(clip)
+			place(s, bar)
+			s.bar = bar
+			s.text = textEl
+			// set after insertion, so screen readers announce it
+			textEl.textContent = text
+			// lay the closed state out first, or the browser would show the open state with no transition
+			void bar.offsetHeight
+			bar.classList.add('is-open')
+		}
+
+		const onEvent = (ch, data) =>
+		{
+			const s = state
+			if (!s || ch !== s.ch || data.t !== 'forum' || toInt(data.node_id) !== s.id)
+			{
+				return
+			}
+			// the member's own post (from any tab): they know about it already
+			if (myUid && toInt(data.user_id) === myUid)
+			{
+				return
+			}
+			s.count++
+			render(s)
+		}
+
+		return {
+			scan,
+			cleanup,
+			onEvent,
 		}
 	})()
 
@@ -6044,8 +6291,69 @@
 			// a move caused by a composer follows it at once (a glide would trail across its buttons while the
 			// page scrolls); only the sticky header or bottom bar settling glides
 			const bound = offset !== Math.max(0, Math.round(base))
-			stack.classList.toggle('is-tracking', bound || stack.ussAccBound === true)
+			// following: the stack stays against the same composer (the page scrolls under both), or a
+			// composer reaches the corner and lifts the stack, or leaves it the way it came.  Any other move
+			// of a composer-placed stack is a switch of free run (the composer scrolled past the corner, a
+			// new toast no longer fits beside it): that glides, and keeps gliding for TOAST_SWITCH_MS so a
+			// scroll meanwhile retargets the glide instead of snapping it to the end
+			const now = performance.now()
+			const baseOffset = Math.max(0, Math.round(base))
+			// the offset that puts the stack just beyond an element (place(): a run ends at its edge)
+			const edges = new Map()
+			for (const el of [...composers, ...keep])
+			{
+				const r = el.getBoundingClientRect()
+				if (r.height)
+				{
+					edges.set(el, Math.round(top ? r.bottom : vh - r.top))
+				}
+			}
+			let against = null
+			if (bound)
+			{
+				for (const [el, edge] of edges)
+				{
+					if (Math.abs(offset - edge) <= 2)
+					{
+						against = el
+						break
+					}
+				}
+			}
+			const was = stack.ussAccAgainst || null
+			const wasEdges = stack.ussAccEdges || new Map()
+			const prevOffset = stack.ussAccOffset
+			let follows
+			if (prevOffset === undefined || Math.abs(offset - prevOffset) < 1)
+			{
+				follows = true
+			}
+			else if (against && against === was)
+			{
+				follows = true
+			}
+			else if (against && !was)
+			{
+				follows = (wasEdges.has(against) ? wasEdges.get(against) : -Infinity) <= baseOffset + 2
+			}
+			else if (!against && was && !bound)
+			{
+				follows = edges.has(was) ? edges.get(was) <= baseOffset + 2 : false
+			}
+			else
+			{
+				follows = false
+			}
+			const placed = bound || stack.ussAccBound === true
+			if (placed && !follows)
+			{
+				stack.ussAccGlideUntil = now + TOAST_SWITCH_MS
+			}
+			stack.classList.toggle('is-tracking', placed && now >= (stack.ussAccGlideUntil || 0))
 			stack.ussAccBound = bound
+			stack.ussAccOffset = offset
+			stack.ussAccAgainst = against
+			stack.ussAccEdges = edges
 			stack.classList.toggle('is-yielding', yielding)
 			stack.style.setProperty('--ussAcc-toast-offset', offset + 'px')
 		}
@@ -6134,8 +6442,9 @@
 				const dy = top === undefined ? 0 : top - el.getBoundingClientRect().top
 				if (Math.abs(dy) >= 1 && typeof el.animate === 'function')
 				{
+					// a longer way takes a little longer, so a tall toast arriving never makes the others race
 					el.animate([{ transform: `translateY(${ dy }px)` }, { transform: 'translateY(0)' }],
-						{ duration: 250, easing: 'ease-out', composite: 'add' })
+						{ duration: Math.min(420, 220 + Math.round(Math.abs(dy) * 0.6)), easing: 'ease-out', composite: 'add' })
 				}
 			}
 		}
@@ -6685,6 +6994,7 @@
 
 		// after the role is known: the Activity block's first presence round waits for the subscription
 		Live.scan()
+		ForumBar.scan()
 	}
 
 	XF.UssAcc.Realtime = {

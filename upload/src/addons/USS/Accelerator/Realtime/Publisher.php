@@ -125,6 +125,35 @@ final class Publisher
 	}
 
 	/**
+	 * Queue a `forum` signal (1.2.5, live forum activity): a post or thread became visible in this forum.
+	 * Ids only; the thread list's bar just counts them and the member reloads the list when they choose.
+	 * The author id lets the author's own tabs skip their own post; every holder of the forum token may
+	 * see that post anyway (Tokens::forum: viewOthers and viewContent).  Coalesced per forum, so one
+	 * request (a mass approval included) publishes one signal per forum.
+	 */
+	public static function queueForum(int $nodeId, int $userId = 0): void
+	{
+		try
+		{
+			$config = Config::get();
+			if (!$config->forums || $nodeId <= 0 || !self::isPublishable($config))
+			{
+				return;
+			}
+
+			self::add('forum:' . $nodeId, $config->forumChannel($nodeId), [
+				't' => 'forum',
+				'node_id' => $nodeId,
+				'user_id' => max(0, $userId),
+			]);
+		}
+		catch (\Throwable $e)
+		{
+			self::logFailure($e);
+		}
+	}
+
+	/**
 	 * Queue `thread_state` (1.1.3, live threads): the thread left 'visible', was hard-deleted or merged
 	 * away.  No state; subscribers re-fetch the posts they show through uss-acc/live/post.  Coalesced per
 	 * thread, so a merge that also deletes the source thread publishes once.
