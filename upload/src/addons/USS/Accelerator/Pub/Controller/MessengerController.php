@@ -2,6 +2,7 @@
 
 namespace USS\Accelerator\Pub\Controller;
 
+use USS\Accelerator\Realtime\RateLimit;
 use USS\Accelerator\RenderCache;
 use XF\Entity\ConversationMaster;
 use XF\Entity\ConversationMessage;
@@ -54,6 +55,10 @@ use function array_filter, array_keys, array_map, array_slice, array_unique, arr
  * Performance: one request opens a chat (latest PER_CHAT messages, bodies through the render cache with
  * one batched fetch); live updates fetch only what changed (after / ids), driven by realtime events with
  * client-side jitter.  Nothing here runs on any other page.
+ *
+ * Rate limit: ussAccMessengerPerMinute JSON requests (list, chat, messages) per member per minute, all
+ * tabs together (Realtime\RateLimit, XF cache; the full page is not counted).  Over the cap: HTTP 429
+ * with retry_after; messenger.js waits that long before its next background request.
  */
 class MessengerController extends AbstractController
 {
@@ -68,6 +73,9 @@ class MessengerController extends AbstractController
 
 	/** Row / message ids per live refresh request. */
 	public const int MAX_IDS = 20;
+
+	/** RateLimit key prefix (own counter, not shared with the live routes). */
+	private const string RATE_KEY = 'uss_acc_msgr_';
 
 	/** Avatars per group row. */
 	private const int ROW_AVATARS = 2;
@@ -105,6 +113,21 @@ class MessengerController extends AbstractController
 		if (!$visitor->canStartConversation() && !$visitor->canReceiveConversation())
 		{
 			throw $this->exception($this->noPermission());
+		}
+
+		// the JSON actions only: the full page is an ordinary page view
+		if (strtolower((string) $action) !== 'index' && (string) $action !== '')
+		{
+			$perMinute = (int) ($this->options()->ussAccMessengerPerMinute ?? 180);
+			$retry = RateLimit::retryAfter(self::RATE_KEY, (int) $visitor->user_id, $perMinute);
+			if ($retry)
+			{
+				$reply = $this->error(\XF::phrase('uss_acc_messenger_rate_limited', ['seconds' => $retry]), 429);
+				$reply->setJsonParam('retry_after', $retry);
+				$this->app->response()->header('Retry-After', (string) $retry);
+
+				throw $this->exception($reply);
+			}
 		}
 	}
 
@@ -592,6 +615,7 @@ class MessengerController extends AbstractController
 			'userConv' => $userConv,
 			'conversation' => $conversation,
 			'messages' => $messages,
+			'groups' => $this->groupMessages($messages),
 			'hasOlder' => $hasOlder,
 			'recipients' => $recipients,
 			'others' => $others,
@@ -599,6 +623,81 @@ class MessengerController extends AbstractController
 			'seenDate' => $this->getSeenDate($conversation, $recipients),
 			'attachmentData' => $this->getReplyAttachmentData($conversation),
 		];
+	}
+
+	/**
+	 * Day separators and sender grouping for the first render, by the same rule as messenger.js regroup()
+	 * (one sender, under 600 s apart, same day), so the page paints in its final shape: computed only in
+	 * the browser, every bubble grew by the sender's name and the separators arrived a moment after the
+	 * first paint.  Bubbles inserted later (live, history) are grouped by regroup() as before.
+	 *
+	 * @param AbstractCollection<ConversationMessage> $messages oldest first
+	 *
+	 * @return array<int, array{start: bool, end: bool, day: string, label: string}> by message id; day and
+	 *         label are '' unless a separator goes before that message
+	 */
+	protected function groupMessages(AbstractCollection $messages): array
+	{
+		$language = \XF::language();
+		$days = $language->getDayStartTimestamps();
+		$today = (int) ($days['today'] ?? 0);
+		$yesterday = (int) ($days['yesterday'] ?? 0);
+
+		$list = array_values($messages->toArray());
+		$dayOf = [];
+		foreach ($list AS $i => $message)
+		{
+			// the bubble's data-day: the template's date() (Templater::fnDate) is Language::date()
+			$dayOf[$i] = $language->date((int) $message->message_date);
+		}
+
+		$groups = [];
+		$prev = null;
+		$prevDay = null;
+		foreach ($list AS $i => $message)
+		{
+			$date = (int) $message->message_date;
+			$day = $dayOf[$i];
+			$sepDay = '';
+			$label = '';
+			if ($day !== $prevDay)
+			{
+				$sepDay = $day;
+				if ($today && $date >= $today)
+				{
+					$label = (string) \XF::phrase('uss_acc_messenger_today');
+				}
+				else if ($yesterday && $date >= $yesterday && $date < $today)
+				{
+					$label = (string) \XF::phrase('uss_acc_messenger_yesterday');
+				}
+				else
+				{
+					$label = $day;
+				}
+				$prev = null;
+			}
+			$prevDay = $day;
+
+			$next = $list[$i + 1] ?? null;
+			$sameAsPrev = $prev
+				&& (int) $prev->user_id === (int) $message->user_id
+				&& $date - (int) $prev->message_date < 600;
+			$sameAsNext = $next
+				&& (int) $next->user_id === (int) $message->user_id
+				&& $dayOf[$i + 1] === $day
+				&& (int) $next->message_date - $date < 600;
+
+			$groups[(int) $message->message_id] = [
+				'start' => !$sameAsPrev,
+				'end' => !$sameAsNext,
+				'day' => $sepDay,
+				'label' => $label,
+			];
+			$prev = $message;
+		}
+
+		return $groups;
 	}
 
 	/**

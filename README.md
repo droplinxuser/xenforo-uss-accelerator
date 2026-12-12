@@ -1,6 +1,6 @@
 # USS Accelerator (XenForo 2.3 add-on)
 
-Add-on ID `USS/Accelerator`, version 1.2.5 (`1020570`). Requires XenForo 2.3.0+ (built and checked
+Add-on ID `USS/Accelerator`, version 1.2.6 (`1020670`). Requires XenForo 2.3.0+ (built and checked
 against the 2.3.14 sources) and PHP 8.5+ (8.6 is the rollback series and must also work).
 
 The add-on is built for the `setup.sh` stack: compiled nginx with the guest `fastcgi_cache`
@@ -210,9 +210,10 @@ without live UI run no extra queries.
   the core `direct-messages/<id>/add-reply` (core flood check, attachments, drafts). Every action
   starts from the visitor's own `xf_conversation_user` row, as core does. Message bodies use the
   render cache (`conversation_message` context) on Messenger requests. Messenger requests
-  (`messenger/list`, `messenger/<id>/chat`, `messenger/<id>/messages`) are not counted in
-  `ussAccLiveFetchPerMinute`: the client bounds them (event fetches wait 0–1.5 s, coalesced per
-  second, visible tab only, at most 20 ids or 50 new messages per request).
+  (`messenger/list`, `messenger/<id>/chat`, `messenger/<id>/messages`) have their own per-member
+  cap, `ussAccMessengerPerMinute` (default 180 per minute, 1.2.6); the client keeps well under it
+  (event fetches wait 0–1.5 s, coalesced per second, visible tab only, at most 20 ids or 50 new
+  messages per request) and waits out a 429 instead of dropping the update.
 - **Style auto-adaptation.** All live UI and the Messenger are built from XF classes (`block`,
   `message`, `bbWrapper`, `avatar`, `button`, `notices`, …) and LESS on XF style properties
   (`uss_acc_live.less`, `uss_acc_messenger.less`): no literal colours, fonts or radii, logical
@@ -354,7 +355,7 @@ Group **USS Accelerator** (ACP → Setup → Options). Display order: performanc
 | `ussAccLiveDmSeen` | on/off, on | C2: "Seen" receipts (needs `ussAccLiveDm`). |
 | `ussAccLiveTyping` | on/off, on | C2: typing indicators (threads, direct messages, Messenger). |
 | `ussAccLivePresence` | on/off, on | C2: "Viewing now" Activity block and Messenger online dots (Centrifugo presence). |
-| `ussAccLiveFetchPerMinute` | 0–600, 60 (advanced) | C2: calls to `uss-acc/live/post`, `uss-acc/live/dm-message` and `uss-acc/live/alert` per member per minute, all tabs together; 0 = no cap. Not counted: core `threads/<id>/new-posts`, the `direct-messages/` list refresh, Messenger requests. |
+| `ussAccLiveFetchPerMinute` | 0–600, 60 (advanced) | C2: calls to `uss-acc/live/post`, `uss-acc/live/dm-message` and `uss-acc/live/alert` per member per minute, all tabs together; 0 = no cap. Not counted: core `threads/<id>/new-posts`, the `direct-messages/` list refresh, Messenger requests (their own cap, `ussAccMessengerPerMinute`). |
 | `ussAccLiveToast` | on/off, on | C2: toast for a new alert. |
 | `ussAccLiveToastPosition` | top-right / bottom-right / bottom-left, bottom-right | C2: toast corner (mirrored in RTL). |
 | `ussAccLiveToastDuration` | seconds 2–60, 8 | C2: how long a toast stays (paused while hovered or focused). |
@@ -363,6 +364,7 @@ Group **USS Accelerator** (ACP → Setup → Options). Display order: performanc
 | `ussAccLiveDesktop` | on/off, off | C2: desktop notification while every tab is hidden (permission asked only after a click). |
 | `ussAccMessenger` | realtime / always / off, realtime | C2: the Messenger at `messenger/` (`realtime` = only while `ussAccRealtime` is on). |
 | `ussAccMessengerEnterSend` | on/off, on | C2: default of the Messenger's "Enter to send" box (each member can change it). |
+| `ussAccMessengerPerMinute` | 0–1200, 180 (advanced) | C2 (1.2.6): Messenger JSON requests (`messenger/list`, `messenger/<id>/chat`, `messenger/<id>/messages`) per member per minute, all tabs together; the full `messenger/` page is not counted; 0 = no cap. Over the cap the reply is HTTP 429 with `retry_after`: background updates wait and then load, a chat the member opens shows a short notice. |
 | `ussAccShoutbox` | on/off, on | C3: the shoutbox (widget and `shouts/` page). Who sees it is set by the shoutbox permissions. |
 | `ussAccShoutboxLive` | on/off, on | C3: live updates over Centrifugo (needs `ussAccRealtime`). Off, or while the socket is down, browsers poll. |
 | `ussAccShoutboxMaxLength` | characters 20–2000, 280 | C3: maximum length of the stored message; mentions and image/GIF links count at their BB code length. |
@@ -410,7 +412,7 @@ XF_DEV_ROOT=/var/www/xf-dev XF_AS=www-data tools/build-xf-addon.sh
 # PAGE_CONTAINER drift check: ok (84 lines, 40d26d2e…)
 # build-xf-addon: xf-addon:upgrade USS/Accelerator ...
 # build-xf-addon: xf-addon:build-release USS/Accelerator
-# -> dist/USS-Accelerator-1.2.5.zip
+# -> dist/USS-Accelerator-1.2.6.zip
 ```
 
 The script:
@@ -449,7 +451,7 @@ To install or upgrade a board, use ACP → Add-ons → Install/upgrade from arch
 From the command line:
 
 ```sh
-unzip USS-Accelerator-1.2.5.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
+unzip USS-Accelerator-1.2.6.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
 php cmd.php xf:addon-upgrade USS/Accelerator    # or xf:addon-install on a new board
 ```
 
@@ -457,7 +459,7 @@ The repository's bench harness (`tests/bench-php-matrix/install-addons.sh`) pick
 `/root/work/pkg/xenforo_addon_*.zip`. Copy the zip there under that name:
 
 ```sh
-scp dist/USS-Accelerator-1.2.5.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.2.5.zip
+scp dist/USS-Accelerator-1.2.6.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.2.6.zip
 ssh root@203.0.113.10 'tests/bench-php-matrix/install-addons.sh USS/Accelerator'
 ```
 
@@ -803,11 +805,12 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
   - Thread "Viewing now" lists members whose browser holds the thread's channel (the thread open in
     any tab, until the 30-minute all-tabs-hidden disconnect), not XF's online list; guests never see
     it and are never listed.
-  - `ussAccLiveFetchPerMinute` counts only `uss-acc/live/*` calls. The core `threads/<id>/new-posts`
-    fallback, the core `direct-messages/` list refresh and every Messenger request have no server-side
-    per-minute cap: browsers coalesce, jitter and pace them, which does not bind a modified client. For
-    a hard bound add an nginx `limit_req` on `location /messenger/` (and `/uss-acc/live/`), keeping the
-    site's front-controller `try_files` line as in the token snippet above. This needs friendly URLs
+  - `ussAccLiveFetchPerMinute` counts only `uss-acc/live/*` calls. Messenger requests have their own
+    cap (`ussAccMessengerPerMinute`, 1.2.6). The core `threads/<id>/new-posts` fallback and the core
+    `direct-messages/` list refresh have no server-side per-minute cap: browsers coalesce, jitter and
+    pace them, which does not bind a modified client. For a hard bound add an nginx `limit_req` on
+    `location /messenger/` (and `/uss-acc/live/`), keeping the site's front-controller `try_files`
+    line as in the token snippet above. This needs friendly URLs
     (`index.php?messenger/` does not match), and it also counts Messenger page loads. Messenger replies
     go through the core reply action and its flood check.
   - XF has no per-message delete or search for direct messages; the Messenger has neither.

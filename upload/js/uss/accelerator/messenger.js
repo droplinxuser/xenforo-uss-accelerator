@@ -364,46 +364,105 @@
 		})
 	})
 
+	// ms: MessengerController answered 429 (ussAccMessengerPerMinute); no background GET before this
+	let blockedUntil = 0
+
+	// the seconds a 429 reply asks for, or 0 when the reply is not a 429
+	const retryAfterOf = res =>
+	{
+		if (!res || !res.response || res.response.status !== 429)
+		{
+			return 0
+		}
+		return Math.min(120, Math.max(1, toInt(res.data && res.data.retry_after) || 60))
+	}
+
+	const noteRateLimit = seconds =>
+	{
+		// a little spread, so the tabs of one member do not all come back in the same second
+		blockedUntil = Math.max(blockedUntil, Date.now() + seconds * 1000 + Math.floor(Math.random() * 1000))
+	}
+
+	// resolves true once blockedUntil has passed, false when the signal aborts first
+	const waitUnblocked = signal => new Promise(resolve =>
+	{
+		const ms = blockedUntil - Date.now()
+		if (ms <= 0)
+		{
+			resolve(!(signal && signal.aborted))
+			return
+		}
+		const onAbort = () =>
+		{
+			clearTimeout(timer)
+			resolve(false)
+		}
+		const timer = setTimeout(() =>
+		{
+			if (signal)
+			{
+				signal.removeEventListener('abort', onAbort)
+			}
+			resolve(!(signal && signal.aborted))
+		}, ms)
+		if (signal)
+		{
+			signal.addEventListener('abort', onAbort, { once: true })
+		}
+	})
+
 	/**
 	 * Background GET (live refreshes): no alerts, no action indicator.  Resolves to the JSON or null.
+	 * Over the server's per-minute cap (429) it waits as long as the reply says and asks again, so a
+	 * live update arrives late instead of not at all.
 	 */
 	const quietGet = async (url, data, signal) =>
 	{
-		try
+		for (let attempt = 0; attempt < 3; attempt++)
 		{
-			// a hung request would hold the caller's queue for good: abort it after GET_TIMEOUT
-			if (signal && signal.aborted)
+			if (!await waitUnblocked(signal))
 			{
 				return null
 			}
-			const controller = new AbortController()
-			const forward = () => controller.abort()
-			const timer = setTimeout(forward, GET_TIMEOUT)
-			if (signal)
-			{
-				signal.addEventListener('abort', forward, { once: true })
-			}
-			const options = { skipDefault: true, skipError: true, global: false, signal: controller.signal }
 			let res
 			try
 			{
-				res = await XF.ajax('get', url, data || {}, null, options)
-			}
-			finally
-			{
-				clearTimeout(timer)
+				// a hung request would hold the caller's queue for good: abort it after GET_TIMEOUT
+				const controller = new AbortController()
+				const forward = () => controller.abort()
+				const timer = setTimeout(forward, GET_TIMEOUT)
 				if (signal)
 				{
-					signal.removeEventListener('abort', forward)
+					signal.addEventListener('abort', forward, { once: true })
 				}
+				const options = { skipDefault: true, skipError: true, global: false, signal: controller.signal }
+				try
+				{
+					res = await XF.ajax('get', url, data || {}, null, options)
+				}
+				finally
+				{
+					clearTimeout(timer)
+					if (signal)
+					{
+						signal.removeEventListener('abort', forward)
+					}
+				}
+			}
+			catch (e)
+			{
+				return null
+			}
+			const retry = retryAfterOf(res)
+			if (retry)
+			{
+				noteRateLimit(retry)
+				continue
 			}
 			const json = res && res.data
 			return (json && typeof json === 'object' && json.status === 'ok') ? json : null
 		}
-		catch (e)
-		{
-			return null
-		}
+		return null
 	}
 
 	/**
@@ -427,6 +486,11 @@
 		try
 		{
 			const res = await XF.ajax('get', url, data || {}, null, options)
+			const retry = retryAfterOf(res)
+			if (retry)
+			{
+				noteRateLimit(retry)
+			}
 			const json = res && res.data
 			return (json && typeof json === 'object' && json.status === 'ok') ? json : null
 		}
@@ -2702,13 +2766,26 @@
 					this.root.style.setProperty('--ussAccMsgr-composerH', h + 'px')
 				}
 			})
-			if (form.querySelector('.fr-box'))
+			// uss_acc_messenger.less holds the composer at its reserved height from the moment Froala adds its
+			// box until this class: while XF builds the editor, the toolbar is in before the textarea is
+			// hidden, and the composer would be ~45px taller for a frame (the pane shrinks, its scroll is
+			// clamped and the newest message drops out of view until repin).  Fails open after 5 s
+			const ready = () =>
 			{
-				measure()
+				if (!form.classList.contains('is-editorReady'))
+				{
+					form.classList.add('is-editorReady')
+					measure()
+				}
+			}
+			if (form.querySelector('.fr-box') && XF.getEditorInContainer && XF.getEditorInContainer(form))
+			{
+				ready()
 			}
 			else
 			{
-				on('editor:init', measure)
+				on('editor:init', ready)
+				setTimeout(ready, 5000)
 			}
 		}
 

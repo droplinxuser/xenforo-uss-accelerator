@@ -1390,7 +1390,7 @@
 			args="{$templateOverrides.post_macro_args}" />
 	</xf:if>
 </xf:foreach>]]></template>
-  <template type="public" title="uss_acc_messenger" version_id="1020270" version_string="1.2.2"><![CDATA[<xf:comment>USS Accelerator Messenger (DESIGN.md C2).  mode "page": the full two-pane page (MessengerController::
+  <template type="public" title="uss_acc_messenger" version_id="1020670" version_string="1.2.6"><![CDATA[<xf:comment>USS Accelerator Messenger (DESIGN.md C2).  mode "page": the full two-pane page (MessengerController::
 actionIndex, messenger/ and messenger/<id>/); mode "chat": only the chat pane (actionChat, JSON).  Built on
 XF's own block / avatar / button / menu / message / bbWrapper / badge / blockStatus classes so styles restyle
 it; every design value lives in uss_acc_messenger.less (style properties only).</xf:comment>
@@ -1430,6 +1430,9 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 			}
 		}|json }}">
 		<div class="block-container ussAccMsgr-container js-ussMsgrContainer">
+			<xf:comment>The pane height before the first paint (messenger.js fitHeight() refines it): without it the
+				page paints at the 70vh fallback and the panes jump to their measured height a moment later.</xf:comment>
+			<script>(function (s) { try { var c = s.parentNode, v = window.visualViewport, z = v && Math.abs(v.scale - 1) < 0.01, h = z ? v.height : window.innerHeight; c.parentNode.style.setProperty('--ussAccMsgr-h', Math.max(h < 600 ? 200 : 320, Math.floor(h - c.getBoundingClientRect().top + (z ? v.offsetTop : 0) - 16)) + 'px') } catch (e) {} })(document.currentScript)</script>
 			<aside class="ussAccMsgr-list" aria-label="{{ phrase('direct_messages')|for_attr }}">
 				<div class="ussAccMsgr-listHeader">
 					<input type="search" class="input ussAccMsgr-search js-ussMsgrSearch"
@@ -1558,9 +1561,10 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 
 		<div class="ussAccMsgr-scrollWrap ussAccChat-scrollWrap">
 			<xf:comment>is-unpositioned: hidden while the history arrives (it would paint oldest-first, then jump);
-			the script right after it reveals it at the bottom as soon as it is parsed, without waiting for
-			messenger.js, unless a message from someone else is unread (messenger.js then holds the unread
-			marker in view and reveals it).  Inserted by script (openChat, SPA), the script runs without a
+			the script after the composer reveals it at the bottom once both are parsed (the composer takes
+			space from the pane: positioned before it, the newest messages would sit under it for a few
+			frames), without waiting for messenger.js, unless a message from someone else is unread
+			(messenger.js then holds the unread marker in view and reveals it).  Inserted by script (openChat, SPA), the script runs without a
 			currentScript and does nothing: mountChat() reveals the box.</xf:comment>
 			<div class="ussAccMsgr-scroll ussAccChat-scroll js-ussMsgrScroll lbContainer is-unpositioned" tabindex="-1"
 				role="log" aria-label="{{ $conversation.title|for_attr }}"
@@ -1573,15 +1577,22 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 					<span class="ussAccMsgr-startText">{{ phrase('uss_acc_messenger_start_of_conversation') }}</span>
 				</div>
 				<div class="ussAccMsgr-msgs ussAccChat-msgs js-ussMsgrMsgs">
+					<xf:comment>Separators and grouping as messenger.js regroup() would set them (MessengerController::
+					groupMessages), so nothing changes size after the first paint.</xf:comment>
 					<xf:foreach loop="$chat.messages" value="$message">
+						<xf:set var="$group" value="{$chat.groups.{$message.message_id}}" />
+						<xf:if is="$group.day">
+							<div class="ussAccMsgr-day ussAccChat-day js-ussMsgrDay" role="separator" data-day="{$group.day}"><span class="ussAccMsgr-dayText ussAccChat-dayText js-ussMsgrDayText">{$group.label}</span></div>
+						</xf:if>
 						<xf:macro id="uss_acc_messenger_message::bubble"
 							arg-message="{$message}"
 							arg-conversation="{$conversation}"
-							arg-seenDate="{$chat.seenDate}" />
+							arg-seenDate="{$chat.seenDate}"
+							arg-groupStart="{$group.start}"
+							arg-groupEnd="{$group.end}" />
 					</xf:foreach>
 				</div>
 			</div>
-			<script>(function(s){if(!s||!s.classList.contains('js-ussMsgrScroll'))return;var c=s.closest('.js-ussMsgrChatInner'),r=c?+c.getAttribute('data-last-read'):0,m=s.querySelectorAll('.js-ussMsgrMsg.is-other'),i;for(i=0;m.length>i;i++)if(r&&+m[i].getAttribute('data-date')>r)return;s.scrollTop=s.scrollHeight;s.classList.remove('is-unpositioned')})(document.currentScript&&document.currentScript.previousElementSibling)</script>
 			<xf:button class="ussAccMsgr-jump ussAccChat-jump js-ussMsgrJump" hidden="hidden"
 				title="{{ phrase('uss_acc_messenger_jump_to_new')|for_attr }}">
 				<xf:fa icon="fa-arrow-down" /><span class="u-srOnly">{{ phrase('uss_acc_messenger_jump_to_new') }}</span>
@@ -1635,9 +1646,10 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 				<dd class="blockStatus-message blockStatus-message--locked">{{ phrase('this_direct_message_is_closed_for_new_replies') }}</dd>
 			</dl>
 		</xf:if>
+		<script>(function(n){var c=n&&n.closest('.js-ussMsgrChatInner'),s=c&&c.querySelector('.js-ussMsgrScroll.is-unpositioned'),r,m,i;if(!s)return;r=+c.getAttribute('data-last-read')||0;m=s.querySelectorAll('.js-ussMsgrMsg.is-other');for(i=0;m.length>i;i++)if(r&&+m[i].getAttribute('data-date')>r)return;s.scrollTop=s.scrollHeight;s.classList.remove('is-unpositioned')})(document.currentScript)</script>
 	</div>
 </xf:macro>]]></template>
-  <template type="public" title="uss_acc_messenger.less" version_id="1020270" version_string="1.2.2"><![CDATA[// USS Accelerator Messenger (DESIGN.md C2), two panes on XF's own direct messages.
+  <template type="public" title="uss_acc_messenger.less" version_id="1020670" version_string="1.2.6"><![CDATA[// USS Accelerator Messenger (DESIGN.md C2), two panes on XF's own direct messages.
 // Style auto-adaptation: every colour, font, size, radius, border and spacing comes from style
 // properties (@xf-*) and XF's property mixins (.xf-contentBase() ...), so any style and its dark
 // variation restyle it.  The bubbles, grouping, tail, meta line, day pill and jump button are the
@@ -2349,13 +2361,23 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 // Froala hides the textarea and inserts its .fr-box a frame or two later, and the server textarea only
 // reserves data-min-height + 37px: until the box exists, hold the built composer's height (measured by
 // messenger.js on an earlier pane, else toolbar + editor + bar), the bar at the bottom, so the messages
-// pinned above do not jump.  Once .fr-box exists the composer grows freely again
+// pinned above do not jump.  While XF builds the editor (box in, textarea not yet hidden) the composer
+// is held at that height, clipped; messenger.js adds .is-editorReady on editor:init and it grows freely
 .ussAccMsgr-composer:not(:has(.fr-box))
 {
 	display: flex;
 	flex-direction: column;
 	justify-content: flex-end;
-	min-height: ~"var(--ussAccMsgr-composerH, calc(2 * @{xf-paddingMedium} + @{xf-paddingSmall} + 145px))";
+	min-height: ~"var(--ussAccMsgr-composerH, calc(2 * @{xf-paddingMedium} + @{xf-paddingSmall} + 147.5px))";
+}
+
+.ussAccMsgr-composer:has(.fr-box):not(.is-editorReady)
+{
+	display: flex;
+	flex-direction: column;
+	justify-content: flex-end;
+	height: ~"var(--ussAccMsgr-composerH, calc(2 * @{xf-paddingMedium} + @{xf-paddingSmall} + 147.5px))";
+	overflow: hidden;
 }
 
 .ussAccMsgr-composerBar
@@ -2523,7 +2545,7 @@ it; every design value lives in uss_acc_messenger.less (style properties only).<
 		transition: none !important;
 	}
 }]]></template>
-  <template type="public" title="uss_acc_messenger_message" version_id="1020070" version_string="1.2.0"><![CDATA[<xf:comment>USS Accelerator Messenger bubbles (DESIGN.md C2).  As a template: the bubbles of a messenger/<id>/messages
+  <template type="public" title="uss_acc_messenger_message" version_id="1020670" version_string="1.2.6"><![CDATA[<xf:comment>USS Accelerator Messenger bubbles (DESIGN.md C2).  As a template: the bubbles of a messenger/<id>/messages
 reply (history, new messages, refreshed bubbles); the bubble macro is also used by uss_acc_messenger.  The body
 is XF's own renderer (bb_code context conversation_message, message_macros::attachments, xf:react, xf:reactions);
 the bubble is a thin layer around message-userContent / message-body / bbWrapper.  Date separators and sender
@@ -2533,12 +2555,12 @@ grouping are added by messenger.js across pages.</xf:comment>
 	<xf:macro id="bubble" arg-message="{$message}" arg-conversation="{$conversation}" arg-seenDate="{$seenDate}" />
 </xf:foreach>
 
-<xf:macro id="bubble" arg-message="!" arg-conversation="!" arg-seenDate="0">
+<xf:macro id="bubble" arg-message="!" arg-conversation="!" arg-seenDate="0" arg-groupStart="0" arg-groupEnd="0">
 	<xf:css src="message.less" />
 	<xf:css src="uss_acc_chat.less" />
 	<xf:set var="$isOwn" value="{{ $message.user_id == $xf.visitor.user_id }}" />
 	<xf:set var="$isSeen" value="{{ $isOwn AND $seenDate AND $message.message_date <= $seenDate }}" />
-	<article class="ussAccMsgr-msg ussAccChat-msg js-ussMsgrMsg js-message{{ $isOwn ? ' is-own' : ' is-other' }}{{ $isSeen ? ' is-seen' : '' }}{{ $message.isIgnored() ? ' is-ignored' : '' }}"
+	<article class="ussAccMsgr-msg ussAccChat-msg js-ussMsgrMsg js-message{{ $isOwn ? ' is-own' : ' is-other' }}{{ $isSeen ? ' is-seen' : '' }}{{ $message.isIgnored() ? ' is-ignored' : '' }}{{ $groupStart ? ' is-groupStart' : '' }}{{ $groupEnd ? ' is-groupEnd' : '' }}"
 		id="ussAccMsgr-{$message.message_id}"
 		data-message-id="{$message.message_id}"
 		data-user-id="{$message.user_id}"

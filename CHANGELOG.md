@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.2.6 (2026-12-12)
+
+Messenger request cap (new option `ussAccMessengerPerMinute`, default 180):
+- The Messenger's JSON requests (`messenger/list`, `messenger/<id>/chat`, `messenger/<id>/messages`)
+  are now counted per member per minute, all tabs together, like the live routes. Before, they had
+  no server-side cap: a script or a broken client could loop the list search (a text search) or the
+  message reads (which write read marks) as fast as it liked. The full `messenger/` page is not
+  counted. 0 turns the cap off.
+- Normal use stays well under the default: browsers combine live events per second and only load
+  for the visible tab.
+- Over the cap the reply is HTTP 429 with `retry_after`. Background updates wait that long and then
+  load, so nothing is lost; opening a chat shows XF's notice with the wait.
+- Behaviour change on upgrade: the option is new and on by default. Set it to 0 to keep 1.2.5's
+  unlimited Messenger requests.
+- The live-updates cap's description no longer says its count is non-atomic (it has been atomic with
+  SV RedisCache since 1.2.5), and both caps' descriptions say which requests each one covers.
+
+Messenger first paint (found while testing the cap in a real browser; not new in 1.2.5):
+- Opening `messenger/<id>/` directly painted the panes at a fallback height and resized them a
+  moment later (the composer moved 59px on a desktop window). The height is now measured before the
+  first paint.
+- Sender names and day separators were added by the script after the first paint, so every bubble
+  grew by a line. The server now renders them.
+- The history was scrolled to the bottom before the composer was parsed, and while XF built the
+  editor the composer was ~45px taller for a frame: the newest message could sit under the composer
+  or drop out of view briefly. Both are fixed; the chat now stays pinned to its newest message in every
+  frame, and the page shows no layout shift on desktop or phone.
+
 ## 1.2.5 (2026-12-12)
 
 Live forum activity (new option `ussAccLiveForums`, off by default, so nothing changes on upgrade):

@@ -1,6 +1,6 @@
-# USS Accelerator — XenForo 2.3 add-on design (v1.2.5)
+# USS Accelerator — XenForo 2.3 add-on design (v1.2.6)
 
-Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.5` (`version_id` 1020570),
+Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.6` (`version_id` 1020670),
 requires XenForo 2.3.0 (`2030070`) and PHP 8.5+.  Built for the `setup.sh` stack: compiled nginx with
 the guest `fastcgi_cache` (server-configs-nginx `h5bp/php_xf.conf`), source PHP-FPM 8.5 (static pool,
 OPcache JIT, `validate_timestamps=1`), MariaDB, Valkey on `/run/valkey/valkey.sock` used by
@@ -9,7 +9,7 @@ SV RedisCache for the XF cache **and sessions** (maxmemory-policy `allkeys-lru`)
 Guests on cacheable URLs never reach PHP.  This add-on targets everything else: logged-in members,
 guest cache bypasses, cache misses, and the page container work behind them.
 
-This document describes what **is implemented** in 1.2.5 (sections A, B, C, C2, C3 native shoutbox,
+This document describes what **is implemented** in 1.2.6 (sections A, B, C, C2, C3 native shoutbox,
 C4 shared chat style, request lifecycle) and keeps the design history (B2, B3) with a status on every
 item.  1.0.x and 1.1.0 were installed,
 linted with `php -l` and tested end to end on a XenForo 2.3.14 test forum; see "Verification" at
@@ -621,7 +621,8 @@ Thundering-herd control:
 - **Server cap:** at most N (`ussAccLiveFetchPerMinute`) calls to `uss-acc/live/post`,
   `uss-acc/live/dm-message` and `uss-acc/live/alert` per member per minute, all tabs together, in a fixed
   one-minute window in the XF cache (HTTP 429 + `retry_after`). Core `threads/<id>/new-posts`, the
-  `direct-messages/` list refresh and Messenger requests are not counted; the browser paces them only.
+  `direct-messages/` list refresh are not counted; the browser paces them only. Messenger requests have
+  their own counter (`ussAccMessengerPerMinute`, 1.2.6; see C2 Messenger).
 
 **Typing indicators cost no PHP.** The connection token gets an `info` claim
 `{"u": user_id, "n": username, "a": small avatar URL or null}` (signed by PHP; plus `d` = XF's
@@ -774,10 +775,24 @@ on). It sits on XF's own conversations with no data changes.
   - the list is not cached server-side (a per-user cache was planned and dropped: rows change on every
     message and the list query is index-backed); live row refreshes are coalesced client-side and ask
     for at most 20 rows (`ids[]`) per request;
-  - Messenger requests are not counted in `ussAccLiveFetchPerMinute` (that cap covers `uss-acc/live/*`
-    only); client jitter (0–1.5 s), per-second coalescing, the visible-tab rule and the per-request
-    limits (20 ids, 50 new messages, 30 per history page) bound them, and replies pass the core flood
-    check;
+  - rate limit (1.2.6): `ussAccMessengerPerMinute` (default 180, 0 = off) JSON requests (`list`, `chat`,
+    `messages`) per member per minute, all tabs together, checked in `preDispatchController` with
+    `Realtime\RateLimit` under its own key prefix (`uss_acc_msgr_`, separate from the live routes'
+    counter); the full `messenger/` page is not counted.  Over the cap: HTTP 429, `Retry-After` and
+    `retry_after`.  `quietGet` waits that long (plus up to 1 s of spread) and asks again, at most three
+    times, so a live update arrives late rather than never; a `loudGet` (opening a chat, history) shows
+    XF's error overlay with the wait and also holds background requests.  Client jitter (0–1.5 s),
+    per-second coalescing, the visible-tab rule and the per-request limits (20 ids, 50 new messages, 30
+    per history page) keep normal use well under it, and replies pass the core flood check;
+  - first paint (1.2.6): the page paints in its final shape.  An inline script right after the
+    container sets `--ussAccMsgr-h` from the viewport before the first paint (`fitHeight()` refines
+    it); the server renders the day separators and the `is-groupStart` / `is-groupEnd` classes
+    (`MessengerController::groupMessages`, the same rule as `regroup()`), so names and pills are not
+    added after the paint; the script that reveals the history at the bottom runs after the composer
+    (which takes its space from the pane); and while XF builds the editor the composer is held at its
+    reserved height, clipped, until `editor:init` adds `is-editorReady` (the toolbar arrives before the
+    textarea is hidden, ~45px for a frame).  Before, a deep link moved the composer by 59px and every
+    bubble by a line, and the newest message could drop out of view for a frame;
   - query plans (EXPLAIN on MariaDB, XF 2.3.14): list and keyset pages use
     `xf_conversation_user (owner_user_id, last_message_date)` with no filesort; chat pages use
     `xf_conversation_message (conversation_id, message_date)`; search scans only the member's own
@@ -1229,6 +1244,16 @@ Navigation API rewrite for 1.0.
   a diff and fails).  Without `XF_TEMPLATES_XML` the upstream check is skipped with a warning.
 
 ## Verification
+
+1.2.6 (2026-12-12, the same local test board with its own certificate, headless Chrome on the test
+host): the Messenger cap probe 7/0 (30 parallel JSON requests against a cap of 10 let exactly 10
+through; the 429 carries `retry_after`, `Retry-After` and the notice; the full page and the deep link
+still load over the cap; another member is unaffected; 0 turns it off); in the browser, on desktop and
+phone, a member over a cap of 2 received all six messages sent by six members, once each and in order,
+once the window ended, with no error overlay, console error or layout shift, and opening a chat while
+capped showed XF's notice with the wait (6/0); the Messenger deep link and list page show no layout
+shift, the chat stays pinned to its newest message in every frame through editor start (6 runs); the
+feature suite 40/0, the security probes 10/0 and the live forum bar 21/0 again.
 
 1.2.5 (2026-12-12, XenForo 2.3.14 test board on a public test name with a real certificate, Centrifugo v6
 behind nginx, headless Chrome on the test host): the feature suite (guest cache, member, SPA, live
