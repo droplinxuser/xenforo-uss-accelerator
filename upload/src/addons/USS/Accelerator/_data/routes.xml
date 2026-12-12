@@ -2,7 +2,7 @@
 <routes>
   <route route_type="public" route_prefix="messenger" format=":int&lt;conversation_id&gt;/" controller="USS\Accelerator:MessengerController" context="conversations"/>
   <route route_type="public" route_prefix="shouts" format=":int&lt;shout_id&gt;/" controller="USS\Accelerator:ShoutController" context="ussAccShoutbox"/>
-  <route route_type="public" route_prefix="shouts" sub_name="prune" format="prune/" controller="USS\Accelerator:ShoutController" action_prefix="prune"/>
+  <route route_type="public" route_prefix="shouts" sub_name="prune" format="prune/" controller="USS\Accelerator:ShoutController" context="ussAccShoutbox" action_prefix="prune"/>
   <route route_type="public" route_prefix="uss-acc" sub_name="live" format="live/" controller="USS\Accelerator:LiveController"/>
   <route route_type="public" route_prefix="uss-acc" sub_name="realtime-token" format="realtime-token/" controller="USS\Accelerator:RealtimeController" action_prefix="token"/>
 </routes>

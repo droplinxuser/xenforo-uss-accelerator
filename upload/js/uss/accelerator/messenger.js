@@ -1263,6 +1263,10 @@
 			{
 				return
 			}
+			// two refreshes of one row can answer out of order: only the newest request may change a row
+			const seq = this.rowSeq = (this.rowSeq || 0) + 1
+			const applied = this.rowApplied = this.rowApplied || new Map()
+			const newer = id => (applied.get(toInt(id)) || 0) > seq
 			const json = await quietGet(this.cfg.listUrl, formOf(ids.map(i => ['ids[]', i])))
 			if (!json || this.destroyed)
 			{
@@ -1276,6 +1280,11 @@
 				nodes.forEach(n =>
 				{
 					const id = toInt(n.getAttribute('data-conversation-id'))
+					if (newer(id))
+					{
+						return
+					}
+					applied.set(id, seq)
 					const old = this.rowOf(id)
 					if (old)
 					{
@@ -1292,7 +1301,7 @@
 			// rows the visitor no longer has (left the conversation): drop them
 			ids.forEach(id =>
 			{
-				if (!found.has(toInt(id)))
+				if (!found.has(toInt(id)) && !newer(id))
 				{
 					const row = this.rowOf(id)
 					if (row)
@@ -1303,7 +1312,7 @@
 				}
 			})
 			releaseRemoved(removed)
-			this.subscribeRows(nodes)
+			this.subscribeRows(nodes.filter(n => n.isConnected))
 			this.markActiveRow()
 			this.applyLocalFilter()
 			this.renderRowTyping()
@@ -1745,15 +1754,31 @@
 			const inner = nodes.find(n => n.matches && n.matches('.js-ussMsgrChatInner'))
 			if (inner && inner.isConnected)
 			{
+				const loading = this.chat && !this.chat.inner ? this.chat : null
 				this.unmountChat()
 				this.chat = null
 				this.mountChat(inner, { initial: false })
+				// live events that arrived while the pane was loading
+				if (loading && this.chat && this.chat.id === loading.id)
+				{
+					if (loading.missed)
+					{
+						this.fetchNew(false)
+					}
+					for (const mid of loading.missedIds || [])
+					{
+						this.scheduleIds(mid)
+					}
+				}
 			}
 		}
 
 		closeChat (options)
 		{
 			options = options || {}
+			// the pane holding focus (Back, the composer) is emptied: focus goes to the closed chat's row
+			const closedId = this.chat ? this.chat.id : 0
+			const hadFocus = this.chatEl.contains(document.activeElement)
 			if (this.chatAbort)
 			{
 				this.chatAbort.abort()
@@ -1773,6 +1798,11 @@
 				this.chatEl.append(tpl.content.cloneNode(true))
 			}
 			this.markActiveRow()
+			if (hadFocus)
+			{
+				const link = this.rowOf(closedId)?.querySelector('.js-ussMsgrRowLink') || this.searchInput
+				link?.focus({ preventScroll: true })
+			}
 			if (options.push)
 			{
 				XF.History.push({ ussMsgr: 1, id: 0 }, '', this.cfg.baseUrl)
@@ -1933,11 +1963,17 @@
 			// live: presence once subscribed (the row may have subscribed already)
 			if (rtApi() && chat.channel)
 			{
+				// a channel first subscribed now missed whatever committed after the server rendered the pane
+				const wasLive = this.isSubscribed(chat)
 				this.subscribeFrom(inner, id).then(ok =>
 				{
 					if (ok && this.chat === chat)
 					{
 						this.refreshPresence()
+						if (!wasLive)
+						{
+							this.fetchNew(false)
+						}
 					}
 				})
 			}
@@ -2558,6 +2594,7 @@
 					{
 						break
 					}
+					chat.refetchTries = 0
 					await this.placeBubbles(json, 'after')
 					const meta = json.ussMsgr || {}
 					if (visible)
@@ -2574,6 +2611,12 @@
 			finally
 			{
 				chat.fetchingNew = false
+				// a round asked for (own message from another device) that a failed request or the round cap
+				// cut off: try again later, a few times at most
+				if (chat.refetchNew && this.chat === chat && (chat.refetchTries = (chat.refetchTries || 0) + 1) <= 3)
+				{
+					this.scheduleFetchNew()
+				}
 				if (chat.idsLate && chat.idsLate.size && this.chat === chat)
 				{
 					const late = Array.from(chat.idsLate)
@@ -2610,6 +2653,16 @@
 			const chat = this.chat
 			if (!chat)
 			{
+				return
+			}
+			if (!chat.inner)
+			{
+				// the pane is still loading: refreshed once it is mounted
+				if (toInt(id))
+				{
+					chat.missedIds = chat.missedIds || new Set()
+					chat.missedIds.add(toInt(id))
+				}
 				return
 			}
 			if (!this.bubbleOf(id))
@@ -2984,22 +3037,19 @@
 				}
 				// the pane this reply was sent from has been replaced (another chat, a reload, another
 				// page): the reply is saved, so stay where the member is
-				if (ok)
+				e.preventDefault()
+				if (this.destroyed)
 				{
-					e.preventDefault()
-					if (this.destroyed)
-					{
-						return // the Messenger has gone (SPA navigation): nothing to refresh
-					}
-					const open = this.chat
-					if (open && open.inner && open.id === chat.id)
-					{
-						this.fetchNew(false)
-					}
-					else
-					{
-						this.queueRowRefresh(chat.id)
-					}
+					return // the Messenger has gone (SPA navigation): nothing to refresh
+				}
+				const open = this.chat
+				if (open && open.inner && open.id === chat.id)
+				{
+					this.fetchNew(false)
+				}
+				else
+				{
+					this.queueRowRefresh(chat.id)
 				}
 				return
 			}
@@ -3088,6 +3138,12 @@
 			}
 			if (!chat || chat.id !== id)
 			{
+				return
+			}
+			if (!chat.inner)
+			{
+				// the pane is still loading: its render may predate this message, so fetch once it is mounted
+				chat.missed = true
 				return
 			}
 			if (this.bubbleOf(data.message_id))
@@ -3420,7 +3476,7 @@
 						return false
 					}
 					this.queueRowRefresh(id)
-					this.openChat(id, { push: true, fromList: true })
+					this.openChat(id, { push: true, fromList: !this.chat })
 					return true
 				}
 

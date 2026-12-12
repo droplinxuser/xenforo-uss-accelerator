@@ -226,6 +226,13 @@ final class RenderCache
 	/** Shout bodies are only cached in requests that called recordShouts() (see $messagesActive). */
 	private static bool $shoutsActive = false;
 
+	/**
+	 * Post bodies are only cached in requests that called recordReply() (thread pages and their replies,
+	 * live post renders): elsewhere (a new-posts widget on every page, search, the approval queue) each
+	 * body would cost one unbatched lookup and add entries nobody reads again.
+	 */
+	private static bool $postsActive = false;
+
 	private static bool $batchDone = false;
 
 	/** @var array<string, CacheItemInterface> */
@@ -305,6 +312,8 @@ final class RenderCache
 			return;
 		}
 
+		self::$postsActive = true;
+
 		$posts = $reply->getParam('posts');
 		if (is_iterable($posts))
 		{
@@ -321,6 +330,12 @@ final class RenderCache
 		if ($pinned instanceof Post && $pinned->post_id)
 		{
 			self::$batchPosts[$pinned->post_id] = $pinned;
+		}
+
+		$single = $reply->getParam('post');
+		if ($single instanceof Post && $single->post_id)
+		{
+			self::$batchPosts[$single->post_id] = $single;
 		}
 
 		if (self::$batchPosts)
@@ -385,6 +400,14 @@ final class RenderCache
 		{
 			self::$batchDone = false;
 		}
+	}
+
+	/**
+	 * True once a thread page or live render recorded its posts in this request (see $postsActive).
+	 */
+	public static function postsActive(): bool
+	{
+		return self::$postsActive;
 	}
 
 	/**
@@ -878,7 +901,9 @@ final class RenderCache
 		$parts['em'] = $content->embed_metadata ? json_encode($content->embed_metadata) : '';
 		$parts['op'] = $optionsPart;
 
-		$author = $content->User;
+		// a caller's own "user" option replaces the entity's (SubContainer\BbCode::getFullRenderOptions), and
+		// Html::setupRenderOptions reads its link trust
+		$author = ($options['user'] ?? null) instanceof \XF\Entity\User ? $options['user'] : $content->User;
 		$parts['lt'] = ($author && $author->isLinkTrusted()) ? 1 : 0;
 
 		$lower = strtolower($bbCode);
@@ -1001,7 +1026,7 @@ final class RenderCache
 			return null;
 		}
 
-		$author = $shout->User;
+		$author = ($options['user'] ?? null) instanceof \XF\Entity\User ? $options['user'] : $shout->User;
 		$parts = [
 			'g' => $global,
 			'ct' => 'sh',

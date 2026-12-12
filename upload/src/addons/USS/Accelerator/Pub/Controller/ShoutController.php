@@ -23,7 +23,7 @@ use function array_combine, array_flip, array_map, array_slice, array_unique, ar
 
 /**
  * Native shoutbox (1.2.0, DESIGN.md C3).  Route prefix `shouts` (format ":int<shout_id>/", context
- * ussAccShoutbox); `shoutbox` stays free for Siropu Shoutbox while both are installed.
+ * ussAccShoutbox); `shoutbox` stays free for another shoutbox add-on installed alongside.
  *
  *   GET  shouts/                  full page (uss_acc_shoutbox_page)
  *   POST shouts/sync              WindowReply: the visitor's window index + HTML of new/changed/needed shouts
@@ -58,6 +58,8 @@ class ShoutController extends AbstractController
 	#[\Override]
 	protected function preDispatchController($action, ParameterBag $params)
 	{
+		parent::preDispatchController($action, $params);
+
 		// set before any check, so error replies carry it too (App::preRender only adds a default)
 		$this->app->response()->header('Cache-control', 'private, no-store, max-age=0');
 
@@ -150,6 +152,14 @@ class ShoutController extends AbstractController
 					['posted' => $sentId]
 				);
 			}
+		}
+
+		// counted with edits and deletes: the flood check alone is off for members who bypass it (or at 0),
+		// and every shout makes each open room sync
+		$limited = $this->checkWriteRate();
+		if ($limited)
+		{
+			return $limited;
 		}
 
 		/** @var CreatorService $creator */
@@ -378,7 +388,7 @@ class ShoutController extends AbstractController
 		$end = 0;
 		if ($this->filter('length', 'str') !== 'permanent')
 		{
-			$end = (int) $this->filter('end_date', 'datetime');
+			$end = (int) $this->filter('end_date', 'datetime,end');
 			if ($end <= 0)
 			{
 				return $this->error(\XF::phrase('uss_acc_shout_ban_end_must_be_future'));

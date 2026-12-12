@@ -16,6 +16,9 @@ use USS\Accelerator\Realtime\Publisher;
  *
  * A thread that enters 'visible' (approved or undeleted) sends `forum` on its forum's channel (1.2.5,
  * live forum activity; Publisher::queueForum).
+ *
+ * A visible thread moved to another forum sends `thread_move` (1.2.7): clients re-check their token for
+ * the channel, so viewers who may not see the new forum are dropped at once (thread_state does the same).
  */
 class Thread extends XFCP_Thread
 {
@@ -39,6 +42,13 @@ class Thread extends XFCP_Thread
 			// live forum activity (1.2.5): an approved or undeleted thread appears in the forum's list (its
 			// first post stayed 'visible' meanwhile, so Post sends nothing for it); queueForum checks the option
 			Publisher::queueForum((int) $this->node_id, (int) $this->user_id);
+		}
+
+		// a visible thread moved to another forum (1.2.7): viewers re-check their token for it; one that left
+		// 'visible' in the same save already sends thread_state, which re-checks too
+		if ($this->isChanged('node_id') && $visibility !== 'leave' && $this->discussion_state === 'visible')
+		{
+			Publisher::queueThreadMove((int) $this->thread_id);
 		}
 	}
 

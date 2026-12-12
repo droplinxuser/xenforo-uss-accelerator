@@ -1,6 +1,6 @@
-# USS Accelerator — XenForo 2.3 add-on design (v1.2.6)
+# USS Accelerator — XenForo 2.3 add-on design (v1.2.7)
 
-Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.6` (`version_id` 1020670),
+Add-on ID `USS/Accelerator`, namespace `USS\Accelerator`, version `1.2.7` (`version_id` 1020770),
 requires XenForo 2.3.0 (`2030070`) and PHP 8.5+.  Built for the `setup.sh` stack: compiled nginx with
 the guest `fastcgi_cache` (server-configs-nginx `h5bp/php_xf.conf`), source PHP-FPM 8.5 (static pool,
 OPcache JIT, `validate_timestamps=1`), MariaDB, Valkey on `/run/valkey/valkey.sock` used by
@@ -9,7 +9,7 @@ SV RedisCache for the XF cache **and sessions** (maxmemory-policy `allkeys-lru`)
 Guests on cacheable URLs never reach PHP.  This add-on targets everything else: logged-in members,
 guest cache bypasses, cache misses, and the page container work behind them.
 
-This document describes what **is implemented** in 1.2.6 (sections A, B, C, C2, C3 native shoutbox,
+This document describes what **is implemented** in 1.2.7 (sections A, B, C, C2, C3 native shoutbox,
 C4 shared chat style, request lifecycle) and keeps the design history (B2, B3) with a status on every
 item.  1.0.x and 1.1.0 were installed,
 linted with `php -l` and tested end to end on a XenForo 2.3.14 test forum; see "Verification" at
@@ -50,8 +50,6 @@ xenforo-uss-accelerator/   (repository root)
     Service/Shout/CreatorService.php  EditorService.php  DeleterService.php
     Service/Shout/NotifierService.php        mention alerts (C3)
     Service/Shout/BanService.php             ban / lift + moderator log (C3)
-    Service/Shout/SiropuImportService.php    one-time Siropu Shoutbox import (C3)
-    Cli/Command/ShoutboxImport.php           `uss-acc:shoutbox-import` (C3)
     Widget/Shoutbox.php                      widget definition uss_acc_shoutbox (C3)
     Alert/ShoutHandler.php  Reaction/ShoutHandler.php  Report/ShoutHandler.php
     ModeratorLog/ShoutHandler.php  Spam/Cleaner/Shout.php   content type uss_acc_shout (C3)
@@ -203,7 +201,9 @@ untouched).  The rule set is built once per request.
 
 ### A6. Post render cache (`RenderCache`, implemented, entry format **v=2**)
 `XF\Template\Templater::fnBbCode()` extension.  Cached only when: feature on; public app; GET;
-`$type === 'html'`; `$context === 'post'`; `$content instanceof \XF\Entity\Post` and it exists; the
+`$type === 'html'`; `$context === 'post'`; `$content instanceof \XF\Entity\Post` and it exists; the request
+recorded posts for a batch (`RenderCache::postsActive()`, 1.2.7: thread pages, `uss-acc/live` post fetches;
+a new-posts widget, search or the approval queue take the core path); the
 XF cache is configured; every BB code tag known to the `post` rule set that occurs in the message is
 in `ussAccRenderCacheTags` (default
 `b,i,u,s,color,font,size,url,email,img,quote,code,icode,php,html,plain,list,*,left,center,right,justify,indent,user,attach,media,spoiler,ispoiler,heading,table,tr,th,td,hr`;
@@ -224,9 +224,10 @@ in `ussAccRenderCacheTags` (default
   advanced `unique_id()`, pending unfurls, entries over `ussAccRenderCacheMaxBytes` (read once per
   request), non-GET.
 * Batching: the `controller_post_dispatch` listener (hint `XF\Pub\Controller\ThreadController`)
-  records the posts; the first lookup builds every key (options `[]`) and fetches them with one
-  `getItems()` (MGET).  Misses are written back with `getItem()`+`set()`+`expiresAfter()`+`save()`
-  in one `Defer` closure (key `ussAccRenderCacheWrite`).
+  records the posts, as does `LiveController` (single and batched post fetches, 1.2.7); the first
+  lookup builds every key (options `[]`) and fetches them with one `getItems()` (MGET).  Misses are
+  written back with `getItem()`+`set()`+`expiresAfter()`+`save()` in one `Defer` closure (key
+  `ussAccRenderCacheWrite`): one `SETEX` per entry, no read (checked with Valkey MONITOR, 1.2.7).
 * Epoch: data-registry key `ussAccRenderEpoch` (its own row since 1.1.2, preloaded through the
   `app_registry_preload` listener `Listener\Perf::appRegistryPreload`; no stored epoch means the
   request is not cached).  1.0.0-1.1.1 kept it in the shared simpleCache blob, where a concurrent
@@ -343,8 +344,9 @@ ad wrappers; its first comment line pins the drift hash, B3.13).
 * Fragment cache (B3.3): `WARM_TTL` 10 s for clicks, `RESTORE_TTL` 600 s for back/forward only, 20
   entries / ~4 M characters, memory only; never `conversations/`, `direct-messages/`, `account/` or
   error frames; cleared on user, style, language or `av` change, after any successful `XF.ajax`
-  POST (`ajax:before-success`; not the realtime token refresh) and on a bfcache restore (`pageshow`
-  persisted, which also re-checks a member's identity with one frame fetch and reloads on a mismatch).
+  POST (`ajax:before-success`; not the realtime token refresh, the live alert fetch or the read-only
+  shoutbox sync, 1.2.7) and on a bfcache restore (`pageshow` persisted, which also re-checks a
+  member's identity with one frame fetch and reloads on a mismatch).
 * Back / forward on a page with unsaved editor text saves each `XF.Draft` form first; a draft XF
   prefilled and left unchanged does not make the page dirty.
 * Newest navigation wins (AbortController + token); `XF.ActionIndicator` after 300 ms, one show/hide
@@ -353,9 +355,14 @@ ad wrappers; its first comment line pins the drift hash, B3.13).
   sync (canonical, alternate, prev/next, description, robots, referrer, `og:*`, `twitter:*` from
   `headHtml`), `<html>`/`<body>` template attributes, nav and sub-nav, quick-search constraints
   (`searchHtml`), CSS inserted before `extra.less`, late `DOMContentLoaded`/`load` listener patch,
-  inline-mod bar cleanup → `uss-acc:loaded` → `XF.layoutChange()`, scroll (top, `#hash` re-run on the
+  inline-mod bar cleanup → editor box hold (1.2.7: Froala fills an activated editor's box a frame after
+  the swap paints, so each new box is held at the height the same editor had at its last `editor:init`,
+  else at the textarea's, until its own `editor:init`) → `uss-acc:loaded` → `XF.layoutChange()`, scroll (top, `#hash` re-run on the
   next layout change or at 400 ms unless the visitor scrolled, or the restored anchor) →
   `uss-acc:navigated`.
+* Focus (1.2.7): after a swap to a post anchor, a post jump or a same-page hash pop, focus moves to the
+  post (`tabindex=-1` when not focusable, no scroll); a scroll-position hold stops when the reader
+  scrolls more than 40 px away from the held position 150 ms after the last layout.
 * Redirects: same-origin http(s) only as SPA hops (max 3); other http(s) → full load; `javascript:`,
   `data:`, malformed → dropped.  Same URL within 500 ms ignored; same-URL navigation uses replace and
   bypasses the cache.
@@ -509,18 +516,20 @@ which moderation action hid a post only with viewDeleted / viewModerated (1.1.3)
 | `post` (thread) | thread_id, post_id, post_date, user_id | Post postInsertedVisible / postMadeVisible (exists); Post\MoverService for each moved visible post, on the target thread, in a move of up to 20 posts (1.1.3) |
 | `post_edit` (thread) | thread_id, post_id, last_edit_date (no editor id; the tab that saved the edit knows it from its own form submit) | Post _postSave when message / attachments changed and visible |
 | `post_state` (thread) | thread_id, post_id (no state: each viewer's outcome comes from uss-acc/live/post) | Post _postSave on message_state entering / leaving visible, _postDelete of a visible or soft-deleted post; Post\MoverService for each moved post, on the old thread, in a move of up to 20 posts (1.1.3) |
-| `thread_state` (thread) | thread_id (no state) | Thread _postSave on discussion_state leaving visible, _postDelete; Thread\MergerService for each source thread; Post\MoverService for each old thread in a move of more than 20 posts (1.1.3) |
+| `thread_state` (thread) | thread_id (no state) | Thread _postSave on discussion_state leaving visible, _postDelete; Thread\MergerService for each source thread (moderated source threads too, 1.2.7); Post\MoverService for each old thread in a move of more than 20 posts (1.1.3) |
 | `react` (thread / dm) | content type, id, reaction_score | ReactionContent save/delete for post and conversation_message |
 | `dm` (dm_<conversation_id>) | conversation_id, message_id, message_date, user_id | ConversationMessage insert |
 | `dm_edit` (dm) | conversation_id, message_id | ConversationMessage edit |
 | `dm_read` (dm) | conversation_id, user_id, last_read_date | ConversationUser read-state change (optional "seen") |
 | `counts` (personal) | existing, plus `alert_id` of the newest unviewed alert and `at` (server read time in ms; the client drops a publication older than one it applied, 1.1.3) | UserAlertRepository (exists) |
 | `forum` (forum_<node_id>, 1.2.5) | node_id, user_id (the author; no thread or post id) | Post postInsertedVisible / postMadeVisible in a visible thread, the first post of a new thread included; Thread _postSave on discussion_state entering visible. Only with `ussAccLiveForums`; coalesced per forum per request |
+| `thread_move` (thread, 1.2.7) | thread_id | Thread _postSave when node_id changed on a visible thread |
 
 Channels:
 - **Thread:** `<prefix>:thread_<id>` (exists), subscription token issued only when the visitor can view the thread.
 - **Forum (1.2.5):** `<prefix>:forum_<node_id>`, subscription token (no typing twin) issued only when the visitor
-  can view the forum and has its `viewOthers` and `viewContent` node permissions.
+  can view the forum and has its `viewOthers` and `viewContent` node permissions. Presence is off on it
+  (`override.presence.value = false`, 1.2.7): nothing reads it, and it would list who has the forum open.
 - **Direct messages:** `<prefix>:dm_<conversation_id>`, subscription token issued on the conversation view only to a current recipient.
 - **Personal:** `<prefix>:user_<id>` (exists, server-side subscription).
 
@@ -623,6 +632,10 @@ Thundering-herd control:
   one-minute window in the XF cache (HTTP 429 + `retry_after`). Core `threads/<id>/new-posts`, the
   `direct-messages/` list refresh are not counted; the browser paces them only. Messenger requests have
   their own counter (`ussAccMessengerPerMinute`, 1.2.6; see C2 Messenger).
+- **Read mark (1.2.7):** a live post fetch with `mark_read` for a viewer whose thread read date is under
+  60 s old (`READ_FORUM_GAP`) only moves that row (`UPDATE xf_thread_read ... WHERE thread_read_date < ?`,
+  falling back to core when no row changed); otherwise core's `markThreadReadByVisitor()` runs, with its
+  forum-wide unread check. So a busy thread costs core's forum check at most once a minute per viewer.
 
 **Typing indicators cost no PHP.** The connection token gets an `info` claim
 `{"u": user_id, "n": username, "a": small avatar URL or null}` (signed by PHP; plus `d` = XF's
@@ -708,6 +721,9 @@ client publications (`Publication.info.conn_info`) and presence entries (`Client
   out) and `post` on the target thread (placed the same way); a move of more than 20 posts sends one
   `thread_state` per old thread instead and nothing to the target thread. On `thread_state` (thread hidden,
   deleted or merged away) a live page re-fetches every post it shows through the same pinned batch.
+  On `thread_state` and `thread_move` (1.2.7) realtime.js also re-checks the thread channel's token after a
+  random 0-4 s (spread over the viewers): the token route refuses it to a viewer who lost the thread, and the
+  client unsubscribes, instead of keeping signals until the token expired (up to 15 minutes).
   The target thread of a merge or of a large move gets no signal: its viewers see those posts on their
   next load.
 - **Messenger-like DMs on the core conversation system.** No new tables and no data import.
@@ -717,7 +733,8 @@ client publications (`Publication.info.conn_info`) and presence entries (`Client
     (personal-channel event `dm_new`, published when the member's `xf_conversation_user` row is inserted
     or gets a new `last_message_id`), inserts or moves the row.
   - **Read receipts:** "Seen" under the last own message, from `dm_read` events: recipients'
-    `last_read_date` is at least the message date. Option `ussAccLiveDmSeen` (default on).
+    `last_read_date` is at least the message date. Option `ussAccLiveDmSeen` (default on). A recipient
+    who hides their online status (`visible` = 0) neither publishes `dm_read` nor counts for "Seen" (1.2.7).
   - Message deletion and conversation search are out of scope (XF has no per-message delete; would need
     data changes).
 - **Messenger: a two-pane, Telegram-like layout** (option `ussAccMessenger`, default on when realtime is
@@ -902,7 +919,7 @@ rules: signals only, HTML per viewer, members-only tokens, zero cost on pages wi
 | D12 | Banned members see a ban notice instead of the shoutbox, get no tokens, and every action replies 403 `{banned: true}`. | Siropu parity. |
 | D13 | Guests: no access by default.  If granted `view`, guests read by polling only (2× interval), no tokens, no composer, PHP rate-limited per IP hash; their HTML is identical for every guest. | Guest pages stay cacheable and cheap. |
 | D14 | Feature gate `ussAccEnabled AND ussAccShoutbox`; live delivery also needs `Config::$shoutbox` (realtime enabled AND `ussAccShoutboxLive`). | Each feature has its own switch. |
-| D15 | Siropu import is CLI only (`php cmd.php uss-acc:shoutbox-import`); each part runs once (registry marker); no-op without Siropu's table. | Shell access; lean; no web-triggered bulk writes. |
+| D15 | (1.2.0-1.2.6: a CLI Siropu import; removed in 1.2.7, not needed by the owner.) | Lean. |
 | D16 | Room revision `rev` (XF cache key `uss_acc_shout_rev`, bumped after commit) lets an unchanged sync reply `{same: true}` with zero queries and no render. | Boot syncs and polls become one cache read. |
 | D17 | Requests that return a window carry a client sequence number; an older reply is discarded entirely. | A slow sync can never undo a newer post or edit (no vanishing own shout). |
 | D18 | Built as four work packages with zero file overlap: server PHP + `_data` (except templates), client JS, templates + LESS, Messenger restyle + docs. | Parallel build; the template and phrase files each have one owner. |
@@ -1012,8 +1029,8 @@ All shoutbox data reaches the browser through `POST shouts/sync`, `shouts/post` 
 Every reply of `ShoutController` sends `Cache-control: private, no-store, max-age=0`.  Rate limits
 (`Realtime\RateLimit::retryAfter`, the body of the old `LiveController::ussAccRateLimited`, same keys):
 sync per member `max(120, 2 × ussAccLiveFetchPerMinute)` per minute (0 = no cap when that option is 0),
-per guest IP hash 30; react / edit / delete POSTs 20 per minute unless the visitor has `editAny`,
-`deleteAny` or `prune`; posting uses the flood check.
+per guest IP hash 30; post / react / edit / delete POSTs 20 per minute together (posts counted since 1.2.7)
+unless the visitor has `editAny`, `deleteAny` or `prune`; posting also uses the flood check.
 
 ### Events
 
@@ -1027,7 +1044,7 @@ Publishing happens only when `Config::get()->shoutbox && canPublish()`.
 | `shout_del` | `{t, id}` | `Shout::_postDelete` |
 | `shout_trim` | `{t, upTo}` | `ShoutRepository::purge()` (cron) |
 | `shout_prune` | `{t, upTo}` | `ShoutRepository::prune()` (`/prune`) |
-| `shout_resync` | `{t}` | `ShoutRepository::deleteByUser()` (spam clean-up), the Siropu import |
+| `shout_resync` | `{t}` | `ShoutRepository::deleteByUser()` (spam clean-up) |
 | (server unsubscribe of main + twin) | — | `ShoutBan` save while active (`Publisher::queueUnsubscribe`) |
 | `typing` (twin) | `{t:'typing'}` from the browser; `meta.info = {u, n, …}` from the token | members who may post (rt throttles to 4 s) |
 

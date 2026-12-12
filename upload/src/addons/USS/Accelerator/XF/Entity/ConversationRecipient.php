@@ -12,7 +12,8 @@ use USS\Accelerator\Realtime\Publisher;
  * recipient with save(false, false) inside their own transaction), so _postSave sees every change.
  * Marking unread (last_read_date = 0) is not published: "Seen" never goes backwards on screen.
  *
- * Only with ussAccLiveDm and ussAccLiveDmSeen.  Every subscriber of the channel is a current recipient
+ * Only with ussAccLiveDm and ussAccLiveDmSeen.  A member who hides their online status ('visible' off) is never shown
+ * as having seen anything (1.2.7).  Every subscriber of the channel is a current recipient
  * (Tokens::dm), so read state is shown to the conversation's own participants only.
  */
 class ConversationRecipient extends XFCP_ConversationRecipient
@@ -43,6 +44,9 @@ class ConversationRecipient extends XFCP_ConversationRecipient
 				|| !$userId
 				|| $lastRead <= (int) $this->getExistingValue('last_read_date')
 				|| $this->recipient_state !== 'active'
+				// hidden online status: no "Seen" (ConversationRecipient has User; one query only when it publishes)
+				|| !$this->User
+				|| !$this->User->visible
 			)
 			{
 				return;

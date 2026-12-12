@@ -4,7 +4,6 @@ namespace USS\Accelerator;
 
 use USS\Accelerator\Realtime\Config;
 use USS\Accelerator\Repository\ShoutBanRepository;
-use USS\Accelerator\Service\Shout\SiropuImportService;
 use USS\Accelerator\Spa\Frame;
 use XF\AddOn\AbstractSetup;
 use XF\AddOn\StepRunnerInstallTrait;
@@ -27,13 +26,19 @@ use XF\Job\PermissionRebuild;
  */
 class Setup extends AbstractSetup
 {
+	/** the removed Siropu importer's registry key (1.2.0-1.2.6), deleted on upgrade and uninstall */
+	private const string LEGACY_IMPORT_REGISTRY_KEY = 'ussAccShoutImport';
+
 	use StepRunnerInstallTrait;
 	use StepRunnerUpgradeTrait;
 	use StepRunnerUninstallTrait;
 
 	public function installStep1(): void
 	{
-		$this->bumpRenderEpoch();
+		// not through bumpRenderEpoch(): a missing epoch row would make every request query
+		// xf_data_registry for it (the registry caches only rows it finds), so an install that cannot
+		// write it must fail visibly
+		RenderCache::bumpEpoch();
 		$this->resetFrameRegion();
 	}
 
@@ -86,6 +91,21 @@ class Setup extends AbstractSetup
 		$this->applyShoutboxPruneDefault();
 	}
 
+	/**
+	 * 1.2.7 removed the Siropu Shoutbox importer: its record of finished parts is no longer read.
+	 */
+	public function upgrade1020770Step1(): void
+	{
+		try
+		{
+			$this->app->registry()->delete(self::LEGACY_IMPORT_REGISTRY_KEY);
+		}
+		catch (\Throwable $e)
+		{
+			\XF::logException($e, false, 'USS Accelerator: ');
+		}
+	}
+
 	public function uninstallStep1(): void
 	{
 		try
@@ -95,7 +115,7 @@ class Setup extends AbstractSetup
 				Frame::REGISTRY_KEY,
 				Config::SECRET_LOG_REGISTRY_KEY,
 				ShoutBanRepository::REGISTRY_KEY,
-				SiropuImportService::REGISTRY_KEY,
+				self::LEGACY_IMPORT_REGISTRY_KEY,
 			]);
 			$this->deleteLegacySimpleCache();
 		}
@@ -126,8 +146,8 @@ class Setup extends AbstractSetup
 			$this->uninstallContentTypeData(['uss_acc_shout']);
 			$this->db()->delete(
 				'xf_moderator_log',
-				'content_type = ? AND action IN (?, ?)',
-				['user', 'uss_acc_shout_ban', 'uss_acc_shout_unban']
+				'content_type = ? AND action IN (?, ?, ?)',
+				['user', 'uss_acc_shout_ban', 'uss_acc_shout_unban', 'uss_acc_shout_prune']
 			);
 		}
 		catch (\Throwable $e)
@@ -213,7 +233,7 @@ class Setup extends AbstractSetup
 	/**
 	 * Default shoutbox permissions, copied from the closest core permissions of every user group and
 	 * every per-user entry (so per-user moderators are covered), only while no ussAccShoutbox entry
-	 * exists (a re-run or an upgrade after an import never overwrites the admin's choices).  Guests get
+	 * exists (a re-run or an upgrade never overwrites the admin's choices).  Guests get
 	 * none (they hold general.viewNode): an admin may grant them `view` (read-only polling).
 	 */
 	protected function applyShoutboxDefaults(): void
@@ -254,7 +274,7 @@ class Setup extends AbstractSetup
 
 	/**
 	 * Give the new `prune` permission the same groups and members as `ussAccShoutbox.deleteAny`,
-	 * but only while no shoutbox group-level `prune` entry exists (an administrator's later choices
+	 * but only while no shoutbox `prune` entry exists for any group or member (an administrator's later choices
 	 * are never overwritten).  Core's `general.banUser` is often user-level only, so deleteAny is the
 	 * source that also covers the moderator group.
 	 */
@@ -265,9 +285,7 @@ class Setup extends AbstractSetup
 			$db = $this->db();
 			if ($db->fetchOne(
 				"SELECT 1 FROM xf_permission_entry
-					WHERE permission_group_id = 'ussAccShoutbox' AND permission_id = 'prune'
-						AND user_group_id = ? AND user_id = 0 LIMIT 1",
-				[4]
+					WHERE permission_group_id = 'ussAccShoutbox' AND permission_id = 'prune' LIMIT 1"
 			))
 			{
 				return;

@@ -71,7 +71,13 @@ class ShoutBanRepository extends Repository
 		}
 
 		// always stored, also when empty: a missing key would be re-read from MySQL on every request
-		$this->app()->registry()->set(self::REGISTRY_KEY, $bans);
+		// (written only when it changed: the cron runs this every 15 minutes, a DB and cache write each time)
+		$registry = $this->app()->registry();
+		$current = $registry->get(self::REGISTRY_KEY);
+		if (!is_array($current) || $current != $bans)
+		{
+			$registry->set(self::REGISTRY_KEY, $bans);
+		}
 
 		return $bans;
 	}

@@ -758,14 +758,20 @@ class MessengerController extends AbstractController
 
 		if ($recipients === null)
 		{
-			$recipients = $conversation->Recipients;
+			// with User: hidden members (below) cost no query each
+			$recipients = $this->finder(\XF\Entity\ConversationRecipient::class)
+				->where('conversation_id', $conversation->conversation_id)
+				->with('User')
+				->fetch();
 		}
 
 		$visitorId = (int) \XF::visitor()->user_id;
 		$seen = 0;
 		foreach ($recipients AS $recipient)
 		{
-			if ((int) $recipient->user_id !== $visitorId && $recipient->recipient_state === 'active')
+			if ((int) $recipient->user_id !== $visitorId && $recipient->recipient_state === 'active'
+				// a member who hides their online status shows no "Seen" (core shows no read times at all)
+				&& $recipient->User && $recipient->User->visible)
 			{
 				$seen = max($seen, (int) $recipient->last_read_date);
 			}

@@ -180,6 +180,34 @@ final class Publisher
 	}
 
 	/**
+	 * Queue `thread_move` (1.2.7): the thread moved to another forum.  Viewers' clients re-check their
+	 * token for it at once (the token route refuses one they may no longer see, and the channel is
+	 * dropped), instead of keeping post signals, typing and presence until the token expires.  The posts
+	 * shown are not re-fetched (a move changes no post).  A client that ignores it is bounded by the
+	 * token TTL (Centrifugo OSS cannot revoke a token).
+	 */
+	public static function queueThreadMove(int $threadId): void
+	{
+		try
+		{
+			$config = Config::get();
+			if (!$config->liveThreads || $threadId <= 0 || !self::isPublishable($config))
+			{
+				return;
+			}
+
+			self::add('thread_move:' . $threadId, $config->threadChannel($threadId), [
+				't' => 'thread_move',
+				'thread_id' => $threadId,
+			]);
+		}
+		catch (\Throwable $e)
+		{
+			self::logFailure($e);
+		}
+	}
+
+	/**
 	 * Queue one signal (1.1.0 live events).  The caller has checked the feature option; $data must hold
 	 * ids and dates only, never content: every viewer fetches HTML with their own permissions.
 	 * $key coalesces repeated changes of one item within the request (the last call wins and moves to

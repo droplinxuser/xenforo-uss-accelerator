@@ -242,8 +242,10 @@ final class Tokens
 			'channel' => $channel,
 			'iat' => $now,
 			'exp' => $exp,
+			// nothing reads presence on a forum channel: off, so a token holder cannot list who has the forum's
+			// thread list open (core's "current visitors" is permission-gated)
+			'override' => ['presence' => ['value' => false]],
 		];
-		$claims += self::presenceOverride($user, $config);
 		if ($config->audience !== '')
 		{
 			$claims['aud'] = $config->audience;
@@ -330,7 +332,8 @@ final class Tokens
 			'channel' => $channel,
 			'token' => Jwt::hs256($claims, $config->secret),
 			'exp' => $exp,
-			// closed conversation / no 'reply' permission: no publish grant (and so no typing display)
+			// closed conversation or a member who may not reply (ConversationMaster::canReply): no publish grant
+			// (and so no typing display)
 			'typing' => ($config->typing && $master instanceof ConversationMaster && $master->canReply())
 				? self::typingToken($channel, $claims, $config) : null,
 		];

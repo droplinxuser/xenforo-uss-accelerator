@@ -5,6 +5,7 @@ namespace USS\Accelerator\Pub\Controller;
 use USS\Accelerator\Defer;
 use USS\Accelerator\Realtime\Config;
 use USS\Accelerator\Realtime\RateLimit;
+use USS\Accelerator\RenderCache;
 use XF\ControllerPlugin\ThreadPlugin;
 use XF\Entity\ConversationMaster;
 use XF\Entity\ConversationMessage;
@@ -68,6 +69,9 @@ class LiveController extends AbstractController
 
 	/** post ids per post catch-up reply (ids only, no HTML) */
 	private const int POSTS_AFTER_MAX = 50;
+
+	/** seconds: a live read mark this soon after the last one skips core's forum-read check */
+	private const int READ_FORUM_GAP = 60;
 
 	public function actionPost(ParameterBag $params)
 	{
@@ -149,6 +153,8 @@ class LiveController extends AbstractController
 		{
 			$reply = $this->view('USS\Accelerator:Live\Post', 'post_edit_new_post', $viewParams);
 		}
+		// the body from the render cache: a live post is fetched by every viewer of the thread
+		RenderCache::recordReply($reply);
 		$reply->setJsonParams([
 			'post_id' => (int) $post->post_id,
 			'message_state' => (string) $post->message_state,
@@ -281,8 +287,25 @@ class LiveController extends AbstractController
 			{
 				$marked = true;
 				$threadRepo = $this->repository(ThreadRepository::class);
-				Defer::push(static function () use ($threadRepo, $thread, $newest)
+				// core's full mark also counts the forum's unread threads (to mark the forum read) whenever the
+				// new post is the thread's last: a COUNT per viewer per post on a busy thread.  A viewer who was
+				// marked read within READ_FORUM_GAP only moves the thread's own row; the forum check runs again
+				// on the next mark after a quieter gap, or the next page view.
+				$quick = $readDate > 0 && $newest - $readDate < self::READ_FORUM_GAP;
+				$userId = (int) \XF::visitor()->user_id;
+				$threadId = (int) $thread->thread_id;
+				$db = $this->app()->db();
+				Defer::push(static function () use ($threadRepo, $thread, $newest, $quick, $userId, $threadId, $db)
 				{
+					if ($quick && $db->update(
+						'xf_thread_read',
+						['thread_read_date' => $newest],
+						'user_id = ? AND thread_id = ? AND thread_read_date < ?',
+						[$userId, $threadId, $newest]
+					))
+					{
+						return;
+					}
 					$threadRepo->markThreadReadByVisitor($thread, $newest);
 				});
 			}
@@ -297,6 +320,7 @@ class LiveController extends AbstractController
 		];
 
 		$reply = $this->view('USS\Accelerator:Live\Posts', 'uss_acc_live_posts', $viewParams);
+		RenderCache::recordReply($reply);
 		$reply->setJsonParams([
 			'post_ids' => array_map('intval', array_keys($posts)),
 			'gone' => $gone,
@@ -463,6 +487,7 @@ class LiveController extends AbstractController
 			'full',
 			'Conversation',
 			'Conversation.Users|' . $userId,
+			'Conversation.Users|' . $userId . '.Recipient', // mark_read reads it (one join, no lazy query)
 		]);
 
 		// ConversationMessage::canView() = member + ConversationMaster::canView() = the visitor has a

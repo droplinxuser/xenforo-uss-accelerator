@@ -63,6 +63,7 @@
 	const SAFETY_MS = 120000 // live, visible, no sync for 2 min -> one sync (±20 %)
 	const IDLE_MS = 600000 // poll mode: no keydown / pointerdown / scroll for 10 min -> paused
 	const TOMB_MAX = 500
+	const STALE_MAX = 60 // aged-out shouts kept (dimmed) while the reader is scrolled up; older ones above the view go
 	const TYPING_SHOW_MS = 6000
 	const BOTTOM_SLACK = 48 // px from the bottom that still counts as "at the bottom"
 	const BACKOFF_MIN_MS = 5000
@@ -432,13 +433,11 @@
 			this.syncRev = false // a boot / attach / visibility / poll / safety sync asked for this timer
 			this.syncSignal = false // a signal / follow-up sync asked for it too: no rev
 			this.lastSyncAt = 0
-			this.lastEventAt = 0
 			this.lastActivity = now()
 			this.nextAllowedAt = 0
 			this.backoff = 0
 			this.fails = 0
 			this.wasConnected = false
-			this.downSince = 0
 			this.minGap = 1500
 			this.offs = []
 			this.docOffs = []
@@ -1077,7 +1076,6 @@
 			{
 				return
 			}
-			this.lastEventAt = now()
 			const id = toInt(d.id)
 			switch (type)
 			{
@@ -1088,7 +1086,7 @@
 						return
 					}
 					// this tab's own post is in flight: its reply carries the whole window anyway
-					if (toInt(d.u) && toInt(d.u) === toInt(this.cfg && this.cfg.uid) && this.writing())
+					if (toInt(d.u) && toInt(d.u) === toInt(this.cfg && this.cfg.uid) && this.inflight && this.inflight.kind === 'post')
 					{
 						return
 					}
@@ -1177,10 +1175,6 @@
 			const connected = !!d.connected
 			if (!connected)
 			{
-				if (this.wasConnected || !this.downSince)
-				{
-					this.downSince = now()
-				}
 				if (this.mode === 'live' && !this.timers.down)
 				{
 					this.setTimer('down', DOWN_TO_POLL_MS, () =>
@@ -1196,7 +1190,6 @@
 			else if (!this.wasConnected || this.mode === 'poll')
 			{
 				this.clearTimer('down')
-				this.downSince = 0
 				const rt = rtApi()
 				if ((this.mode === 'poll' || this.mode === 'paused') && this.cfg && this.cfg.rt && rt && this.channel)
 				{
@@ -1229,7 +1222,6 @@
 			{
 				return
 			}
-			this.lastEventAt = now()
 			this.typers.set(u, { name: typeof info.n === 'string' ? info.n : '', until: now() + TYPING_SHOW_MS })
 			this.renderTyping()
 		}
@@ -1735,6 +1727,12 @@
 			}
 
 			const views = Array.from(this.views).filter(v => !v.destroyed)
+			if (!views.length)
+			{
+				// released during an SPA hop: the next view syncs afresh; nothing here may advance lastId
+				this.pending.sync = true
+				return true
+			}
 			const items = parsed.nodes.filter(n => n.matches && n.matches('li.js-ussShout'))
 			const uid = toInt(this.cfg && this.cfg.uid)
 			const lastId = this.lastId
@@ -1925,6 +1923,7 @@
 			this.menusReady = { smilies: false, gifs: false }
 			this.gifTimer = 0
 			this.gifObservers = []
+			this.gifMoreIo = null
 		}
 
 		$ (sel)
@@ -2043,6 +2042,7 @@
 			}
 			this.observers = []
 			this.gifObservers = []
+			this.gifMoreIo = null
 			for (const ctrl of this.aborts)
 			{
 				ctrl.abort()
@@ -2532,7 +2532,7 @@
 		deepLink ()
 		{
 			const m = /^#shout-(\d+)$/.exec(window.location.hash || '')
-			if (!m)
+			if (!m || this.mode !== 'page')
 			{
 				this.deepLinkDone = true
 				return
@@ -2607,7 +2607,31 @@
 					li.classList.add('is-stale')
 				}
 			}
+			this.trimStale(gone)
 			removeNodes(gone)
+		}
+
+		/**
+		 * A reader who stays scrolled up in a busy room would otherwise keep every aged-out shout: past
+		 * STALE_MAX, the oldest ones wholly above the visible part of the list are dropped (the anchor
+		 * restore in mutate keeps the view still).
+		 */
+		trimStale (gone)
+		{
+			const stale = this.items().filter(li => li.classList.contains('is-stale') && !gone.includes(li))
+			if (stale.length <= STALE_MAX)
+			{
+				return
+			}
+			const top = this.scroll.getBoundingClientRect().top
+			for (const li of stale.slice(0, stale.length - STALE_MAX))
+			{
+				if (li.getBoundingClientRect().bottom > top)
+				{
+					break
+				}
+				gone.push(li)
+			}
 		}
 
 		/**
@@ -3704,10 +3728,9 @@
 				this.scrollToBottom(false)
 				return
 			}
-			if (!this.input.value)
-			{
-				this.setInput(text)
-			}
+			// the text is never lost: anything typed since goes after it
+			const typed = this.input.value
+			this.setInput(typed ? text + ' ' + typed : text)
 			if (r && r.error)
 			{
 				this.notice(r.error)
@@ -4203,6 +4226,7 @@
 				o.disconnect()
 			}
 			this.gifObservers = []
+			this.gifMoreIo = null
 			const swap = (img, on) =>
 			{
 				if (!!img.dataset.loaded === on)
@@ -4245,6 +4269,7 @@
 			{
 				moreIo.observe(more)
 			}
+			this.gifMoreIo = moreIo
 			this.gifObservers.push(gifIo, moreIo)
 		}
 
@@ -4260,6 +4285,10 @@
 			const data = res && res.data
 			if (!data || !data.html || !target.isConnected)
 			{
+				// a failed load: let the observer try again a little later (not at once, which would loop)
+				delete target.dataset.loading
+				const io = this.gifMoreIo
+				setTimeout(() => { if (target.isConnected && io === this.gifMoreIo && !this.destroyed) io.observe(target) }, 3000)
 				return
 			}
 			const parsed = await parseHtml(data.html)

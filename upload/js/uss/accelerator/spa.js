@@ -626,6 +626,34 @@
 		/** Runs fn after the next paint (a frame callback, then a task), so it reads a settled layout. */
 		const afterPaint = fn => requestAnimationFrame(() => setTimeout(fn, 0))
 
+		/**
+		 * Moves keyboard / screen reader focus to el without scrolling.  An element that is not focusable
+		 * gets tabindex -1 and data-uss-spa-focus (no focus ring after keyboard input, uss_acc_compat.less).
+		 */
+		const focusQuiet = el =>
+		{
+			if (!el)
+			{
+				return
+			}
+			if (!el.hasAttribute('tabindex') && !el.matches('a[href], button, input, select, textarea'))
+			{
+				el.setAttribute('tabindex', '-1')
+				el.setAttribute('data-uss-spa-focus', '')
+			}
+			try
+			{
+				el.focus({ preventScroll: true })
+			}
+			catch (e)
+			{
+				// ignore
+			}
+		}
+
+		/** The post (or other block) a hash target belongs to: where keyboard focus goes after a jump. */
+		const focusTarget = anchor => anchor.closest('.message, .block-row, article') || anchor
+
 		const toUrl = href =>
 		{
 			try
@@ -1083,10 +1111,10 @@
 			warms.clear()
 		}
 
-		// the add-on's own POSTs that change no page: the realtime token refresh and the live alert
-		// render; the live post / direct-message renders change a page only when the server answers
-		// mark_read (it marked the thread or conversation read)
-		const READ_ONLY_POST = /uss-acc\/(?:realtime-token|live\/alert)(?:[/?&]|$)/
+		// the add-on's own POSTs that change no page: the realtime token refresh, the live alert
+		// render and the shoutbox sync (it only reads the room); the live post / direct-message
+		// renders change a page only when the server answers mark_read (it marked the thread or conversation read)
+		const READ_ONLY_POST = /(?:uss-acc\/(?:realtime-token|live\/alert)|(?:^|[/?])shouts\/sync)(?:[/?&]|$)/
 		const LIVE_RENDER_POST = /uss-acc\/live\/(?:post|dm-message)(?:[/?&]|$)/
 
 		/**
@@ -1117,6 +1145,80 @@
 			}
 
 			clearCache()
+		}
+
+		// ################################ editor height hold ################################
+
+		/*
+		 * XF.activate() hides an editor's textarea and puts Froala's empty box before it at once, but
+		 * Froala fills the box a frame or two later (editor:init). On a full load that happens before
+		 * the first paint; after a swap the page paints in between: the reply box collapses for a frame
+		 * (and the margin of what follows it collapses through its parent), then grows, and everything
+		 * below it jumps. The new box is held at the height the same editor's box had at its last init
+		 * (learnt from every editor:init, the full load included), else at the textarea's height, until
+		 * its own editor:init.
+		 */
+		const EDITOR_HOLD_MAX = 3000
+		const editorHeights = new Map()
+		const editorHolds = new WeakMap()
+		const editorKey = ta => ta.name + '|' + (ta.getAttribute('data-min-height') || '') + '|' + ta.parentElement.className + '|' + Math.round(ta.parentElement.clientWidth)
+
+		const releaseEditorHold = box =>
+		{
+			if (editorHolds.has(box))
+			{
+				clearTimeout(editorHolds.get(box))
+				editorHolds.delete(box)
+				box.style.minHeight = ''
+			}
+		}
+
+		document.addEventListener('editor:init', e =>
+		{
+			const ta = e.target
+			const box = ta instanceof HTMLTextAreaElement && ta.parentElement ? ta.previousElementSibling : null
+			if (!box)
+			{
+				return
+			}
+			requestAnimationFrame(() =>
+			{
+				releaseEditorHold(box)
+				const body = box.querySelector('.fr-element')
+				// a restored draft makes the box taller than the next empty one
+				if (box.isConnected && body && !body.textContent.trim())
+				{
+					editorHeights.set(editorKey(ta), box.getBoundingClientRect().height)
+				}
+			})
+		}, true)
+
+		/**
+		 * Before activation: the editors in `nodes` with the height each box will need. Returns the
+		 * function that, after activation, holds the boxes Froala has put in place but not yet filled.
+		 */
+		const holdEditors = nodes =>
+		{
+			const found = []
+			nodes.forEach(node =>
+			{
+				selfAndDescendants(node, 'textarea[data-xf-init~="editor"]').forEach(ta =>
+				{
+					if (ta.parentElement && !XF.toBoolean(ta.getAttribute('data-deferred')))
+					{
+						found.push([ta, ta.previousElementSibling, editorHeights.get(editorKey(ta)) || ta.getBoundingClientRect().height])
+					}
+				})
+			})
+			return () => found.forEach(([ta, before, height]) =>
+			{
+				const box = ta.previousElementSibling
+				if (box && box !== before && height > 0 && !box.classList.contains('fr-box') && !editorHolds.has(box))
+				{
+					box.style.minHeight = height + 'px'
+					editorHolds.set(box, setTimeout(() => releaseEditorHold(box), EDITOR_HOLD_MAX))
+				}
+			})
 		}
 
 		// ################################ navigation ################################
@@ -3125,6 +3227,10 @@
 			let stopped = false
 			let observer = null
 			let timer = null
+			// a scrollbar drag sends no mousedown in some browsers (Firefox): a scroll well away from the
+			// position last applied, with no layout change just before it, is the reader's and ends the hold
+			let lastY = -1
+			let layoutAt = 0
 
 			const apply = () =>
 			{
@@ -3137,7 +3243,9 @@
 					stop()
 					return
 				}
+				layoutAt = Date.now()
 				restoreScroll(options)
+				lastY = window.scrollY
 			}
 
 			const stop = () =>
@@ -3153,6 +3261,7 @@
 					observer.disconnect()
 				}
 				inputs.forEach(name => window.removeEventListener(name, stop, true))
+				window.removeEventListener('scroll', onHoldScroll)
 				document.body.removeEventListener('xf:layout', apply)
 				window.removeEventListener('load', onLoad)
 			}
@@ -3168,7 +3277,18 @@
 				}
 			}
 
+			// checked a frame later: scroll events run before resize observers in a frame, so a layout
+			// shift has been re-applied (lastY updated) by then and only the reader's own scroll remains
+			const onHoldScroll = () => requestAnimationFrame(() =>
+			{
+				if (!stopped && lastY >= 0 && Date.now() - layoutAt > 150 && Math.abs(window.scrollY - lastY) > 40)
+				{
+					stop()
+				}
+			})
+
 			inputs.forEach(name => window.addEventListener(name, stop, { capture: true, passive: true }))
+			window.addEventListener('scroll', onHoldScroll, { passive: true })
 			document.body.addEventListener('xf:layout', apply)
 			if (typeof ResizeObserver === 'function')
 			{
@@ -3580,23 +3700,12 @@
 			{
 				const heading = document.querySelector('.p-body-header .p-title-value')
 					|| (pageBody() ? pageBody().querySelector('h1') : null)
-				if (heading)
-				{
-					if (!heading.hasAttribute('tabindex'))
-					{
-						heading.setAttribute('tabindex', '-1')
-						// the heading is not a control: no focus ring after keyboard input (uss_acc_compat.less)
-						heading.setAttribute('data-uss-spa-focus', '')
-					}
-					try
-					{
-						heading.focus({ preventScroll: true })
-					}
-					catch (e)
-					{
-						// ignore
-					}
-				}
+				focusQuiet(heading)
+			}
+			else if (anchor && (mode !== 'pop' || !active || active === document.body || !active.isConnected))
+			{
+				// a jump to a post: focus goes there, so the next Tab continues from it, not the page top
+				focusQuiet(focusTarget(anchor))
 			}
 
 			// like XF core: take this page's element now, click it only while this page is still shown
@@ -3868,6 +3977,7 @@
 										onComplete(true)
 									})
 
+									const holdBoxes = holdEditors(newNodes)
 									newNodes.forEach(node =>
 									{
 										if (node.nodeType === 1)
@@ -3875,6 +3985,7 @@
 											XF.activate(node)
 										}
 									})
+									holdBoxes()
 
 									fire('uss-acc:loaded', { url: window.location.href, nodes: newNodes.slice() })
 									afterSwap(json, url, mode, options, fromCache, newNodes, previousCounter, previousUrl, placed)
@@ -3999,6 +4110,7 @@
 			}
 
 			anchor.scrollIntoView()
+			focusQuiet(focusTarget(anchor))
 		}
 
 		const onClick = e =>
@@ -4228,6 +4340,7 @@
 				if (anchor)
 				{
 					anchor.scrollIntoView()
+					focusQuiet(focusTarget(anchor))
 				}
 				else if (isOwn && (typeof state.scrollY === 'number' || state.anchor))
 				{

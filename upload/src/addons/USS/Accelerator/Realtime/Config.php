@@ -145,7 +145,7 @@ final class Config
 			$c->apiUrl = rtrim($pick('apiUrl', 'ussAccRealtimeApiUrl'), '/');
 			if ($c->apiUrl !== '' && !self::isSafeApiUrl($c->apiUrl))
 			{
-				$c->apiUrlError = 'Realtime: the Centrifugo API URL must be http:// on 127.0.0.1, ::1 or localhost, or https://; publishing is off';
+				$c->apiUrlError = 'Realtime: the Centrifugo API URL must be http:// on 127.0.0.1, ::1 or localhost, or https://, with no user:password@; publishing is off';
 			}
 			else
 			{
@@ -279,6 +279,12 @@ final class Config
 	{
 		$parts = parse_url($url);
 		if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host']))
+		{
+			return false;
+		}
+		// no user:password@ part: the key goes in a header, and with one the localhost pin below would not
+		// match (the name would go through the resolver)
+		if (isset($parts['user']) || isset($parts['pass']))
 		{
 			return false;
 		}

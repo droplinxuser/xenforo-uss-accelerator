@@ -1,5 +1,67 @@
 # Changelog
 
+## 1.2.7 (2026-12-12)
+
+From a full audit of 1.2.6 (server core, realtime, shoutbox, the four scripts), each finding checked
+against XenForo 2.3.14.
+
+Removed:
+- The Siropu Shoutbox importer (`php cmd.php uss-acc:shoutbox-import`). Its record of finished parts
+  is deleted on upgrade.
+
+Security and privacy:
+- Live threads: a thread moved to another forum sends `thread_move`, and `thread_state` (hidden,
+  deleted, merged) now does the same extra step: viewers' browsers re-check their token for the thread
+  within a few seconds, so a member who may not see the new forum is dropped at once instead of
+  receiving post signals, typing and presence until the token expired (up to 15 minutes). Moderated
+  threads merged into another now signal their viewers too.
+- Forum channels (live forum activity) no longer offer presence: nothing used it, and a token holder
+  could list who had the forum's thread list open.
+- "Seen" in direct messages is not shown for a member who hides their online status.
+- The Centrifugo API URL may not carry `user:password@` (the `localhost` pin did not apply to it).
+
+Fixes:
+- SPA: the reply box no longer jumps after a page change. Froala fills its box a frame after the
+  new page paints, so the box collapsed and grew back, and the page below it jumped about 80 px
+  (CLS 0.025 per visit to a thread). The box is now held at its final height until the editor is ready.
+- SPA: a shoutbox sync no longer empties the page cache and cancels hover prefetches: on any page with
+  the shoutbox widget, Back went to the server every time.
+- SPA: after a jump to a post ("Jump to new", a post link, Back/Forward to one), keyboard focus moves to
+  the post, so Tab continues from there instead of the page top. A scroll-position restore stops when
+  the reader drags the scrollbar (Firefox sends no mousedown for it).
+- Messenger: a message, edit or reaction that arrived while a chat was opening is fetched once it opens
+  (it stayed missing until the next event); a chat whose channel is first subscribed when it opens
+  catches up once. Two refreshes of one conversation row can no longer land out of order. A missed
+  catch-up of the member's own message (sent from another device) is retried. Closing a chat moves focus
+  to its row; Back after starting a conversation from inside a chat returns to the list.
+- Shoutbox: a sync reply that landed during an SPA page change no longer upsets the room's state (new
+  shouts lost their "new" marker, ids were re-requested). The member's own shout from another device
+  shows at once while this tab edits. A failed send keeps its text even if more was typed meanwhile.
+  GIF "load more" retries after a failed request. Sidebar widgets ignore `#shout-<id>` links (the
+  shoutbox page handles them). A reader scrolled up in a busy room keeps at most 60 aged-out shouts.
+- Shoutbox: a temporary ban "until" a date lasts to the end of that day (it ended at midnight before).
+  The prune page highlights the shoutbox navigation tab. Uninstall also removes prune moderator-log rows.
+- Uninstall leaves nothing behind: the add-on's own clean-up no longer re-creates the render-cache
+  epoch row it had just removed (pre-existing since 1.1.2).
+- "Viewing now": the avatar row is updated by member instead of rebuilt (no flicker on busy threads).
+- Upgrading from 1.1.x: post move and thread merge kept working only after the upgrade ran (the 1.1.x
+  class names are back as empty shims).
+
+Performance:
+- Post bodies use the render cache only on thread pages and in live post fetches (now batched, one
+  lookup); a new-posts widget, search or the approval queue paid one unbatched lookup per post and
+  filled the cache with entries nobody read again.
+- Shoutbox posts count against the per-member write cap (20 a minute, with edits and deletes;
+  moderators exempt): with the flood check off or bypassed, posting was unbounded.
+- Live post fetches on a busy thread: a viewer marked read within the last minute only moves the
+  thread's own read row; core's forum-wide unread count runs at most once a minute per viewer.
+- The shoutbox (page and widget) loads its 25 script phrases in one query instead of one each: the
+  `shouts/` page runs 7 queries instead of 31, and serves 12 % more requests per second.
+- Mention alerts: one permission query in all instead of one per mentioned member. The shoutbox cron
+  writes the ban map only when it changed. One lazy query fewer per live direct-message read mark.
+- A failed install now stops (the missing render-cache epoch made every request query the registry).
+  The 1.2.3 prune permission step never overwrites an existing `prune` entry of any group or member.
+
 ## 1.2.6 (2026-12-12)
 
 Messenger request cap (new option `ussAccMessengerPerMinute`, default 180):

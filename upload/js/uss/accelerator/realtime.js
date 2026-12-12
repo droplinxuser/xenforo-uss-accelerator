@@ -103,6 +103,7 @@
 	// typing received from one member on one channel more often than this is dropped before it is
 	// delivered or relayed to the other tabs (the sender throttle is 4 s, the display lasts 6 s)
 	const TYPING_RECV_MS = 2000
+	const RECHECK_SPREAD_MS = 4000 // thread_state / thread_move -> token re-check after a random 0..4 s
 	const PRESENCE_POLL_MS = 20000
 	// presence: counts (presence_stats) every round; the full list only for an audience up to this size
 	const PRESENCE_LIST_MAX = 50
@@ -117,7 +118,6 @@
 	const LIVE_JITTER_CAP_MS = 8000 // jitter ceiling at any audience size
 	const LIVE_POSTS_MAX = 20 // posts re-rendered per uss-acc/live/post request (server cap too)
 	const DM_AFTER_MAX = 20 // message ids per DM catch-up reply (LiveController::DM_AFTER_MAX)
-	const POSTS_AFTER_MAX = 50 // post ids per thread catch-up reply (LiveController::POSTS_AFTER_MAX)
 	// post_date / message_date are the request START (XF::$time), but events go out in COMMIT order: a
 	// reply whose request ran long can commit after a newer-dated one was shown.  A catch-up asks from
 	// this long before the newest date shown and skips the ids already on the page.
@@ -1156,6 +1156,42 @@
 		refreshTimer = setTimeout(refreshTokens, inMs)
 	}
 
+	// thread_state / thread_move (the thread was hidden, deleted, merged or moved): re-check the channel's
+	// token soon, so a viewer who may no longer see it is dropped (revokeChannel) instead of keeping its
+	// signals, typing and presence until the token expires.  Spread over RECHECK_SPREAD_MS: every viewer
+	// of the thread gets the same event.
+	const recheckChannels = new Set()
+	let recheckTimer = null
+	const recheckChannel = ch =>
+	{
+		recheckChannels.add(ch)
+		if (recheckTimer)
+		{
+			return
+		}
+		recheckTimer = setTimeout(() =>
+		{
+			recheckTimer = null
+			for (const c of recheckChannels)
+			{
+				if (desired.has(c))
+				{
+					subExpiresAt.set(c, 1) // the soonest to expire: renewed first, in the next batch
+				}
+			}
+			recheckChannels.clear()
+			clearTimeout(refreshTimer)
+			if (refreshing)
+			{
+				scheduleRefresh() // the running batch did not include them: due now
+			}
+			else
+			{
+				refreshTokens()
+			}
+		}, Math.floor(Math.random() * RECHECK_SPREAD_MS))
+	}
+
 	// refresh (connection) + sub_refresh (each thread / dm channel) in one batched frame
 	const refreshTokens = async () =>
 	{
@@ -1603,6 +1639,10 @@
 			typingSeenAt.set(key, t)
 		}
 
+		if (!ev.info && (ev.data.t === 'thread_state' || ev.data.t === 'thread_move') && desired.has(ch))
+		{
+			recheckChannel(ch)
+		}
 		deliver(ch, ev.data, ev.info)
 		if (mode === 'leader')
 		{
@@ -3602,7 +3642,8 @@
 
 			// viewers (presence), other members only, hidden-status entries never shown; an audience too big
 			// for the list shows its size only (presence_stats, this member not counted)
-			const viewers = (p.viewers || []).filter(v => v.u !== myUid && !v.h)
+			// sorted by member id: presence order follows Centrifugo's client ids, which would reshuffle the row
+			const viewers = (p.viewers || []).filter(v => v.u !== myUid && !v.h).sort((a, b) => a.u - b.u)
 			const crowd = !p.viewers && p.viewerCount > PRESENCE_LIST_MAX ? p.viewerCount - 1 : 0
 			const shown = crowd || viewers.length
 			const row = block.querySelector('.js-ussAccViewersRow') || block.querySelector('.js-ussAccViewers').parentNode
@@ -3612,11 +3653,41 @@
 			if (key !== p.viewersKey)
 			{
 				p.viewersKey = key
-				list.textContent = ''
+				// diffed by member: avatars (and their member tooltips) of viewers who stay are kept, so a
+				// join or leave on a busy thread changes one avatar instead of rebuilding the row
+				const old = new Map()
+				for (const li of Array.from(list.children))
+				{
+					old.set(li.getAttribute('data-uss-key'), li)
+				}
+				const added = []
+				let at = list.firstElementChild
 				for (const v of crowd ? [] : viewers.slice(0, VIEWERS_MAX))
 				{
-					list.appendChild(viewerItem(v))
+					const k = v.u + ':' + (v.a || (v.d ? v.d[2] : ''))
+					let li = old.get(k)
+					if (li)
+					{
+						old.delete(k)
+					}
+					else
+					{
+						li = viewerItem(v)
+						li.setAttribute('data-uss-key', k)
+						added.push(li)
+					}
+					if (li === at)
+					{
+						at = at.nextElementSibling
+					}
+					else
+					{
+						list.insertBefore(li, at)
+					}
 				}
+				const gone = Array.from(old.values())
+				gone.forEach(li => li.remove())
+				releaseOld(gone)
 				const extra = crowd || viewers.length - VIEWERS_MAX
 				const setMore = n =>
 				{
@@ -3628,7 +3699,7 @@
 				setMore(extra)
 				if (list.firstChild)
 				{
-					XF.activate(list)
+					added.forEach(li => XF.activate(li))
 					// the heap is one avatar high and wraps: avatars that do not fit move to the hidden second
 					// line instead of showing as a cut slice, and are counted in "N more"
 					requestAnimationFrame(() =>

@@ -120,6 +120,13 @@ class Perf
 			{
 				return;
 			}
+			// our own add-on row: uninstall marks it in progress after uninstallStep1 removed the epoch, and a
+			// bump would re-create it. Turning the add-on on still bumps (edits made while it was off were not
+			// seen); install and upgrade bump in Setup.
+			if ($entity instanceof \XF\Entity\AddOn && $entity->addon_id === 'USS/Accelerator' && !$entity->isChanged('active'))
+			{
+				return;
+			}
 
 			RenderCache::queueEpochBump();
 		}
@@ -136,9 +143,10 @@ class Perf
 	{
 		try
 		{
-			// uninstall: the last request deletes our own xf_addon row with our listeners still loaded; a bump
-			// here would re-create the registry key uninstallStep1 removed
-			if ($entity instanceof \XF\Entity\AddOn && $entity->addon_id === 'USS/Accelerator')
+			// uninstall: its data clean-up deletes our own xf_addon row, options, phrases, templates and routes
+			// with our listeners still loaded; a bump here would re-create the registry key uninstallStep1
+			// removed. An upgrade that drops one of our own rows is covered by postUpgrade's bump.
+			if ($entity->isValidColumn('addon_id') && $entity->get('addon_id') === 'USS/Accelerator')
 			{
 				return;
 			}

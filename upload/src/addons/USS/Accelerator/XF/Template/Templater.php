@@ -37,7 +37,7 @@ class Templater extends XFCP_Templater
 	{
 		if (
 			!(
-				($context === 'post' && $content instanceof Post)
+				($context === 'post' && $content instanceof Post && RenderCache::postsActive())
 				|| (
 					$context === 'conversation_message'
 					&& $content instanceof ConversationMessage

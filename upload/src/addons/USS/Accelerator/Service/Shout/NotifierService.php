@@ -60,7 +60,7 @@ class NotifierService extends AbstractService
 			return 0;
 		}
 
-		$users = $this->em()->findByIds(User::class, $ids, ['Profile', 'Option']);
+		$users = $this->em()->findByIds(User::class, $ids, ['Profile', 'Option', 'PermissionCombination']);
 		$alertRepo = $this->repository(UserAlertRepository::class);
 		$shout = $this->shout;
 		$sent = 0;

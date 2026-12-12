@@ -1,5 +1,53 @@
 # Benchmarks
 
+## 2026-12-12 — 1.2.7 vs 1.2.6 on a 20,000-member forum
+
+**Host and stack:** Xeon E-2236 test host, `mitigations=off`, clock pinned at 3.6 GHz for the run (restored afterwards), PHP 8.5, MariaDB 11.8, Valkey, XenForo 2.3.14 with XFMG and XFES, Centrifugo v6 on loopback. `ussAccSpa = all`, render cache on, every live feature on.
+
+**Forum:** a seeded board: 20,143 members, 8,680 threads, about 62,200 posts, 3,000 conversations, plus the 20-post plain and BB-code-heavy bench threads.
+
+**Method:** loopback HTTPS, `wrk -t4 -c100 -d10s` after a 2 s warm-up, gzip, member session cookie, canonical URLs, 3 rounds with the arm order rotated, medians with the range in brackets. The arms swap only the add-on's files on the same install and database:
+- **off**: the add-on disabled
+- **1.2.6**: the v1.2.6 tag's files
+- **1.2.7**: this release's files
+
+Before each arm a request had to return the logged-in member and the expected page; CPU and queries per request are measured as in the 1.2.5 run. 0 non-2xx responses in every run with the add-on on.
+
+| Tier | off req/s | 1.2.6 req/s | 1.2.7 req/s | 1.2.7 vs 1.2.6 |
+|---|---|---|---|---|
+| home (full page) | 437 (410–440) | 432 (401–437) | 434 (403–439) | +0.5 % |
+| plain thread | 284 (279–285) | 289 (286–291) | 291 (290–291) | +0.7 % |
+| heavy thread | 165 (163–166) | 276 (276–278) | 277 (275–278) | +0.4 % |
+| SPA home (frame) | 434 (406–439) | 482 (446–488) | 479 (450–484) | −0.6 % |
+| SPA heavy (frame) | 165 (165–166) | 293 (292–294) | 293 (291–295) | 0.0 % |
+
+| Tier | p50 ms (off / 1.2.6 / 1.2.7) | p99 ms (off / 1.2.6 / 1.2.7) | CPU ms per request | queries per request |
+|---|---|---|---|---|
+| home | 224 / 227 / 226 | 280 / 271 / 268 | 26.5 / 26.7 / 26.6 | 12.3 / 11.3 / 11.3 |
+| plain thread | 344 / 337 / 336 | 484 / 471 / 476 | 40.7 / 39.4 / 39.3 | 9.3 / 8.3 / 8.3 |
+| heavy thread | 574 / 352 / 351 | 934 / 480 / 483 | 70.8 / 41.1 / 41.0 | 9.6 / 8.3 / 8.3 |
+| SPA home | 226 / 204 / 205 | 271 / 241 / 246 | 26.3 / 23.8 / 23.9 | 12.3 / 11.3 / 11.2 |
+| SPA heavy | 576 / 333 / 333 | 911 / 465 / 463 | 70.8 / 38.9 / 38.8 | 9.5 / 8.3 / 8.3 |
+
+The first round of the home tiers was lower in every arm (the low ends of the ranges); the medians are the middle rounds and are not affected.
+
+**Shoutbox page (`shouts/`, 50 shouts in the room), measured separately after the phrase fix:** the shoutbox loaded its 25 script phrases one query each. Loading them in one query takes the page from 31.5 to 7.1 queries per request and from 443 (439–445) to 496 (482–497) req/s, +12 %, p50 221 → 199 ms. The same fix applies to every page with the shoutbox widget.
+
+**Shoutbox sync, a change that was measured and dropped:** a 1.2.7 draft took the shouts of a sync reply rendering 4 or more from the render cache. 50 syncs of 50 shouts each, 3 rounds: plain shouts 18.3 ms (1.2.6) vs 18.6 ms; BB-code shouts (mentions, links, bold, italics, smilies) 20.7 vs 21.0 ms. The cache lookup and write cost more than the render they save, so the release keeps 1.2.6's direct render.
+
+**Live load on the same host (1.2.7):** 100 members for 10 minutes: 76 HTTP members (9,685 requests: page views, replies, reactions, new threads, shouts) and 24 real browser tabs (watching the busy thread live, forum pages with the bar, and SPA navigation on desktop and phone). Request latency p50 22 ms, p95 73 ms, p99 87 ms, max 160 ms; peak load average 2.0; no XF errors and no layout shift in any tab. Every live thread viewer showed every new post in order, with no gaps or duplicates, until its page was full, then XF's "more posts" notice.
+
+**JavaScript (minified, bytes):**
+
+| File | 1.2.6 raw / gzip -9 / brotli 11 | 1.2.7 raw / gzip -9 / brotli 11 |
+|---|---|---|
+| spa.min.js | 41,464 / 14,578 / 13,199 | 42,890 / 15,071 / 13,655 |
+| realtime.min.js | 70,852 / 24,061 / 21,369 | 71,482 / 24,244 / 21,489 |
+| messenger.min.js | 42,475 / 12,670 / 11,347 | 43,273 / 12,920 / 11,574 |
+| shoutbox.min.js | 55,547 / 15,816 / 14,249 | 56,025 / 15,934 / 14,370 |
+
+spa.min.js grows by 456 bytes brotli: the editor box hold that removes the reply box jump after an SPA swap, and the focus handling after a post jump. The others grow by 120–230 bytes for the fixes listed in the CHANGELOG.
+
 ## 2026-12-12 — 1.2.5 vs 1.2.4, and the live forum bar's own cost
 
 **Host and stack:** Xeon E-2236 test host, `mitigations=off`, clock pinned at 3.6 GHz for the run (restored afterwards), PHP 8.5, MariaDB 11.8, Valkey, XenForo 2.3.14 with XFMG and XFES, Centrifugo v6 on loopback. `ussAccSpa = all`, render cache on, every live feature on.

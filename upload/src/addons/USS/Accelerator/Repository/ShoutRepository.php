@@ -467,6 +467,8 @@ class ShoutRepository extends Repository
 			$ignored = array_map('intval', array_keys($visitor->Profile->ignored ?? []));
 		}
 
+		// one query for all of them: rendering each right after \XF::phrase() loaded them one by one
+		$language->requirePhrases(array_keys(self::JS_PHRASES));
 		$phrases = [];
 		foreach (self::JS_PHRASES AS $key => $params)
 		{

@@ -1,6 +1,6 @@
 # USS Accelerator (XenForo 2.3 add-on)
 
-Add-on ID `USS/Accelerator`, version 1.2.6 (`1020670`). Requires XenForo 2.3.0+ (built and checked
+Add-on ID `USS/Accelerator`, version 1.2.7 (`1020770`). Requires XenForo 2.3.0+ (built and checked
 against the 2.3.14 sources) and PHP 8.5+ (8.6 is the rollback series and must also work).
 
 The add-on is built for the `setup.sh` stack: compiled nginx with the guest `fastcgi_cache`
@@ -22,6 +22,9 @@ describes the implementation in detail.
 > only after the [benchmark plan](#benchmark-plan) shows no tier losing req/s or p99 beyond noise on
 > the Intel test host (the AMD test host no longer exists). 1.2.5 also passed a live run on a public test
 > board with a real certificate: 12 members plus browser observers, and a big-forum run with 100+ members.
+> 1.2.7 came from a full code audit. It was tested on a 20,000-member seeded forum behind a public
+> name with a real certificate: the feature suite, regression probes for every fix, layout-shift
+> probes, and a 100-member crowd run. Upgrades from 1.0.0, 1.1.3 and 1.2.6 were tested too.
 
 ## Features
 
@@ -290,28 +293,9 @@ The defaults are copied (group and per-member entries) only when no shoutbox per
 an upgrade never overwrites permissions an administrator has changed. "Bypass flood check" and "Report
 content" are the core general permissions (`bypassFloodCheck`, `report`).
 
-**Importing from Siropu Shoutbox.** Run the importer from the board root while Siropu Shoutbox is still
-installed (before disabling or uninstalling it):
-
-```sh
-php cmd.php uss-acc:shoutbox-import --dry-run   # counts only, writes nothing
-php cmd.php uss-acc:shoutbox-import             # shouts, bans, permissions, widgets
-```
-
-| Part | What it copies |
-|---|---|
-| shouts | the newest shouts of Siropu's public room (room 0), at most `max(ussAccShoutboxKeep, ussAccShoutboxDisplay)` and within `ussAccShoutboxMaxAge`; only into an empty shoutbox. Likes are not imported. |
-| bans | active Siropu shoutbox bans (permanent or with an end date in the future); an existing native ban is never changed |
-| permissions | Siropu's group and member permissions: view, use → post, edit/delete own, edit/delete any, like → react, ban |
-| widgets | every Siropu shoutbox widget becomes a native one with the same key, positions and height, so page nodes with `<xf:widget key="…" />` keep working |
-
-Flags: `--dry-run`; `--no-shouts`, `--no-bans`, `--no-permissions`, `--no-widgets` skip a part;
-`--force=<part>` (repeatable: `shouts`, `bans`, `permissions`, `widgets`) runs a part that already ran.
-Each part runs once and remembers when it did; the shouts part refuses a non-empty shoutbox even with
-`--force`. Without Siropu's tables the command does nothing. It reads Siropu's tables with SQL and never
-loads Siropu code. Siropu's reports stay with Siropu: close them there first. Siropu used the route
-prefix `shoutbox/`; the native one is `shouts/` (a route filter `shoutbox/` → `shouts/` keeps old
-links working once Siropu is uninstalled).
+**Moving from Siropu Shoutbox.** 1.2.7 removed the importer (`uss-acc:shoutbox-import`): shouts, bans,
+permissions and widgets are not copied. The native route prefix is `shouts/`; Siropu used `shoutbox/` (a
+route filter `shoutbox/` → `shouts/` keeps old links working once Siropu is uninstalled).
 
 ## Options
 
@@ -412,7 +396,7 @@ XF_DEV_ROOT=/var/www/xf-dev XF_AS=www-data tools/build-xf-addon.sh
 # PAGE_CONTAINER drift check: ok (84 lines, 40d26d2e…)
 # build-xf-addon: xf-addon:upgrade USS/Accelerator ...
 # build-xf-addon: xf-addon:build-release USS/Accelerator
-# -> dist/USS-Accelerator-1.2.6.zip
+# -> dist/USS-Accelerator-1.2.7.zip
 ```
 
 The script:
@@ -451,7 +435,7 @@ To install or upgrade a board, use ACP → Add-ons → Install/upgrade from arch
 From the command line:
 
 ```sh
-unzip USS-Accelerator-1.2.6.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
+unzip USS-Accelerator-1.2.7.zip -d /tmp/uss && cp -R /tmp/uss/upload/. /var/www/forum/
 php cmd.php xf:addon-upgrade USS/Accelerator    # or xf:addon-install on a new board
 ```
 
@@ -459,7 +443,7 @@ The repository's bench harness (`tests/bench-php-matrix/install-addons.sh`) pick
 `/root/work/pkg/xenforo_addon_*.zip`. Copy the zip there under that name:
 
 ```sh
-scp dist/USS-Accelerator-1.2.6.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.2.6.zip
+scp dist/USS-Accelerator-1.2.7.zip root@203.0.113.10:/root/work/pkg/xenforo_addon_USS-Accelerator-1.2.7.zip
 ssh root@203.0.113.10 'tests/bench-php-matrix/install-addons.sh USS/Accelerator'
 ```
 
@@ -793,8 +777,9 @@ the seeded XF 2.3.14 forum (`seed-xf.sh`), SV RedisCache, and the add-on install
   - A subscription token stays valid until it expires (at most 15 minutes). A member who is banned,
     disabled, rejected or deleted is disconnected at once in every tab; a member whose user groups
     change, or who logs out, is disconnected and reconnects with tokens issued under the new
-    permissions (a logged-out browser gets none and stops). Other
-    permission edits (group, node or per-member permissions) take effect at the next subscription
+    permissions (a logged-out browser gets none and stops). A thread that is moved, hidden,
+    deleted or merged makes its viewers' browsers re-check their token within a few seconds (1.2.7).
+    Other permission edits (group, node or per-member permissions) take effect at the next subscription
     refresh, within 15 minutes; until then a member who lost a thread keeps receiving its signals
     (ids, dates, typing names); content is always re-checked by PHP. A member who leaves a direct
     message is unsubscribed at once. Centrifugo OSS cannot revoke a token: a modified client could
